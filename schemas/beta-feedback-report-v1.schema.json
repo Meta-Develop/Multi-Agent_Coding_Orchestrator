@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/beta-feedback-report-v1.schema.json",
   "title": "MARS beta feedback report v1",
-  "description": "Contract for `mars supervise feedback --json`. A succeeded run omits body. A created issue serializes reason as null.",
+  "description": "Contract for `mars feedback --json`. A succeeded run omits body. A created issue serializes reason as null.",
   "type": "object",
   "additionalProperties": false,
   "required": [

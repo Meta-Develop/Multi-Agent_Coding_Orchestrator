@@ -899,15 +899,15 @@ class NativeCommandShapeTests(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
             self.assertEqual(result.returncode, 0)
             return result.stdout.decode()
-        self.assertIn("supervise", help_text())
-        supervise = help_text("supervise")
-        for word in ("  status ", "  run ", "  plan "):
-            self.assertIn(word, supervise)
-        run = help_text("supervise", "run")
+        root_help = help_text()
+        self.assertNotIn("  supervise ", root_help)
+        for command in ("status", "run", "plan"):
+            self.assertIn(f"  {command} ", root_help)
+        run = help_text("run")
         for flag in ("SUPERVISOR_PLAN", "--repo", "--run-id", "--machine-global-config",
                      "--machine-global-runtime-root-id", "--json"):
             self.assertIn(flag, run)
-        plan = help_text("supervise", "plan")
+        plan = help_text("plan")
         for flag in ("--from-goal", "--repo", "--json"):
             self.assertIn(flag, plan)
 

@@ -118,6 +118,20 @@ args = sys.argv[1:]
 with open(os.environ['CALLS'], 'a') as calls:
     calls.write(json.dumps(args) + '\n')
 mode = os.environ['MODE']
+if args == ['--help']:
+    print('Multi-Agent Runtime System\n\nUsage: mars <COMMAND>\n\nCommands:')
+    print('  doctor          Report read-only host prerequisites')
+    print('  machine-global  Manage machine-global claims')
+    if mode == 'old-binary':
+        print('  supervise       Run opt-in supervisor-of-orchestrators plans')
+    else:
+        print('  plan            Validate or generate an execution plan')
+        if mode != 'missing-run':
+            print('  run             Execute an instruction, plan, or goal')
+    print('\nOptions:\n  -h, --help      Print help')
+    if mode == 'missing-run':
+        print('\n  run             An example outside the command list')
+    sys.exit(8 if mode == 'failed-help' else 0)
 def change_routing(plan, mismatch):
     policy = plan['resolved_routing_policy']
     assessment = plan['task_routing_assessment']
@@ -137,11 +151,13 @@ if args[:2] == ['machine-global', 'status']:
 if args == ['--version']:
     print('source_revision=fixture')
     sys.exit(0)
-assert args[:2] == ['supervise', 'plan'], args
-if '--from-goal' in args:
+if mode == 'old-binary' and args[0] in ('plan', 'run'):
+    sys.exit('unexpected legacy literal execution')
+assert args[0] == 'plan', args
+if args[1] == '--from-goal':
     if mode == 'bad-goal': sys.exit(10)
     plan = json.loads(pathlib.Path(os.environ['GENERATED']).read_text())
-    if mode == 'old-binary':
+    if mode == 'old-plan-shape':
         plan.pop('task_routing_assessment')
         plan['assignments'][0]['notes'] = 'old paired goal lowering'
     if mode == 'bad-binding':
@@ -160,7 +176,7 @@ if '--from-goal' in args:
     print(json.dumps(plan))
 else:
     if mode == 'bad-plan': sys.exit(11)
-    plan = json.loads(pathlib.Path(args[2]).read_text())
+    plan = json.loads(pathlib.Path(args[1]).read_text())
     if mode == 'lossy-check': plan.pop('task_routing_assessment')
     if mode.startswith('checked-'):
         change_routing(plan, mode.removeprefix('checked-'))
@@ -188,6 +204,9 @@ sys.exit(7)
     for (mode, code, launches) in [
         ("compatible", 7, true),
         ("old-binary", 1, false),
+        ("missing-run", 1, false),
+        ("failed-help", 1, false),
+        ("old-plan-shape", 1, false),
         ("bad-binding", 1, false),
         ("captured-paired", 1, false),
         ("override", 1, false),
@@ -215,11 +234,12 @@ sys.exit(7)
     ] {
         let out = root.join(mode);
         let launch = out.join("launch.json");
+        let calls = root.join(format!("{mode}-calls.jsonl"));
         let output = std::process::Command::new("bash")
             .arg(root.join("scripts/run-mixed-codex-grok.sh"))
             .env("PATH", &path)
             .env("MODE", mode)
-            .env("CALLS", root.join(format!("{mode}-calls.jsonl")))
+            .env("CALLS", &calls)
             .env("GENERATED", root.join("generated.json"))
             .env("PAIRED_GENERATED", root.join("paired-generated.json"))
             .env("LAUNCH", &launch)
@@ -242,6 +262,14 @@ sys.exit(7)
         );
         assert_eq!(launch.exists(), launches, "{mode}");
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if matches!(mode, "old-binary" | "missing-run" | "failed-help") {
+            assert!(stderr.contains("Root --help must advertise"), "{stderr}");
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap(),
+                "[\"--help\"]\n",
+                "{mode}"
+            );
+        }
         assert!(
             !stderr.contains("too many values to unpack"),
             "{mode}: {stderr}"
@@ -275,8 +303,8 @@ sys.exit(7)
             assert!(args.contains(&"--scope".to_string()));
             let executable = args.iter().position(|arg| arg == "--").unwrap() + 1;
             assert_eq!(args[executable], root.join("bin/mars").to_str().unwrap());
-            assert_eq!(&args[executable + 1..executable + 3], ["supervise", "run"]);
-            assert_eq!(fs::read_to_string(&args[executable + 3]).unwrap(), plan);
+            assert_eq!(args[executable + 1], "run");
+            assert_eq!(fs::read_to_string(&args[executable + 2]).unwrap(), plan);
             assert!(args.windows(2).any(|pair| pair == ["--runtime", "codex"]));
             assert!(args
                 .windows(2)
@@ -563,7 +591,7 @@ fn artifact_prune_parses_family_age_size_and_unfinalized_grace() {
     else {
         panic!("expected repository artifact prune command");
     };
-    assert_eq!(args.family, ArtifactRetentionFamilyArg::Program);
+    assert_eq!(args.family, Some(ArtifactRetentionFamilyArg::Program));
     assert_eq!(args.policy.repo, PathBuf::from("repo"));
     assert_eq!(args.policy.keep, 3);
     assert_eq!(args.policy.max_age_seconds, Some(86_400));
@@ -586,6 +614,19 @@ fn artifact_prune_parses_family_age_size_and_unfinalized_grace() {
         Cli::try_parse_from(["mars", "artifacts", "prune", "--family", family])
             .unwrap_or_else(|error| panic!("retention family {family} must parse: {error}"));
     }
+}
+
+#[test]
+fn artifact_prune_parses_without_a_family_override() {
+    let parsed = Cli::try_parse_from(["mars", "artifacts", "prune"])
+        .expect("artifact prune should accept its default family");
+    let Command::Artifacts(RepositoryArtifactsCommand {
+        command: RepositoryArtifactsSubcommand::Prune(args),
+    }) = parsed.command
+    else {
+        panic!("expected artifact prune command");
+    };
+    assert!(args.family.is_none());
 }
 
 #[test]
@@ -2803,8 +2844,7 @@ fn supervise_reaudit_omitted_runtime_fails_closed_before_side_effects() {
     };
     assert_eq!(reaudit.runtime, None);
 
-    let error = supervise
-        .run(None)
+    let error = run_supervise_command(supervise.command, None, None)
         .expect_err("omitted --runtime must fail closed");
     assert_eq!(error.to_string(), SUPERVISE_REAUDIT_RUNTIME_REQUIRED);
     assert!(
@@ -2919,9 +2959,8 @@ fn sniff_loads_without_local_identity_and_plan_command_refuses() {
         "--json",
     ])
     .expect("parse supervise plan");
-    let error = expect_supervise_command(parsed.command)
-        .run(None)
-        .expect_err("supervise plan --repo refuses a writable plan without local identity");
+    let error = run_supervise_command(expect_supervise_command(parsed.command).command, None, None)
+        .expect_err("plan --repo refuses a writable plan without local identity");
     let diagnostic = format!("{error:#}");
     assert!(
         diagnostic.contains("static repository conditions refuse this writable plan"),
@@ -2977,7 +3016,6 @@ fn route_literal_instruction_args_injects_codex_runtime() {
         routed,
         [
             OsString::from("mars"),
-            OsString::from("supervise"),
             OsString::from("run"),
             OsString::from("--literal-goal"),
             OsString::from("Update README.md"),
@@ -2992,7 +3030,6 @@ fn route_literal_instruction_args_injects_codex_runtime() {
         forced,
         [
             OsString::from("mars"),
-            OsString::from("supervise"),
             OsString::from("run"),
             OsString::from("--literal-goal"),
             OsString::from("supervise is quoted instruction text"),
@@ -3002,9 +3039,8 @@ fn route_literal_instruction_args_injects_codex_runtime() {
     );
 
     let parsed = Cli::try_parse_from(routed).expect("routed literal must parse");
-    let supervise = expect_supervise_command(parsed.command);
-    let SuperviseSubcommand::Run(args) = supervise.command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = parsed.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
@@ -3016,8 +3052,8 @@ fn route_literal_instruction_args_injects_codex_runtime() {
         "/opt/codex",
     ]))
     .expect("option-shaped words other than --runtime remain literal text");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(quoted.command).command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = quoted.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
     assert_eq!(
@@ -3027,16 +3063,15 @@ fn route_literal_instruction_args_injects_codex_runtime() {
 
     let explicit = Cli::try_parse_from(route_literal_instruction_args([
         "mars",
-        "supervise",
         "run",
         "--literal-goal",
         "Update README.md",
         "--runtime",
         "grok",
     ]))
-    .expect("explicit supervise runtime is retained");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(explicit.command).command else {
-        panic!("expected supervise run");
+    .expect("explicit run retains its runtime");
+    let Command::Run(args) = explicit.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Grok));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
@@ -3062,8 +3097,8 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
         "README.md",
     ]))
     .expect("separate --runtime is a runtime override");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(separate.command).command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = separate.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Grok));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
@@ -3074,8 +3109,8 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
         "--runtime=codex",
     ]))
     .expect("equals --runtime is a runtime override");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(equals.command).command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = equals.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
@@ -3083,11 +3118,60 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
     let defaulted =
         Cli::try_parse_from(route_literal_instruction_args(["mars", "Update README.md"]))
             .expect("bare instruction defaults runtime");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(defaulted.command).command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = defaulted.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
+}
+
+#[test]
+fn plan_and_run_dry_run_require_config_with_runtime_root_id() -> Result<()> {
+    use clap::{builder::Resettable, error::ErrorKind, FromArgMatches};
+
+    // Keep the missing-config case independent of the caller's environment.
+    let parser = Cli::command().mut_subcommand("plan", |plan| {
+        plan.mut_arg("machine_global_config", |arg| arg.env(Resettable::Reset))
+            .mut_arg("machine_global_runtime_root_id", |arg| {
+                arg.env(Resettable::Reset)
+            })
+    });
+    let config = ["--machine-global-config", "/srv/config.json"];
+    let runtime = ["--machine-global-runtime-root-id", "runtime"];
+    for command in [
+        &["plan", "plan.json"][..],
+        &["run", "--dry-run", "plan.json"],
+        &["run", "plan.json", "--dry-run"],
+    ] {
+        let argv = ["mars"].into_iter().chain(command.iter().copied());
+        let error = parser
+            .clone()
+            .try_get_matches_from(route_literal_instruction_args(argv.clone().chain(runtime)))
+            .expect_err("plan runtime root ID requires machine-global config");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--machine-global-config"));
+
+        parser
+            .clone()
+            .try_get_matches_from(route_literal_instruction_args(argv.clone().chain(config)))?;
+        let matches = parser
+            .clone()
+            .try_get_matches_from(route_literal_instruction_args(
+                argv.chain(config).chain(runtime),
+            ))?;
+        let Command::Plan(args) = Cli::from_arg_matches(&matches)?.command else {
+            panic!("expected plan command");
+        };
+        assert_eq!(
+            args.machine_global_config.as_deref(),
+            Some(Path::new(config[1]))
+        );
+        assert_eq!(
+            args.machine_global_runtime_root_id.as_deref(),
+            Some(runtime[1])
+        );
+    }
+    Ok(())
 }
 
 #[test]

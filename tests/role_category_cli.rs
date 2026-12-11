@@ -18,7 +18,7 @@ const RETIRED_AUTOPILOT_MESSAGE: &str =
 #[test]
 fn supervise_help_advertises_role_category_override() -> Result<()> {
     let output = Command::new(BIN)
-        .args(["supervise", "run", "--help"])
+        .args(["run", "--help"])
         .output()
         .context("render supervise run help")?;
     assert!(
@@ -42,7 +42,6 @@ fn supervise_help_advertises_role_category_override() -> Result<()> {
 fn supervise_rejects_unknown_role_category_and_autopilot_stays_retired() -> Result<()> {
     let supervise = Command::new(BIN)
         .args([
-            "supervise",
             "run",
             "plan.json",
             "--role-category",
@@ -122,7 +121,6 @@ fn role_category_cli_stamps_stores_and_refuses_weak_coordinator() -> Result<()> 
     let automatic_plan = temp.path().join("automatic.json");
     write_plan(&automatic_plan, None)?;
     let automatic = run_json(&[
-        "supervise",
         "run",
         path_str(&automatic_plan)?,
         "--repo",
@@ -161,7 +159,6 @@ fn role_category_cli_stamps_stores_and_refuses_weak_coordinator() -> Result<()> 
     let override_plan = temp.path().join("override.json");
     write_plan(&override_plan, None)?;
     let overridden = run_success_json(&[
-        "supervise",
         "run",
         path_str(&override_plan)?,
         "--repo",
@@ -204,7 +201,6 @@ fn role_category_cli_stamps_stores_and_refuses_weak_coordinator() -> Result<()> 
     let output = command_with_test_machine_global_binding(
         BIN,
         &[
-            "supervise",
             "run",
             path_str(&weak_plan)?,
             "--repo",
@@ -322,7 +318,7 @@ fn run_success_json(args: &[&str]) -> Result<Value> {
 fn command_with_test_machine_global_binding(bin: impl AsRef<Path>, args: &[&str]) -> Command {
     let mut command = Command::new(bin.as_ref());
     command.args(args);
-    if args.first() == Some(&"supervise") && args.get(1) == Some(&"run") {
+    if args.first() == Some(&"run") {
         let repo = args
             .windows(2)
             .find_map(|pair| (pair[0] == "--repo").then_some(Path::new(pair[1])))

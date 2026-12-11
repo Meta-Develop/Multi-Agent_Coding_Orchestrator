@@ -158,7 +158,6 @@ fn fake_goal_launch_returns_automatic_authority_and_derived_shape() -> Result<()
     )?;
     let output = Command::new(BIN)
         .args([
-            "supervise",
             "plan",
             "--from-goal",
             path_text(&goal)?,

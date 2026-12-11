@@ -134,12 +134,14 @@ MARS candidates are inspected first at `~/.local/bin/mars`,
 `/nix/store/*-mars-*/bin/mars`. Symlinks are resolved without executing
 anything; only a physical regular executable named `mars`, owned by root or you,
 with no group/world write bits and owner-controlled ancestors, is run with
-bounded (10-second) `--version`, `--help`, `supervise run --help` and
-`merge apply --help` under a scrubbed `LC_ALL=C.UTF-8` environment. A candidate
-is compatible when it advertises supervise, machine-global, steer and merge
-preview. **Use detected MARS path** copies the best compatible physical path into
-the optional MARS field and discards any stale preview; it never submits. When
-not ready, the panel shows the one-shot Windows host setup command
+bounded (10-second) `--version`, `--help`, `run --help` and `merge apply --help`
+under a scrubbed `LC_ALL=C.UTF-8` environment. Older installations that advertise
+`supervise` in place of `run` are checked with `supervise run --help`. A candidate
+is compatible when it supports run IDs, machine-global run binding, `steer` and
+reviewed merge previews. **Use detected MARS path** fills the optional MARS field
+with the best compatible physical path, clears any stale preview, and leaves
+the session unsubmitted. If readiness checks fail, the panel shows the one-shot
+Windows host setup command
 `.\mars-wsl-setup.ps1 -Distro 'Chosen Linux' -Apply`, targeting the verified
 readiness distribution with PowerShell single-quote escaping; run it yourself,
 then check again. The native

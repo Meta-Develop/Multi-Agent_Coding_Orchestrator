@@ -807,8 +807,8 @@ class NativeIntakeTests(unittest.TestCase):
                  "commit", "-m", "fixture")
 
     def test_exact_free_goal_has_native_single_file_verification(self):
-        help_text = self.run_cli([self.mars, "supervise", "--help"]).stdout.decode()
-        self.assertIn("plan", help_text)
+        help_text = self.run_cli([self.mars, "--help"]).stdout.decode()
+        self.assertIn("  plan ", help_text)
         task = ("Update `unit.txt`: append one final line that reads exactly "
                 "`Verified.`. Do not change any other file.")
         # Exercise ordinary free-task intake, with only the service boundary
@@ -830,7 +830,7 @@ class NativeIntakeTests(unittest.TestCase):
         argv = service.launch_new({"kind": "task", "task": task}, "key", "fp", run_id)
         goal = argv[argv.index("--from-goal") + 1]
         self.assertEqual(Path(goal).read_bytes(), task.encode())
-        planned = self.run_cli([self.mars, "supervise", "plan", "--from-goal", goal,
+        planned = self.run_cli([self.mars, "plan", "--from-goal", goal,
                                 "--repo", str(self.repo), "--json"])
         self.assertEqual(planned.returncode, 0, planned.stderr.decode(errors="replace")[:1000])
         plan = json.loads(planned.stdout)

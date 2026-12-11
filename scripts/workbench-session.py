@@ -54,6 +54,16 @@ CAPABILITIES = {
 }
 
 
+# Public flat run commands advertised by current MARS. Older binaries expose
+# the same operations only below the legacy `supervise` group.
+PUBLIC_RUN_COMMANDS = frozenset({"run", "plan", "status", "resume", "re-audit"})
+HELP_COMMAND = re.compile(r"^  ([a-z][a-z-]+)\s", re.MULTILINE)
+
+
+def advertised_commands(help_text):
+    return set(HELP_COMMAND.findall(help_text))
+
+
 class Refusal(Exception):
     def __init__(self, code, message):
         self.code, self.message = code, message
@@ -499,8 +509,9 @@ class Actions:
     def native(self, argv, allow_failure=False, mutation=False):
         invoke = self.s.action_mutate if mutation else self.s.action_invoke
         options = {"timeout": 120 + 600 * len(self.s.validation_commands)} if mutation else {}
+        argv = self.s.mars_argv(argv)
         command = [self.s.args.mars] + argv + ["--repo", self.s.args.repo, "--json"]
-        if argv[:2] in (["merge", "preview"], ["merge", "apply"], ["supervise", "plan"]):
+        if argv[:2] in (["merge", "preview"], ["merge", "apply"], ["supervise", "plan"]) or argv[:1] == ["plan"]:
             code, raw = self.s.native_command(command, mutation=mutation, **options)
         else:
             code, raw = invoke(command, **options)
@@ -516,9 +527,10 @@ class Actions:
         # Older MARS treats unknown top-level words as a goal. Probe only --help
         # before ever issuing a newer command; never fall through to intake.
         code, help_text = self.s.action_invoke([self.s.args.mars, "--help"])
-        commands = set(re.findall(r"^  ([a-z][a-z-]+)\s", help_text, re.MULTILINE))
-        required = {"steer", "agents"} if steering else {"merge", "supervise"}
-        require(code == 0 and required <= commands, "native_unsupported",
+        commands = advertised_commands(help_text)
+        required = {"steer", "agents"} if steering else {"merge"}
+        run_surface = bool(PUBLIC_RUN_COMMANDS <= commands or "supervise" in commands)
+        require(code == 0 and required <= commands and (steering or run_surface), "native_unsupported",
                 "Installed MARS does not advertise the required native commands.")
         if not steering:
             code, help_text = self.s.action_invoke([self.s.args.mars, "merge", "apply", "--help"])
@@ -1630,12 +1642,15 @@ class Questions:
 
     def support(self):
         # Never probe a bare unknown command: old binaries route it as a goal.
-        for argv, words in ((["--help"], ("supervise",)),
-                            (["supervise", "--help"], ("plan", "run", "status"))):
-            code, raw = self.s.action_invoke([self.s.args.mars, *argv])
-            commands = set(re.findall(r"^  ([a-z][a-z-]+)\s", raw, re.MULTILINE))
-            self.require(code == 0 and set(words) <= commands, "native_unsupported",
-                         "Installed MARS lacks the native planning contract.")
+        code, raw = self.s.action_invoke([self.s.args.mars, "--help"])
+        commands = advertised_commands(raw)
+        if code == 0 and PUBLIC_RUN_COMMANDS <= commands:
+            return
+        self.require(code == 0 and "supervise" in commands, "native_unsupported",
+                     "Installed MARS lacks the native planning contract.")
+        code, raw = self.s.action_invoke([self.s.args.mars, "supervise", "--help"])
+        self.require(code == 0 and {"plan", "run", "status"} <= advertised_commands(raw),
+                     "native_unsupported", "Installed MARS lacks the native planning contract.")
 
     def result(self, run, record, observation=None):
         if self.s.attempt_number(run) == record["answer_attempt"]:
@@ -1707,7 +1722,7 @@ class Questions:
     def author_plan(self, answer, native_id, goal):
         if "check" not in answer:
             return self.native(["supervise", "plan", "--from-goal", goal])[1]
-        code, help_text = self.s.action_invoke([self.s.args.mars, "supervise", "plan", "--help"])
+        code, help_text = self.s.action_invoke([self.s.args.mars, *self.s.mars_argv(["supervise", "plan"]), "--help"])
         self.require(code == 0 and "bounded_code_change" in help_text, "native_unsupported",
                      "Installed MARS lacks bounded_code_change planning and candidate checks; upgrade native MARS.")
         name = native_id + ".scope-request.json"
@@ -2420,7 +2435,28 @@ class Service:
         require(isinstance(value, str) and RUN_ID.fullmatch(value), "unsafe_state", "Invalid native attempt identity.")
         return value
 
+    _public_cli = None
+
+    def public_cli(self):
+        """True when top-level help advertises every public flat run command."""
+        if self._public_cli is None:
+            try:
+                code, raw = self.action_invoke([self.args.mars, "--help"])
+            except Refusal:
+                return False
+            if code != 0:
+                return False
+            self._public_cli = PUBLIC_RUN_COMMANDS <= advertised_commands(raw)
+        return self._public_cli
+
+    def mars_argv(self, argv):
+        # Legacy binaries only know `supervise <cmd>`; current ones use `<cmd>`.
+        if argv[:1] == ["supervise"] and self.public_cli():
+            return argv[1:]
+        return argv
+
     def submit(self, run, argv, native_run_id=None):
+        argv = self.mars_argv(argv)
         number = self.attempt_number(run) + 1
         attempt = {"unit": "mars-workbench-" + run["run_id"][3:] + "-" + str(number) + ".service",
                    "description": "MARS workbench " + uuid.uuid4().hex,
@@ -2487,7 +2523,7 @@ class Service:
 
     def mars_status(self, run_id):
         try:
-            code, raw = invoke([self.args.mars, "supervise", "status", run_id, "--repo", self.args.repo, "--json"])
+            code, raw = invoke([self.args.mars, *self.mars_argv(["supervise", "status"]), run_id, "--repo", self.args.repo, "--json"])
         except Refusal as error:
             return {"available": False, "error": error.code}
         if code:

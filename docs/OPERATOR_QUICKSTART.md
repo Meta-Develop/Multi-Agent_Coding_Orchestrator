@@ -1,8 +1,12 @@
 # Operator quickstart
 
-One `mars supervise run` on Linux, or on WSL2 when that guest already has a
-systemd user session. Native Windows is refused before spawn. The commands
-below are the ones the CLI accepts.
+Use `mars run` with a plan or goal file on Linux or in a WSL2 guest with an
+existing systemd user session. Native Windows is refused before spawn.
+For an installed binary, check that `mars --help` lists each top-level command
+before using these examples. Earlier builds can interpret an unrecognized
+command name as an instruction.
+For a literal goal, use `mars <instruction>`. If the first word matches a
+subcommand or starts with `-`, use `mars -- <instruction>`.
 
 For a fresh goal without `--runtime`, automatic intake offers only runtimes
 whose configured executable passes the existing device identity and adapter
@@ -111,18 +115,23 @@ python scripts/mars-wsl-run.py @route --plan -- doctor --repo . --json
 python scripts/mars-wsl-run.py @route --execute -- doctor --repo . --json
 ```
 
-Plans print the exact argument array as JSON without starting WSL or probing
-versions. A Windows path uses an explicitly **unverified** standard drive mapping
-in the plan; execution translates it again with the selected distro's `wslpath`.
-Use an absolute Linux `--repo` for custom mounts. Execution compares native
-`mars.exe --version` with guest `mars --version`. Both must emit exactly four
+Plans print a provisional argument array as JSON without starting WSL or probing
+versions. The plan uses an **unverified** standard drive mapping for Windows
+paths. Execution translates them with the selected distro's `wslpath`. Use an
+absolute Linux `--repo` for custom mounts. Without `--wsl-mars`, the plan shows
+`mars` as a placeholder. Execution searches standard Linux and Nix install
+locations independently of the guest's PATH. It checks ownership and permissions
+and rejects resolved paths inside the checkout. Version checks, command checks,
+and launch all use the selected executable.
+Both native and guest MARS version probes must emit exactly four
 lines: `<bin> <semver>`, `package_version=<semver>` matching the header,
 `source_revision=<40 lowercase hex digits>`, and `source_state=clean`.
-One-line output and missing, malformed, dirty, or unknown build identities are refused. Use
-`--windows-mars 'C:\Tools\MARS\mars.exe'` and `--wsl-mars /usr/local/bin/mars`
-before `--` when either binary is outside its context's PATH. Mismatches fail
-closed; `--allow-version-mismatch` is restricted to read-only `doctor` options,
-standalone `--version`, or standalone `--help`. It only overrides differences
+One-line output and missing, malformed, dirty, or unknown build identities are refused.
+Use `--windows-mars 'C:\Tools\MARS\mars.exe'` before `--` for a native binary
+outside the Windows PATH, or `--wsl-mars /opt/mars/bin/mars` for an explicit
+guest binary. Mismatches fail closed. `--allow-version-mismatch` is restricted
+to read-only `doctor` options, standalone `--version`, or standalone `--help`.
+It only overrides differences
 between valid clean structured identities, emits a warning, and still refuses
 missing, malformed, or unclean identities and missing/failed version probes.
 
@@ -133,20 +142,20 @@ config, account/catalog and trusted executable checks. Set `$goal`, `$config`,
 
 ```powershell
 $external = $route + @('--state-dir', $state)
-$launch = @('supervise', 'run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--worktree-root', $worktrees, '--json')
+$launch = @('run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--worktree-root', $worktrees, '--json')
 python scripts/mars-wsl-run.py @external --plan -- @launch
 python scripts/mars-wsl-run.py @external --execute -- @launch
-python scripts/mars-wsl-run.py @external --execute -- supervise collect windows-wsl-example-1 --repo . --json
+python scripts/mars-wsl-run.py @external --execute -- collect windows-wsl-example-1 --repo . --json
 ```
 
-The helper starts no visible console and closes child stdin. `supervise run`
+The helper starts no visible console and closes child stdin. `run`
 enters a delegated systemd user scope with the guest user's bus environment;
 the user manager and Linux containment/admission gates must already be ready.
 Arguments after `--` retain their boundaries and use Linux paths, relative to
 the declared repository when applicable. A forwarded `--repo` must be `.` or
 that same Linux repository. Retain run/collect reports and complete the live
 acceptance checks below before declaring this Windows-to-WSL2 route qualified.
-Pass goals to the wrapper through `supervise run --from-goal` to enter this scope.
+Pass goals to the wrapper through `run --from-goal` to enter this scope.
 
 A `/mnt/<drive>` repository emits a structured **DrvFs/9p Git overhead** warning.
 Follow the Option A layout in the [storage policy](#stateless-wsl2-storage-policy--5-gib):
@@ -228,8 +237,8 @@ be mistaken for the Linux control state that tracks them.
 
 ### Supervised child worktree placement
 
-Pass `--worktree-root /srv/fast/worktrees/project` to `supervise plan` and
-`supervise run`, or set `MARS_SUPERVISE_WORKTREE_ROOT` in their environment.
+Pass `--worktree-root /srv/fast/worktrees/project` to `mars run --dry-run` and
+`run`, or set `MARS_SUPERVISE_WORKTREE_ROOT` in their environment.
 The flag takes precedence over the environment. Use an absolute path to
 an existing, dedicated directory for one repository's supervised child
 worktrees. It must be disjoint from the primary checkout and its Git common
@@ -241,9 +250,9 @@ For a new machine-global state domain, the optional
 `"supervisor_worktree_root": "/srv/fast/worktrees/project"` field in the
 version-1 `machine-global.json` sets the placement default. The environment
 setting takes precedence and works with an established machine-global config
-whose exact bytes are pinned to durable state. For `supervise plan`, pass
+whose exact bytes are pinned to durable state. For `mars run --dry-run`, pass
 `--machine-global-config <file>` on its own to preflight a specific config.
-For `supervise run`, pair it with `--machine-global-runtime-root-id <id>`.
+For `run`, pair it with `--machine-global-runtime-root-id <id>`.
 The same flags apply after the `mars-wsl-run.py` separator. With no explicit
 config, plan uses `MARS_MACHINE_GLOBAL_CONFIG` or the standard XDG config when
 present. The plan carries no host path. With no placement setting, new
@@ -312,12 +321,12 @@ forwards the selector before the MARS subcommand:
 
 ```powershell
 $external = @('--distro', 'ExampleLinux', '--repo', 'C:\projects\example', '--state-dir', '/srv/mars-state/repositories')
-python scripts/mars-wsl-run.py @external --plan -- supervise run --repo . --run-id external-example-1 --from-goal /mnt/c/projects/goals/example.md --machine-global-config /srv/mars-state/config/machine-global.json --machine-global-runtime-root-id runtime --json
+python scripts/mars-wsl-run.py @external --plan -- run --repo . --run-id external-example-1 --from-goal /mnt/c/projects/goals/example.md --machine-global-config /srv/mars-state/config/machine-global.json --machine-global-runtime-root-id runtime --json
 ```
 
 The wrapper's selector occurs once **before its `--` separator**. For
-`supervise run`, forward both machine-global flags after the separator. For
-`supervise plan`, forward `--machine-global-config` on its own.
+`run`, forward both machine-global flags after the separator. For
+`mars run --dry-run`, forward `--machine-global-config` on its own.
 The plan creates nothing and proves neither mount presence nor authority.
 Execution rechecks version parity and Linux admission. Prepare the worktree
 directory as a canonical, symlink-free, owner-UID `0700` directory on a supported
@@ -344,7 +353,7 @@ records without a supported lifecycle prune remain retained indefinitely.
 The supported run-artifact prune interface is family-scoped, for example:
 
 ```bash
-mars supervise artifacts prune --repo /mnt/c/projects/example \
+mars artifacts prune --family supervise --repo /mnt/c/projects/example \
   --keep 10 --max-age-seconds 2592000 --dry-run --json
 ```
 
@@ -482,7 +491,7 @@ Cargo/supervise or mount-user lifetime, including gaps between child processes.
 Release that sentinel only after all its users stop. Existing sentinels,
 including stale or uncertain ones, fence detach/discard; inspect them explicitly
 instead of deleting them during a job. These are cooperative leases, not automatic
-discovery of every supervise run. Detach also refuses filesystem users found by
+discovery of every supervised run. Detach also refuses filesystem users found by
 `fuser` and unexpected mount locations; it never forces a busy unmount.
 The helper holds the same `.operation.lock` throughout its mutations, so job
 acquisition and destructive detach/discard cannot race. An interrupted operation
@@ -516,7 +525,7 @@ file creation, or migration. Legacy v1 metadata reports unavailable until an
 explicit migration. Diagnostics never refresh or rewrite `models_cache.json`.
 The eleven rows and JSON `schema_version: 2` are retained.
 
-After stopping supervise runs, explicitly refresh one complete managed account:
+After stopping supervised runs, explicitly refresh one complete managed account:
 
 ```sh
 mars refresh-codex-models --account-id ACCOUNT_ID
@@ -532,7 +541,7 @@ a private `models_cache.json.backup` before removing the old cache to force a
 vendor fetch. Failure or invalid vendor output restores the previous bytes and
 permissions; the backup remains available. Unsafe cache or backup paths refuse
 before the vendor runs. A UID-scoped cross-process lease excludes refresh while
-any supervise run is active, including gaps between children and runs with
+any supervised run is active, including gaps between children and runs with
 different home or account-data environments. Both entrypoints fence legacy live
 or uncertain coordinator records without pruning them. The shared refresh path
 also inspects same-user supervisor processes for runs in other repositories.
@@ -735,13 +744,13 @@ unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME
 "$mars" machine-global status --config "$base/machine-global.json" --json
 timeout --signal=TERM 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- \
-  "$mars" supervise run --runtime codex --repo . --run-id "$run_id" \
+  "$mars" run --runtime codex --repo . --run-id "$run_id" \
     --from-goal "$base/goal.md" --only-runtime codex --runtime-bin "$codex_executable" \
     --machine-global-config "$base/machine-global.json" \
     --machine-global-runtime-root-id runtime --json
-"$mars" supervise collect "$run_id" --repo "$repo" --json
+"$mars" collect "$run_id" --repo "$repo" --json
 ```
-`supervise run` prints JSON and exits 0 only when `follow_up_cascade_success`
+`run` prints JSON and exits 0 only when `follow_up_cascade_success`
 is true. Otherwise it exits with `supervise run failed`. `collect` reads the
 durable run and exits with `supervise run failed` when that report is not
 success. `collect` is outside the scope.
@@ -777,7 +786,7 @@ decision: every executable in it becomes resolvable by name inside the Worker.
 
 The bundled priors support Grok for bounded terminal Worker implementation,
 and explicitly prohibit delegation, acceptance gates, review, audit, failure
-classification, and publication authority. `supervise run --runtime grok`
+classification, and publication authority. `run --runtime grok`
 therefore cannot pass supervisor selection with these priors: the supervisor
 requires `review_gate` / `acceptance_gate` authority. Successful CAM login does
 not grant that authority. Use Codex for supervision and control roles, with
@@ -828,7 +837,7 @@ Prerequisites:
   headless streaming JSON. The only other accepted value is `acp_stdio`.
   Grok 4.7 ACP writable launches are refused with
   `writable_grok47_acp_qualification_required` until qualified. The operator-only
-  `supervise run --qualify-grok47-acp` exception is restricted to a fresh
+  `run --qualify-grok47-acp` exception is restricted to a fresh
   Codex-supervised, bounded single-Worker qualification and is recorded in
   `qualification/grok47-acp.json` under that run's authenticated artifacts.
   It grants no account, prior, schema, identity or publication exemption.
@@ -948,7 +957,7 @@ The run must still admit the selected model and effort from CAM-bound metadata.
 
 Set: `repo=/path/to/target-repo`, `base=$XDG_RUNTIME_DIR/mars-e2e`, `run_id=example-1`, `mars=/path/to/target/release/mars`.
 
-A writable fixture repository has to satisfy these conditions before `supervise plan` or `supervise run`. `supervise plan` with `--repo` refuses a writable plan when any condition fails, one message per condition, and does not start a runtime. Launch checks them again because the repository can change before a child starts. Read-only plans skip the repository-local identity check. These checks do not select an account or a catalog.
+A writable fixture repository has to satisfy these conditions before `mars run --dry-run` or `mars run`. The dry run with `--repo` refuses a writable plan when any condition fails, one message per condition, and does not start a runtime. Launch checks them again because the repository can change before a child starts. Read-only plans skip the repository-local identity check. These checks do not select an account or a catalog.
 
 - Repository-local `user.name` and `user.email`. Global Git identity is not projected.
 - Clone with `git clone --no-hardlinks` and without `--reference`, so Git object storage, refs, and `packed-refs` have no hard-link aliases. Reinstall a hard-linked active `commit-msg` hook.
@@ -960,7 +969,7 @@ Copy the complete example plan for the exact README append task:
 
 ```bash
 install -m 0600 examples/supervise/mixed-codex-grok-plan.json "$base/plan.json"
-"$mars" supervise plan "$base/plan.json" --repo "$repo" --json
+"$mars" run --dry-run "$base/plan.json" --repo "$repo" --json
 ```
 
 [examples/supervise/mixed-codex-grok-plan.json](../examples/supervise/mixed-codex-grok-plan.json) assigns one direct, non-delegating
@@ -973,7 +982,7 @@ runtime evidence. Omitting it leaves task risk unknown; selection refuses with
 `task.risk must be known before candidate evaluation` even when preclaim passed.
 The non-spawning JSON plan check validates the document and replay. Loading,
 sniffing, or reopening a recorded queue does not apply repository conditions.
-`supervise plan --repo` refuses a writable plan when those conditions fail. It
+`mars run --dry-run --repo` refuses a writable plan when those conditions fail. It
 does not check live account/catalog eligibility or run the selector. Notes are opaque to
 that check, so parser success alone does not prove that an older executable
 understands the verification contract. The wrapper also probes goal lowering.
@@ -997,7 +1006,7 @@ import sys
 
 pathlib.Path(sys.argv[2]).write_text(json.loads(pathlib.Path(sys.argv[1]).read_text())["task"])
 PYGOAL
-"$mars" supervise plan --from-goal "$base/goal.md" --repo "$repo" --json > "$base/generated-plan.json"
+"$mars" run --dry-run --from-goal "$base/goal.md" --repo "$repo" --json > "$base/generated-plan.json"
 python3 - "$base/generated-plan.json" "$base/plan.json" <<'PYPLAN'
 import json
 import pathlib
@@ -1016,7 +1025,7 @@ plan["role_models"] = {"worker": {
 }}
 pathlib.Path(sys.argv[2]).write_text(json.dumps(plan, indent=2) + "\n")
 PYPLAN
-"$mars" supervise plan "$base/plan.json" --repo "$repo" --json
+"$mars" run --dry-run "$base/plan.json" --repo "$repo" --json
 ```
 
 Generated assignment ids can differ from the shipped plan. Do not substitute a
@@ -1066,11 +1075,11 @@ replace live catalog or authority gates. `models` arrays may be empty to retain
 the bundled rows; the optional file is unnecessary for that case. See the
 full [`ModelPrior` fields](../src/selection/types.rs#L317) for prior rows.
 
-Evidence from this checkout (`"$mars" supervise run --help` and
-`"$mars" supervise plan --help`, abbreviated):
+Use `"$mars" run --help` for execution options and
+`"$mars" run --dry-run --help` for validation options.
 
 ```text
-Usage: mars supervise run [OPTIONS] [SUPERVISOR_PLAN]
+Usage: mars run [OPTIONS] [SUPERVISOR_PLAN]
 Arguments:
   [SUPERVISOR_PLAN]  JSON supervisor plan file to run
 Options:
@@ -1078,7 +1087,7 @@ Options:
   --only-runtime <ONLY_RUNTIME>     Restrict selection and dispatch; requires matching --runtime and absolute --runtime-bin
   --prior-data <REPO_RELATIVE_FILE>  Repository-relative strict versioned operator prior/capability snapshot
 
-Usage: mars supervise plan [OPTIONS] [TASK_FILE]
+Dry-run form: mars run --dry-run [OPTIONS] [TASK_FILE]
   [TASK_FILE]  Plain-text task/spec file or JSON supervisor plan file
 ```
 
@@ -1096,7 +1105,7 @@ The explicit worker category check is in
 Validate locally without starting a runtime:
 
 ```bash
-"$mars" supervise plan "$base/plan.json" --repo "$repo" --json
+"$mars" run --dry-run "$base/plan.json" --repo "$repo" --json
 ```
 
 Check the existing machine-global state before launching either runtime:
@@ -1115,12 +1124,12 @@ Run the mixed plan:
 ```bash
 timeout --signal=TERM 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- \
-  "$mars" supervise run "$base/plan.json" \
+  "$mars" run "$base/plan.json" \
     --runtime codex --repo . --run-id "$run_id" --runtime-bin "$codex_executable" \
     --additional-runtime-bin "grok=$MARS_GROK_BIN" \
     --machine-global-config "$base/machine-global.json" \
     --machine-global-runtime-root-id runtime --json
-"$mars" supervise collect "$run_id" --repo "$repo" --json
+"$mars" collect "$run_id" --repo "$repo" --json
 ```
 The repeatable flag syntax is
 `--additional-runtime-bin RUNTIME=ABSOLUTE_EXECUTABLE`. Each additional runtime
@@ -1158,7 +1167,7 @@ check to `$OUT/machine-global-status.json` and `$OUT/machine-global-status.stder
 then copies the plan into a fresh directory under `$base`. It records the
 executable identity in `$OUT/mars-version.txt` and `$OUT/mars-sha256.txt`, validates the plan into
 `$OUT/checked-plan.json`, and lowers its exact task via non-spawning
-`supervise plan --from-goal` into `$OUT/generated-plan.json`. The generated plan
+`mars run --dry-run --from-goal` into `$OUT/generated-plan.json`. The generated plan
 and normalized checked plan must retain the same direct-worker verification
 contract, task, scope, resolved policy SHA-256 and source, assessment policy
 SHA-256 and provenance, and every routing feature value (including risk,
@@ -1664,10 +1673,10 @@ stricter routing comparison documented here.
 ### Development Codex network opt-in
 
 For an isolated development trial that needs the Codex named permission
-profile's network capability, add `--development-codex-network` to `mars supervise run`.
+profile's network capability, add `--development-codex-network` to `mars run`.
 It applies to that invocation's Codex assignments, nested Workers, parent
 continuation turns, review lenses, and generated follow-up runs. It defaults
-to off and must be supplied again when using `mars supervise run` to resume; query commands
+to off and must be supplied again when using `mars run` to resume; query commands
 do not enable it.
 
 This changes only `permissions.mars_external_codex.network.enabled`. The filesystem grants,

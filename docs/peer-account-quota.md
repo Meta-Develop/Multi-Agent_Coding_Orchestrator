@@ -1,6 +1,9 @@
 # Shared-account coordinator admission
 
-Use `mars supervise run PLAN --shared-account-trust FILE` with an explicit
+Run `mars --help` with the selected binary and continue only if its `Commands`
+section lists `run` as a top-level command.
+
+Use `mars run PLAN --shared-account-trust FILE` with an explicit
 owner-controlled trust file. See [the operator configuration schema](qualification/shared-peer-quota.md)
 for the local and registry-pinned SSH configuration. Each run captures its routes
 in the run-budget ledger, including across scheduler threads.
