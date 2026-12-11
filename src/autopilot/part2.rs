@@ -731,7 +731,7 @@ fn run_after_autopilot_safety_hook() {
 fn dirty_primary_paths(repo_path: &Path, runtime: SupervisorRuntime) -> Result<Vec<PathBuf>> {
     match runtime {
         SupervisorRuntime::Fake => {
-            let mut dirty = supervise::nonpublishable_simulation_dirty_primary_paths(repo_path)?;
+            let dirty = supervise::nonpublishable_simulation_dirty_primary_paths(repo_path)?;
             if dirty.len() > AUTOPILOT_STATUS_MAX_ENTRIES {
                 bail!(
                     "autopilot status reported {} paths, exceeding its limit of {}",
@@ -757,17 +757,14 @@ fn dirty_primary_paths(repo_path: &Path, runtime: SupervisorRuntime) -> Result<V
                     AUTOPILOT_STATUS_MAX_TOTAL_PATH_BYTES
                 );
             }
-            dirty.retain(|path| !is_local_runtime_path(path));
-            dirty.sort();
-            dirty.dedup();
-            Ok(dirty)
+            Ok(filter_local_runtime_paths(dirty))
         }
         _ => bounded_repository_dirty_paths(repo_path),
     }
 }
 
 fn bounded_repository_dirty_paths(repo_path: &Path) -> Result<Vec<PathBuf>> {
-    let mut dirty = crate::worktree::bounded_repository_status_paths(
+    let dirty = crate::worktree::bounded_repository_status_paths(
         repo_path,
         AUTOPILOT_STATUS_MAX_ENTRIES,
         AUTOPILOT_STATUS_MAX_TOTAL_PATH_BYTES,
@@ -776,15 +773,21 @@ fn bounded_repository_dirty_paths(repo_path: &Path) -> Result<Vec<PathBuf>> {
     .into_iter()
     .map(|(path, _status)| normalize_repo_relative_path(path))
     .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(filter_local_runtime_paths(dirty))
+}
+
+fn filter_local_runtime_paths(mut dirty: Vec<PathBuf>) -> Vec<PathBuf> {
     dirty.retain(|path| !is_local_runtime_path(path));
     dirty.sort();
     dirty.dedup();
-    Ok(dirty)
+    dirty
 }
 
 fn is_local_runtime_path(path: &Path) -> bool {
     path.starts_with(".mars")
         || path.starts_with(".mars-cache")
+        || path.starts_with(".maco")
+        || path.starts_with(".maco-cache")
         || path.starts_with(".agents/live")
         || path.starts_with(".agents/temp")
         || path.starts_with(".agents/storage")

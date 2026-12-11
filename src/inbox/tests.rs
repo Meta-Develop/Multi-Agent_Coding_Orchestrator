@@ -3,6 +3,38 @@ use crate::worktree::WorktreeManager;
 use serde_json::json;
 use tempfile::TempDir;
 
+#[test]
+fn dirty_primary_paths_ignores_untracked_legacy_runtime_roots() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = Repository::init_opts(
+        temp.path(),
+        git2::RepositoryInitOptions::new().external_template(false),
+    )?;
+    let exclude = repo.path().join("info/exclude");
+    fs::create_dir_all(repo.path().join("info"))?;
+    fs::write(&exclude, b"")?;
+    repo.config()?.set_str(
+        "core.excludesFile",
+        exclude.to_str().context("exclude path must be UTF-8")?,
+    )?;
+
+    for root in [".maco", ".maco-cache"] {
+        let path = Path::new(root).join("state");
+        fs::create_dir(temp.path().join(root))?;
+        fs::write(temp.path().join(&path), b"retained runtime state")?;
+        assert_eq!(repo.status_file(&path)?, git2::Status::WT_NEW, "{root}");
+    }
+    assert!(dirty_primary_paths(temp.path())?.is_empty());
+
+    fs::create_dir(temp.path().join("src"))?;
+    fs::write(temp.path().join("src/new.rs"), b"fn new() {}")?;
+    assert_eq!(
+        dirty_primary_paths(temp.path())?,
+        vec![PathBuf::from("src/new.rs")]
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn dirty_primary_paths_fails_closed_on_non_utf8_git_status_path() -> Result<()> {

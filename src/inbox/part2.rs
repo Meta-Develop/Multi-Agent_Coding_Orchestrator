@@ -585,6 +585,8 @@ fn permission_mode_label(mode: InboxPermissionMode) -> &'static str {
 fn is_ignored_runtime_path(path: &Path) -> bool {
     path.starts_with(".mars")
         || path.starts_with(".mars-cache")
+        || path.starts_with(".maco")
+        || path.starts_with(".maco-cache")
         || path.starts_with(".agents/live")
         || path.starts_with(".agents/temp")
         || path.starts_with(".agents/storage")

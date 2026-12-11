@@ -3044,6 +3044,39 @@ fn autopilot_plan_input_refuses_symlink_leaf_and_ancestor() {
 }
 
 #[test]
+fn dirty_path_filter_excludes_untracked_legacy_runtime_roots() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = create_committed_autopilot_repo(temp.path());
+    for root in [".maco", ".maco-cache", "src"] {
+        fs::create_dir(repo.join(root)).expect("create fixture directory");
+        fs::write(repo.join(root).join("entry.rs"), "fixture\n").expect("write fixture file");
+    }
+
+    let repository = crate::git_repository::open(&repo).expect("open fixture");
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(true);
+    let statuses = repository.statuses(Some(&mut options)).expect("git status");
+    let untracked = statuses
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry.status(), git2::Status::WT_NEW);
+            normalize_repo_relative_path(PathBuf::from(entry.path().expect("UTF-8 fixture path")))
+                .expect("repo-relative fixture path")
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        untracked,
+        BTreeSet::from(
+            [".maco/entry.rs", ".maco-cache/entry.rs", "src/entry.rs"].map(PathBuf::from)
+        )
+    );
+    assert_eq!(
+        filter_local_runtime_paths(untracked.into_iter().collect()),
+        vec![PathBuf::from("src/entry.rs")]
+    );
+}
+
+#[test]
 fn bounded_repository_status_detects_present_deleted_and_untracked_paths() {
     skip_without_containment!();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3054,6 +3087,10 @@ fn bounded_repository_status_detects_present_deleted_and_untracked_paths() {
 
     fs::create_dir_all(repo.join(".mars/runtime")).expect("runtime dir");
     fs::write(repo.join(".mars/runtime/ignored"), "ignored\n").expect("runtime file");
+    // The bounded Git backend's directory excludes do not match root-level files.
+    for root in [".maco", ".maco-cache"] {
+        fs::write(repo.join(root), "retained runtime file\n").expect("legacy runtime file");
+    }
     fs::write(repo.join("untracked.txt"), "untracked\n").expect("untracked");
     let dirty = bounded_repository_dirty_paths(&repo).expect("untracked status");
     assert_eq!(dirty, vec![PathBuf::from("untracked.txt")]);

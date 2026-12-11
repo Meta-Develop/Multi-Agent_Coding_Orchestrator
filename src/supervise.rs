@@ -647,6 +647,8 @@ const BREAKER_RECOVERY_GUIDANCE: &str = "inspect the breaker window and child ev
 const LOCAL_RUNTIME_ROOTS: &[&[u8]] = &[
     b".mars",
     b".mars-cache",
+    b".maco",
+    b".maco-cache",
     b".agents/temp",
     b".agents/storage",
     b".agents/live",
@@ -655,7 +657,14 @@ const LOCAL_RUNTIME_ROOTS: &[&[u8]] = &[
 #[cfg(unix)]
 const MANDATORY_WORKTREE_DIRECTORY_CONTROLS: &[&str] =
     &[".mars", ".mars-cache", ".codex", ".agents"];
-const PERMANENT_WORKTREE_CONTROL_ROOTS: &[&str] = &[".git", ".mars", ".mars-cache", ".codex"];
+const PERMANENT_WORKTREE_CONTROL_ROOTS: &[&str] = &[
+    ".git",
+    ".mars",
+    ".mars-cache",
+    ".codex",
+    ".maco",
+    ".maco-cache",
+];
 const POLICY_WORKTREE_CONTROL_FILES: &[&str] = &[
     ".gitignore",
     ".gitattributes",

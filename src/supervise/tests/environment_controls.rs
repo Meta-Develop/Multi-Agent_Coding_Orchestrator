@@ -507,12 +507,44 @@ fn issue32_child_command_exceptions_are_exactly_assignment_derived_policy_paths(
 }
 
 #[test]
+fn dirty_primary_status_ignores_untracked_legacy_runtime_roots() {
+    let (_temp, path) = injected_repository();
+    let repo = crate::git_repository::open(&path).expect("open injected repository");
+    let excludes = repo.path().join("info/exclude");
+    fs::write(&excludes, "").expect("clear fixture Git excludes");
+    repo.config()
+        .expect("open fixture Git config")
+        .set_str(
+            "core.excludesFile",
+            excludes.to_str().expect("Git excludes path"),
+        )
+        .expect("use fixture Git excludes");
+    for root in [".maco", ".maco-cache"] {
+        fs::create_dir(path.join(root)).expect("create retained runtime root");
+        fs::write(path.join(root).join("state"), "retained\n")
+            .expect("write retained runtime file");
+    }
+
+    assert!(repository_dirty_paths(&repo, "inspect primary status")
+        .expect("read legacy-only primary status")
+        .is_empty());
+
+    fs::write(path.join("untracked.txt"), "ordinary\n").expect("write ordinary untracked file");
+    assert_eq!(
+        repository_dirty_paths(&repo, "inspect primary status").expect("read dirty primary status"),
+        vec![PathBuf::from("untracked.txt")]
+    );
+}
+
+#[test]
 fn issue32_permanent_controls_and_policy_root_are_never_write_exceptions() {
     for forbidden in [
         ".git",
         ".git/config",
         ".mars/state.json",
         ".mars-cache/index",
+        ".maco/state.json",
+        ".maco-cache/index",
         ".codex/config.toml",
         ".agents",
     ] {

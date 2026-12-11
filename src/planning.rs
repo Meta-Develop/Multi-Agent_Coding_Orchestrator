@@ -3683,12 +3683,17 @@ fn remaining_inventory_time(deadline: Instant, phase: &str) -> Result<Duration> 
 }
 
 fn should_skip_dir(name: &str) -> bool {
-    matches!(name, ".git" | ".mars" | ".mars-cache" | "target")
+    matches!(
+        name,
+        ".git" | ".mars" | ".mars-cache" | ".maco" | ".maco-cache" | "target"
+    )
 }
 
 fn is_runtime_path(path: &Path) -> bool {
     path.starts_with(".mars")
         || path.starts_with(".mars-cache")
+        || path.starts_with(".maco")
+        || path.starts_with(".maco-cache")
         || path.starts_with("target")
         || path.starts_with(".agent/temp")
         || path.starts_with(".agent/storage")
@@ -5415,6 +5420,51 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 vec![PathBuf::from(".agents/skills/demo/SKILL.md")]
             );
         });
+    }
+
+    #[test]
+    fn planning_inventory_excludes_explicitly_named_gitignored_legacy_runtime_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        let git = git2::Repository::init(repo).expect("init repo");
+        write_file(
+            repo,
+            ".gitignore",
+            "/.maco/\n/.maco-cache/\n/docs/local.md\n",
+        );
+        for relative in [".maco/state.md", ".maco-cache/cache.md", "docs/local.md"] {
+            write_file(repo, relative, "# Local file\n");
+            assert!(
+                git.status_should_ignore(Path::new(relative))
+                    .expect("check Git ignore rule"),
+                "{relative} must be Git ignored"
+            );
+        }
+
+        let title = "Update `.maco/state.md`";
+        let body = "Review `.maco-cache/cache.md` and `docs/local.md`.";
+        assert_eq!(
+            named_paths_present_on_disk(repo, &format!("{title}\n{body}")),
+            vec![PathBuf::from("docs/local.md")]
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            skip_without_containment!();
+            run_contention_resilient_inventory_test(|| {
+                let mut diagnostics = TaskPathProposalDiagnostics::default();
+                let inventory = collect_planning_files(repo, title, body, &mut diagnostics)
+                    .expect("collect planning inventory");
+
+                assert!(inventory.files.contains(&PathBuf::from("docs/local.md")));
+                assert!(inventory
+                    .files
+                    .iter()
+                    .all(|path| !path.starts_with(".maco") && !path.starts_with(".maco-cache")));
+                assert_eq!(diagnostics.notes.len(), 1);
+                assert!(diagnostics.notes[0].contains("local.md"));
+            });
+        }
     }
 
     #[test]
