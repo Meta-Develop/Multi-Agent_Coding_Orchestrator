@@ -25,6 +25,9 @@ source packet and original test fixtures. Run qualifications serially. Preserve
 existing shared state, account selection and other runs; never reset them to
 make a fixture pass. Do not run these commands in an occupied working checkout.
 An existing selected account is required; these instructions do not set up auth.
+Before running the recipes, check that the selected MARS executable advertises
+the top-level `plan`, `run`, and `collect` commands. Earlier builds can interpret
+unrecognized command names as instructions.
 
 In Bash, set exact existing paths and a fresh private evidence directory:
 
@@ -33,6 +36,19 @@ export repo=/path/to/clean/qualification-checkout
 export mars=/path/to/accepted/mars
 export config=/path/to/existing/machine-global.json
 export OUT=/path/to/private/new-qualification-evidence
+
+require_qualification_commands() {
+  local root_help
+  root_help=$("$1" --help) || return 1
+  printf '%s\n' "$root_help" | awk '
+    /^Commands:$/ { commands = 1; next }
+    commands && !/^  / { commands = 0 }
+    commands && /^  [^ ]/ { found[$1] = 1 }
+    END { exit !(found["plan"] && found["run"] && found["collect"]) }
+  ' || { printf '%s\n' 'MARS must expose top-level plan, run, and collect commands.' >&2; return 1; }
+}
+require_qualification_commands "$mars" || exit 1
+
 umask 077
 mkdir -m 700 "$OUT" || exit 1
 cd "$repo" || exit 1

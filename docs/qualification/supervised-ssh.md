@@ -334,10 +334,13 @@ safe prelaunch discard and admission expiry across launch reconciliation.
 Use only an already trusted second host and a disposable repository. No live
 commands are part of deterministic testing. `MARS_BIN`, `SSH_PLAN`, `SSH_TRUST`,
 `COORD_REPO`, `EVIDENCE`, `RUN_ID`, and machine-global binding values below are
-reviewed operator inputs. The current candidate-only route cannot pass the full
+reviewed operator inputs. Define `require_qualification_commands` from the
+[shared qualification preparation](README.md) before using this recipe.
+The current candidate-only route cannot pass the full
 live acceptance gate; these commands exercise the available dispatch boundary:
 
 ```sh
+require_qualification_commands "$MARS_BIN" || exit 1
 "$MARS_BIN" plan "$SSH_PLAN" --repo "$COORD_REPO" --json > "$EVIDENCE/plan.json"
 systemd-run --user --scope --quiet -p Delegate=yes "$MARS_BIN" run "$SSH_PLAN" --repo "$COORD_REPO" --run-id "$RUN_ID" \
   --ssh-trust "$SSH_TRUST" --runtime codex --codex-bin codex \

@@ -16,7 +16,8 @@ RUN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUN)
 
 
-FLAT_COMMANDS = ('run', 'plan', 'status', 'collect', 'resume', 'feedback', 're-audit')
+FLAT_COMMANDS = ('run', 'plan', 'status', 'collect', 'resume', 'feedback', 're-audit', 'artifacts')
+GUEST_MARS = '/opt/mars tools/bin/mars'
 MODERN_HELP = ('Usage: mars [OPTIONS] <COMMAND>\n\nCommands:\n'
                + ''.join(f'  {name:<10}  Command description\n' for name in FLAT_COMMANDS)
                + '\nOptions:\n  -h, --help  Print help\n')
@@ -96,11 +97,11 @@ class LauncherTests(unittest.TestCase):
             with self.subTest(authority=authority):
                 arguments = ['run', '--repo', '.'] + authority
                 code, _, _ = self.cli(repo=r'C:\projects\example', arguments=arguments,
-                                      extra=['--state-dir', state])
+                                      extra=['--state-dir', state, '--wsl-mars', GUEST_MARS])
                 self.assertEqual(code, 0)
                 argv = self.run.call_args.args[0]
                 self.assertEqual(argv[5:9], ['--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT])
-                self.assertEqual(argv[9:12], ['mars-wsl-run', '/mnt/c/projects/example', 'mars'])
+                self.assertEqual(argv[9:12], ['mars-wsl-run', '/mnt/c/projects/example', GUEST_MARS])
                 self.assertEqual(argv[12:], ['--state-dir', state] + arguments)
         self.translate.assert_called_with(r'C:\projects\example', 'ExampleLinux', self.run)
         self.assertEqual(self.parity.call_count, 2)
@@ -218,7 +219,7 @@ class LauncherTests(unittest.TestCase):
     def test_literal_operands_do_not_become_state_or_authority_options(self):
         arguments = ['run', '--', '--state-dir=/literal',
                      '--machine-global-config=literal']
-        self.assertEqual(self.cli(arguments=arguments)[0], 0)
+        self.assertEqual(self.cli(arguments=arguments, extra=['--wsl-mars', GUEST_MARS])[0], 0)
         self.assertEqual(self.run.call_args.args[0][-len(arguments):], arguments)
 
     def test_state_selector_cannot_bypass_identity_or_read_only_mismatch_gate(self):
@@ -228,7 +229,8 @@ class LauncherTests(unittest.TestCase):
             for arguments in (['run'], ['doctor']):
                 with self.subTest(identity=identity, arguments=arguments):
                     self.parity.return_value = (version_output(), identity)
-                    self.assertEqual(self.cli(extra=state, arguments=arguments)[0], 1)
+                    extra = state + ['--wsl-mars', GUEST_MARS]
+                    self.assertEqual(self.cli(extra=extra, arguments=arguments)[0], 1)
         self.run.assert_not_called()
         self.parity.reset_mock()
         for mode in ('--plan', '--execute'):
@@ -254,6 +256,7 @@ class LauncherTests(unittest.TestCase):
                      '--machine-global-runtime-root-id', 'runtime']
         self.process_mock.side_effect = [
             SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
+            SimpleNamespace(returncode=0, stdout=GUEST_MARS + '\n'),
             SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
             SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
             SimpleNamespace(returncode=0, stdout=MODERN_HELP),
@@ -267,14 +270,17 @@ class LauncherTests(unittest.TestCase):
         calls = self.process_mock.call_args_list
         self.assertEqual(calls[0].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
             '--exec', '/usr/bin/wslpath', '-a', '-u', r'C:\example'])
-        self.assertEqual(calls[1].args[0], ['mars.exe', '--version'])
-        self.assertEqual(calls[2].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
-            '--exec', 'mars', '--version'])
+        self.assertEqual(calls[1].args[0][:8], ['wsl.exe', '--distribution', 'ExampleLinux',
+            '--cd', '/mnt/q/custom repo', '--exec', '/bin/sh', '-c'])
+        self.assertIn('command -v mars', calls[1].args[0][8])
+        self.assertEqual(calls[2].args[0], ['mars.exe', '--version'])
         self.assertEqual(calls[3].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
-            '--exec', 'mars', '--help'])
+            '--exec', GUEST_MARS, '--version'])
         self.assertEqual(calls[4].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+            '--exec', GUEST_MARS, '--help'])
+        self.assertEqual(calls[5].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
             '--cd', '/mnt/q/custom repo', '--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT,
-            'mars-wsl-run', '/mnt/q/custom repo', 'mars', '--state-dir', state] + arguments)
+            'mars-wsl-run', '/mnt/q/custom repo', GUEST_MARS, '--state-dir', state] + arguments)
         for call in calls:
             self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
             self.assertEqual(call.kwargs['creationflags'], 0x08000000)
@@ -381,7 +387,8 @@ class LauncherTests(unittest.TestCase):
         for arguments in (['run'], ['doctor'], ['--version'], ['--help']):
             for extra in ([], ['--allow-version-mismatch']):
                 with self.subTest(arguments=arguments, extra=extra):
-                    code, output, errors = self.cli(arguments=arguments, extra=extra)
+                    code, output, errors = self.cli(arguments=arguments,
+                                                   extra=extra + ['--wsl-mars', GUEST_MARS])
                     self.assertEqual(code, 1)
                     self.assertEqual(output, '')
                     self.assertEqual(errors[0]['level'], 'error')
@@ -394,14 +401,14 @@ class LauncherTests(unittest.TestCase):
     def test_matching_one_line_probes_never_launch_run(self):
         runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout='mars 0.3.0\n'),
                                    SimpleNamespace(returncode=0, stdout='mars 0.3.0\n')])
-        code, output, errors = self.cli(arguments=['run'], run=runner,
+        code, output, errors = self.cli(arguments=['run'], run=runner, extra=['--wsl-mars', GUEST_MARS],
                                         parity_probe=RUN.probe_parity)
         self.assertEqual(code, 1)
         self.assertEqual(output, '')
         self.assertIn('four-line structured build identity', errors[0]['error'])
         self.assertEqual([call.args[0] for call in runner.call_args_list],
                          [['mars.exe', '--version'],
-                          ['wsl.exe', '--distribution', 'ExampleLinux', '--exec', 'mars', '--version']])
+                          ['wsl.exe', '--distribution', 'ExampleLinux', '--exec', GUEST_MARS, '--version']])
         self.process_mock.assert_not_called()
 
     def test_structured_dirty_or_missing_identity_never_bypassed(self):
@@ -495,11 +502,11 @@ class LauncherTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 arguments = prefix + ['--from-goal', "goals/a 'quoted';$(id).md",
                                       '--repo', '.', '--json', '--label', '']
-                code, _, _ = self.cli(repo=repo, arguments=arguments)
+                code, _, _ = self.cli(repo=repo, arguments=arguments, extra=['--wsl-mars', GUEST_MARS])
                 self.assertEqual(code, 0)
                 command = self.run.call_args.args[0]
                 self.assertEqual(command[5:9], ['--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT])
-                self.assertEqual(command[9:12], ['mars-wsl-run', repo, 'mars'])
+                self.assertEqual(command[9:12], ['mars-wsl-run', repo, GUEST_MARS])
                 self.assertEqual(command[12:], arguments)
         self.assertNotIn('$(id)', RUN.SCOPE_SCRIPT)
         self.assertIn('Delegate=yes', RUN.SCOPE_SCRIPT)
@@ -513,14 +520,15 @@ class LauncherTests(unittest.TestCase):
                     '          run  Continued description\n'
                     '  runner  A different command\n'
                     '\nOptions:\n  run  An unrelated row\n')
-        guest = ['wsl.exe', '--distribution', 'ExampleLinux', '--exec', 'mars']
+        guest = ['wsl.exe', '--distribution', 'ExampleLinux', '--exec', GUEST_MARS]
         for name in FLAT_COMMANDS:
             with self.subTest(command=name):
                 runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=identity),
                                            SimpleNamespace(returncode=0, stdout=identity),
                                            SimpleNamespace(returncode=0, stdout=old_help)])
                 code, _, errors = self.cli(arguments=[name, 'plan.json', '--runtime', 'fake'],
-                                           run=runner, parity_probe=RUN.probe_parity)
+                                           extra=['--wsl-mars', GUEST_MARS], run=runner,
+                                           parity_probe=RUN.probe_parity)
                 self.assertEqual(code, 1)
                 self.assertIn(f'root help does not advertise {name}', errors[0]['error'])
                 self.assertEqual(runner.call_args_list, [
@@ -553,10 +561,19 @@ class LauncherTests(unittest.TestCase):
 
     def test_failed_guest_help_probe_refuses_launch(self):
         runner = Mock(return_value=SimpleNamespace(returncode=1, stdout=MODERN_HELP))
-        code, _, errors = self.cli(arguments=['run', 'plan.json'], run=runner)
+        code, _, errors = self.cli(arguments=['run', 'plan.json'], run=runner,
+                                   extra=['--wsl-mars', GUEST_MARS])
         self.assertEqual(code, 1)
         self.assertIn('Probe failed', errors[0]['error'])
         runner.assert_called_once()
+
+    def test_invalid_default_guest_path_refuses_before_parity_or_launch(self):
+        for output in ('bin/mars\n', '/opt/mars\n/other/mars\n', ''):
+            with self.subTest(output=output):
+                runner = Mock(return_value=SimpleNamespace(returncode=0, stdout=output))
+                self.assertEqual(self.cli(arguments=['run', 'plan.json'], run=runner)[0], 1)
+                runner.assert_called_once()
+                self.parity.assert_not_called()
 
     def test_bad_forwarded_repo_or_controls_refused_before_translation(self):
         for arguments in ([], ['doctor', '--repo', '/elsewhere'],

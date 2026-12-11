@@ -144,10 +144,9 @@ The current implementation covers a local-first command-line slice:
   task or JSON plan form, while `mars plan --from-goal <file>`
   explicitly decomposes a high-level goal/spec into a validated full supervisor
   plan.
-- `mars run <task-or-plan-file>` and
-  `mars run --from-goal <file>` accept the same mutually exclusive
-  positional-plan or high-level-goal inputs as `plan`, then execute
-  the resulting validated plan through the live supervisor gates. Optional
+- `mars run <plan.json>` executes a JSON supervisor plan.
+  `mars run --from-goal <file>` decomposes a goal or spec file and executes
+  the resulting validated plan through the same live supervisor gates. Optional
   `--role-category` stamps every assignment (and nested worker assignment) as
   `selection_source=operator_override`; omitting it keeps automatic selection
   derived from the plan role. Resume of an existing supervised run refuses a new
@@ -3896,7 +3895,7 @@ Use `mars -- <instruction>` if its first word matches a subcommand or starts
 with `-`, for example `mars -- review the parser`. Literal routing starts a
 live supervised run with normal account, model, and admission requirements;
 explicit subcommands and top-level options retain their normal meaning.
-`run` accepts a positional task/plan or decomposes
+`run` accepts a positional JSON supervisor plan or decomposes
 `--from-goal <file>` through the same planner as `plan`, then
 executes the validated plan through the live supervisor gates. Pass
 `--runtime fake` for the deterministic in-process Fake runtime. A bare

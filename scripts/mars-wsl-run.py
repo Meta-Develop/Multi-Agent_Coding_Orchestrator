@@ -13,7 +13,8 @@ import subprocess
 import sys
 
 
-FLAT_COMMANDS = frozenset(('run', 'plan', 'status', 'collect', 'resume', 'feedback', 're-audit'))
+FLAT_COMMANDS = frozenset(('run', 'plan', 'status', 'collect', 'resume', 'feedback',
+                           're-audit', 'artifacts'))
 
 
 class Refusal(ValueError):
@@ -113,6 +114,14 @@ def probe_parity(distro, windows_mars, wsl_mars, run):
     return (probe_output(run, [windows_mars, '--version']),
             probe_output(run, ['wsl.exe', '--distribution', distro, '--exec',
                                wsl_mars, '--version']))
+
+
+def resolve_guest_mars(distro, repo, run):
+    script = ('path=$(command -v mars) && [ -f "$path" ] && [ -x "$path" ] '
+              '&& exec /usr/bin/readlink -f -- "$path"')
+    output = probe_output(run, ['wsl.exe', '--distribution', distro, '--cd', repo,
+                                '--exec', '/bin/sh', '-c', script])
+    return executable(re.sub(r'\r?\n\Z', '', output))
 
 
 def check_guest_command(distro, wsl_mars, name, run):
@@ -302,14 +311,16 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
                          "DrvFs/9p Git operations can be slow. Follow Option A's Windows NVMe "
                          "repository layout; Option A' adds disposable ext4 Cargo targets only, "
                          'never source or Git metadata. See docs/OPERATOR_QUICKSTART.md.', repo=path)
-        planned = launch_command(args.distro, path, wsl_mars, arguments, state_dir)
         if args.plan:
+            planned = launch_command(args.distro, path, wsl_mars, arguments, state_dir)
             print(json.dumps({'schema': 1, 'mode': 'plan', 'distro': args.distro,
                               'repo': path, 'state_dir': state_dir, 'argv': planned,
                               'translation': 'unverified_standard_drive_mapping' if kind == 'windows' else 'declared_linux_path',
                               'version_parity': 'unchecked; execute probes before launch'},
                              sort_keys=True), file=stdout)
             return 0
+        if arguments[0] in FLAT_COMMANDS and args.wsl_mars is None:
+            wsl_mars = resolve_guest_mars(args.distro, path, run)
         native, guest = parity_probe(args.distro, windows_mars, wsl_mars, run)
         native_identity, guest_identity = version_identity(native), version_identity(guest)
         matches = native_identity == guest_identity
@@ -320,7 +331,7 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
                          'Diagnostic version mismatch override is active', windows=native, wsl=guest)
         if arguments[0] in FLAT_COMMANDS:
             check_guest_command(args.distro, wsl_mars, arguments[0], run)
-        return run(planned).returncode
+        return run(launch_command(args.distro, path, wsl_mars, arguments, state_dir)).returncode
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
         print(json.dumps({'schema': 1, 'level': 'error', 'error': str(error)},
                          sort_keys=True), file=stderr)
