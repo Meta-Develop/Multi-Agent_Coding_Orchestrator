@@ -81,12 +81,14 @@ For child dispatch specifically, that exact assignment must have a preceding
 or a prepared-but-pending assignment yields no dispatch evidence, while malformed
 records and a dispatch recorded after assignment completion remain structural
 errors.
-Direct `mars run` can resume the same command and run ID from its
-authenticated finalized source artifacts, so it does not rerun the source
-round. It can also recover an Autopilot-origin queue by presenting that exact
-authenticated source run, normalized plan, primary baseline, and retention
-binding: the queue slot is derived from those execution-basis fields, while the
-original Autopilot entrypoint and outer run ID remain immutable provenance.
+Before retrying with `mars run`, check that the selected binary's `--help`
+lists `run` as a top-level command. Direct `mars run` can resume the same
+command and run ID from its authenticated finalized source artifacts, so it
+does not rerun the source round. It can also recover an Autopilot-origin queue
+by presenting that exact authenticated source run, normalized plan, primary
+baseline, and retention binding. The queue slot is derived from those
+execution-basis fields, while the original Autopilot entrypoint and outer run ID
+remain immutable provenance.
 Autopilot outer-artifact interruption still has no safe same-command
 outer-artifact resume binding, and this design does not claim one.
 

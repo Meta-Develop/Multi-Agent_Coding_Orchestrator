@@ -161,10 +161,11 @@ trusted account observer to reconcile.
 
 An assignment may explicitly select `{"kind":"ssh","target":{...}}`. Omission
 keeps local execution. Plan data cannot load trust, install a transport, or change
-credentials. `mars run PLAN --ssh-trust TRUST.json` explicitly loads
-operator capabilities before parsing the plan. Unknown/mismatched targets refuse
-without Local fallback. Attached messaging, hosted pre-action review, non-Codex
-adapters, and additional native runtime capabilities remain unsupported.
+credentials. Before using `mars run PLAN --ssh-trust TRUST.json`, check that
+the selected binary's `--help` lists `run` as a top-level command. The command
+loads operator capabilities before parsing the plan. Unknown/mismatched targets
+refuse without Local fallback. Attached messaging, hosted pre-action review,
+non-Codex adapters, and additional native runtime capabilities remain unsupported.
 
 Create a private regular JSON file (mode 0600, owned by the invoking user), with
 no symbolic-link ancestors or hard links. Parent directories must not be writable

@@ -1,5 +1,8 @@
 # Shared account allowance admission
 
+Run `mars --help` with the selected binary and continue only if its `Commands`
+section lists `run` and `resume` as top-level commands.
+
 Opt in with `mars run PLAN --shared-account-trust FILE` alongside
 the normal run options. The same flag works with `--from-goal FILE` and
 explicit `--literal-goal TEXT`. Bare instruction rewriting treats this flag as
