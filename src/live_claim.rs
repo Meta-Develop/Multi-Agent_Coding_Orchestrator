@@ -2067,14 +2067,9 @@ fn raw_claim_entry_names(root: &SafeRoot, max_entries: usize) -> Result<Vec<OsSt
 }
 
 #[cfg(target_os = "linux")]
-fn recover_claim_fallback_transactions(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
-    recover_linked_claim_moves(root, lock)?;
-    let names = raw_claim_entry_names(
-        root,
-        MAX_CLAIM_ENTRIES.saturating_add(MAX_CLAIM_RESIDUE_ENTRIES),
-    )?;
+fn find_claim_fallback_transaction(names: &[OsString]) -> Result<Option<ClaimFallbackTransaction>> {
     let mut transaction = None;
-    for name in &names {
+    for name in names {
         let Some(parsed) = ClaimFallbackTransaction::parse(name)
             .context("claim fallback transaction residue is malformed")?
         else {
@@ -2086,7 +2081,17 @@ fn recover_claim_fallback_transactions(root: &SafeRoot, lock: &KernelStateLock) 
             );
         }
     }
-    let Some(transaction) = transaction else {
+    Ok(transaction)
+}
+
+#[cfg(target_os = "linux")]
+fn recover_claim_fallback_transactions(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
+    recover_linked_claim_moves(root, lock)?;
+    let names = raw_claim_entry_names(
+        root,
+        MAX_CLAIM_ENTRIES.saturating_add(MAX_CLAIM_RESIDUE_ENTRIES),
+    )?;
+    let Some(transaction) = find_claim_fallback_transaction(&names)? else {
         return Ok(());
     };
     verify_claim_board_lock(root, lock)

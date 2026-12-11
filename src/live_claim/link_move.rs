@@ -285,6 +285,8 @@ fn recover_linked_claim_moves(root: &SafeRoot, lock: &KernelStateLock) -> Result
         }
     }
     if let Some(intent) = intent {
+        // Check for competing fallback paths before changing either endpoint or the journal.
+        let _ = find_claim_fallback_transaction(&names)?;
         let name = &intent.name;
         let proof = read_linked_claim(&directory, name, 1)?;
         if !proof.bytes.is_empty() || claim_entry_stat(&directory, name)?.st_mode & 0o777 != 0o600 {

@@ -181,6 +181,77 @@ fn linked_existing_claim_recovers_displacement_and_publication_interruptions() -
 
 #[cfg(target_os = "linux")]
 #[test]
+fn interrupted_claim_link_preserves_board_with_duplicate_fallback_transactions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write_claim(
+        temp.path(),
+        "link-existing",
+        "owner",
+        "active",
+        "2026-05-20T00:00:00Z",
+    )?;
+    let root = SafeRoot::open_existing(claims_dir(temp.path()))?;
+    let lock = acquire_claim_board_lock(&root)?;
+    let (_, board) = load_stable_claim_board(&root, &lock)?;
+    let directory = open_claim_board_directory(&root)?;
+    let target = OsStr::new("link-existing.md");
+    let previous = board.entries.get(target).context("old generation")?;
+    let updated = claim_text(
+        "link-existing",
+        "owner",
+        "active",
+        "2026-05-20T00:01:00Z",
+        "src/claim.rs",
+    );
+    let staged = stage_claim_file(&directory, target, updated.as_bytes())?;
+    let transaction = ClaimFallbackTransaction::new(target, &board, previous, &staged)?;
+    let intent = ClaimLinkIntent::new(target, &transaction.name, previous);
+    {
+        let _fault = ClaimAtomicTestFaultGuard::install(
+            None,
+            Some(ClaimFallbackCrashPoint::LinkPublication),
+        );
+        CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
+        let error = move_regular_noreplace(&directory, target, &transaction.name)
+            .expect_err("hard-link interruption must leave its journal");
+        assert!(is_injected_claim_fallback_crash(&error));
+    }
+    let legacy = transaction
+        .name
+        .to_str()
+        .context("fallback transaction name")?
+        .replacen(
+            CLAIM_FALLBACK_RESIDUE_PREFIX,
+            LEGACY_CLAIM_FALLBACK_RESIDUE_PREFIX,
+            1,
+        );
+    let legacy_path = root.path().join(legacy);
+    fs::copy(root.path().join(&transaction.name), &legacy_path)?;
+    let journal = root.path().join(&intent.name);
+    let journal_before = fs::read(&journal)?;
+    let max_entries = MAX_CLAIM_ENTRIES + MAX_CLAIM_RESIDUE_ENTRIES;
+    let names_before = raw_claim_entry_names(&root, max_entries)?;
+
+    let error = prepare_claim_board(&root, &lock)
+        .expect_err("matching legacy and current fallbacks must fail closed");
+    assert!(format!("{error:#}").contains("duplicate or ambiguous fallback transaction residue"));
+    assert_eq!(raw_claim_entry_names(&root, max_entries)?, names_before);
+    assert_eq!(read_linked_claim(&directory, target, 2)?, *previous);
+    assert_eq!(
+        read_linked_claim(&directory, &transaction.name, 2)?,
+        *previous
+    );
+    assert_eq!(
+        read_entry_generation(&root, &staged.name, MAX_CLAIM_BYTES)?,
+        staged.generation
+    );
+    assert_eq!(fs::read(&legacy_path)?, previous.bytes);
+    assert_eq!(fs::read(&journal)?, journal_before);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn legacy_claim_link_intent_recovers_each_publication_phase() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
