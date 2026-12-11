@@ -104,7 +104,7 @@ const MAX_BOUND_VALIDATION_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_BOUND_VALIDATION_PATHS_PER_REPORT: usize = 8192;
 pub(crate) const DEFAULT_LOCAL_GIT_PROCESS_TIMEOUT_SECONDS: u64 = 120;
 pub(crate) const MAX_LOCAL_GIT_PROCESS_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
-pub(crate) const LOCAL_GIT_PROCESS_TIMEOUT_ENV: &str = "MACO_MERGE_LOCAL_GIT_TIMEOUT_SECONDS";
+pub(crate) const LOCAL_GIT_PROCESS_TIMEOUT_ENV: &str = "MARS_MERGE_LOCAL_GIT_TIMEOUT_SECONDS";
 const LOCAL_GIT_PROCESS_TIMEOUT_FLAG: &str = "--local-git-timeout-seconds";
 const LOCAL_GIT_PROCESS_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_LOCAL_GIT_PROCESS_TIMEOUT_SECONDS);
@@ -116,11 +116,16 @@ const GIT_STDIN_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const REPOSITORY_INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
 const PRIVATE_RUNTIME_OWNER_VERSION: u32 = 1;
-const PRIVATE_RUNTIME_OWNER_FILE: &str = "maco-runtime-owner.json";
-const PRIVATE_RUNTIME_LOCK_FILE: &str = ".maco-private-runtime.lock";
+const PRIVATE_RUNTIME_OWNER_FILE: &str = "mars-runtime-owner.json";
+const PRIVATE_RUNTIME_LOCK_FILE: &str = ".mars-private-runtime.lock";
+#[cfg(unix)]
+const PRIVATE_RUNTIME_LEASE_FILE: &str = ".mars-runtime-lease.lock";
 const PRIVATE_RUNTIME_OWNER_MAX_BYTES: u64 = 4 * 1024;
 #[cfg(unix)]
 const PRIVATE_RUNTIME_SCAN_MAX_DIRECTORIES: usize = 128;
+#[cfg(unix)]
+const PRIVATE_RUNTIME_RESERVATION_SCAN_MAX_ENTRIES: usize =
+    4 * PRIVATE_RUNTIME_SCAN_MAX_DIRECTORIES;
 #[cfg(unix)]
 const PRIVATE_RUNTIME_REMOVAL_MAX_ENTRIES: usize = 32 * 1024;
 #[cfg(unix)]
@@ -2533,21 +2538,62 @@ pub(crate) enum PrivateRuntimeKind {
     GhConfig,
 }
 
-impl PrivateRuntimeKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateRuntimeLayout {
+    Active,
     #[cfg(unix)]
-    fn prefix(self) -> &'static str {
+    Legacy,
+}
+
+impl PrivateRuntimeLayout {
+    fn owner_file(self) -> &'static str {
         match self {
-            Self::CandidateCapture => "maco-candidate-capture-",
-            Self::CandidateValidation => "maco-candidate-validation-",
-            Self::PublicationGit => "maco-publication-git-",
-            Self::GhConfig => "maco-gh-config-",
+            Self::Active => PRIVATE_RUNTIME_OWNER_FILE,
+            #[cfg(unix)]
+            Self::Legacy => "maco-runtime-owner.json",
         }
     }
 
-    fn owner_path(self, directory: &Path) -> PathBuf {
+    fn lock_file(self) -> &'static str {
         match self {
-            Self::CandidateValidation => directory.join(".git").join(PRIVATE_RUNTIME_OWNER_FILE),
-            _ => directory.join(PRIVATE_RUNTIME_OWNER_FILE),
+            Self::Active => PRIVATE_RUNTIME_LOCK_FILE,
+            #[cfg(unix)]
+            Self::Legacy => ".maco-private-runtime.lock",
+        }
+    }
+}
+
+impl PrivateRuntimeKind {
+    #[cfg(unix)]
+    fn prefix(self, layout: PrivateRuntimeLayout) -> &'static str {
+        match (layout, self) {
+            (PrivateRuntimeLayout::Active, Self::CandidateCapture) => "mars-candidate-capture-",
+            (PrivateRuntimeLayout::Active, Self::CandidateValidation) => {
+                "mars-candidate-validation-"
+            }
+            (PrivateRuntimeLayout::Active, Self::PublicationGit) => "mars-publication-git-",
+            (PrivateRuntimeLayout::Active, Self::GhConfig) => "mars-gh-config-",
+            (PrivateRuntimeLayout::Legacy, Self::CandidateCapture) => "maco-candidate-capture-",
+            (PrivateRuntimeLayout::Legacy, Self::CandidateValidation) => {
+                "maco-candidate-validation-"
+            }
+            (PrivateRuntimeLayout::Legacy, Self::PublicationGit) => "maco-publication-git-",
+            (PrivateRuntimeLayout::Legacy, Self::GhConfig) => "maco-gh-config-",
+        }
+    }
+
+    fn owner_path(self, directory: &Path, layout: PrivateRuntimeLayout) -> PathBuf {
+        match self {
+            Self::CandidateValidation => directory.join(".git").join(layout.owner_file()),
+            _ => directory.join(layout.owner_file()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn lease_path(self, directory: &Path) -> PathBuf {
+        match self {
+            Self::CandidateValidation => directory.join(".git").join(PRIVATE_RUNTIME_LEASE_FILE),
+            _ => directory.join(PRIVATE_RUNTIME_LEASE_FILE),
         }
     }
 }
@@ -2569,6 +2615,8 @@ pub(crate) struct PrivateRuntimeDirectory {
     path: PathBuf,
     owner: PrivateRuntimeOwner,
     directory_metadata: fs::Metadata,
+    #[cfg(unix)]
+    lease: Option<fs::File>,
     closed: bool,
 }
 

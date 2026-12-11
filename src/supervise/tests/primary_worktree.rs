@@ -344,7 +344,7 @@ fn primary_worker_contract_names_checkout_and_exact_scope() {
     let target = primary_target();
     let worktree = WorktreeRecord {
         name: assignment.id.clone(),
-        path: PathBuf::from("/tmp/maco-primary-contract"),
+        path: PathBuf::from("/tmp/mars-primary-contract"),
         branch: "primary_worktree".to_string(),
     };
     let claim = PathClaim {
@@ -356,17 +356,17 @@ fn primary_worker_contract_names_checkout_and_exact_scope() {
         plan: &plan,
         execution_target: Some(&target),
         assignment: &assignment,
-        run_dir: Path::new("/tmp/maco-primary-contract-run"),
+        run_dir: Path::new("/tmp/mars-primary-contract-run"),
         worktree: &worktree,
-        report_path: Path::new("/tmp/maco-primary-contract-run/incoming/child-a.json"),
+        report_path: Path::new("/tmp/mars-primary-contract-run/incoming/child-a.json"),
         schema_path: Path::new(
-            "/tmp/maco-primary-contract-run/schemas/orchestrator-review-report.schema.json",
+            "/tmp/mars-primary-contract-run/schemas/orchestrator-review-report.schema.json",
         ),
         worker_schema_path: Path::new(
-            "/tmp/maco-primary-contract-run/schemas/worker-report.schema.json",
+            "/tmp/mars-primary-contract-run/schemas/worker-report.schema.json",
         ),
         auditor_schema_path: Path::new(
-            "/tmp/maco-primary-contract-run/schemas/auditor-report.schema.json",
+            "/tmp/mars-primary-contract-run/schemas/auditor-report.schema.json",
         ),
         consultant: &SupervisorConsultantPlan::default(),
         claim_context: ChildPromptClaimContext {

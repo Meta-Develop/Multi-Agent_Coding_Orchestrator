@@ -107,7 +107,7 @@ fn init_source_repo(workspace: &Path) -> Result<(PathBuf, String, String)> {
 }
 
 fn supervise_run_count(artifact_owner: &Path) -> Result<usize> {
-    let runs = artifact_owner.join(".maco/o2/runs");
+    let runs = artifact_owner.join(".mars/o2/runs");
     if !runs.exists() {
         return Ok(0);
     }
@@ -125,7 +125,7 @@ fn production_cli_observes_actual_exit_mutation_and_unknown_and_retains_authenti
             {"id":"present", "command":["/bin/sh", "-c", "test -f README.md"]},
             {"id":"actual-failure", "command":["/bin/sh", "-c", "exit 17"]},
             {"id":"mutation", "command":["/bin/sh", "-c", "printf changed >> README.md"]},
-            {"id":"unavailable", "command":["/maco-missing-held-out-executable"]}
+            {"id":"unavailable", "command":["/mars-missing-held-out-executable"]}
         ]),
         16,
     )?;
@@ -465,7 +465,7 @@ fn real_provider_incomplete_tuple_is_refused_before_artifact_reservation() -> Re
         .args(["--runtime", "fake", "--runtime-bin", "/usr/bin/true"])
         .args([
             "--machine-global-config",
-            "/tmp/maco-machine-global.json",
+            "/tmp/mars-machine-global.json",
             "--machine-global-runtime-root-id",
             "runtime",
         ])
@@ -547,7 +547,7 @@ fn real_provider_cli_base<'a>(
         .arg(plan_path)
         .args([
             "--machine-global-config",
-            "/tmp/maco-machine-global.json",
+            "/tmp/mars-machine-global.json",
             "--machine-global-runtime-root-id",
             "runtime",
         ])
@@ -687,7 +687,7 @@ fn additional_runtime_bin_freeze_refuses_operator_program_mismatch_before_reserv
     let requested_canonical = requested_grok.canonicalize()?;
     assert_ne!(configured_canonical, requested_canonical);
     let before = supervise_run_count(&artifact_owner)?;
-    let parent_grok = std::env::var_os("MACO_GROK_BIN");
+    let parent_grok = std::env::var_os("MARS_GROK_BIN");
 
     let output = real_provider_cli_base(
         &mut Command::new(BIN),
@@ -697,7 +697,7 @@ fn additional_runtime_bin_freeze_refuses_operator_program_mismatch_before_reserv
         &base_commit,
         &plan_path,
     )
-    .env("MACO_GROK_BIN", &configured_grok)
+    .env("MARS_GROK_BIN", &configured_grok)
     .args([
         "--runtime",
         "codex",
@@ -719,7 +719,7 @@ fn additional_runtime_bin_freeze_refuses_operator_program_mismatch_before_reserv
         "stderr={stderr}"
     );
     assert_eq!(supervise_run_count(&artifact_owner)?, before);
-    assert_eq!(std::env::var_os("MACO_GROK_BIN"), parent_grok);
+    assert_eq!(std::env::var_os("MARS_GROK_BIN"), parent_grok);
     Ok(())
 }
 #[test]
@@ -747,6 +747,6 @@ fn model_mix_pilot_validate_only_is_offline_and_retains_no_run() -> anyhow::Resu
         inputs["effective_plan_sha256"].as_object().unwrap().len(),
         3
     );
-    assert!(!owner.join(".maco/o2/runs").exists());
+    assert!(!owner.join(".mars/o2/runs").exists());
     Ok(())
 }

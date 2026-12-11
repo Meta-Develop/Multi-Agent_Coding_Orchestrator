@@ -12,15 +12,15 @@ description = "Local-first multi-agent runtime system"
 license = "AGPL-3.0-or-later"
 readme = "README.md"
 documentation = "https://docs.rs/multi-agent-runtime-system"
-repository = "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator"
+repository = "https://github.com/Meta-Develop/Multi-Agent_Runtime_System"
 keywords = ["orchestration", "agents", "git", "worktree", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = [
     ".agent/**",
     ".agents/**",
     ".github/**",
-    ".maco/**",
-    ".maco-cache/**",
+    ".mars/**",
+    ".mars-cache/**",
     "AGENTS.md",
 ]
 default-run = "mars"
@@ -33,10 +33,6 @@ path = "src/bin/mars.rs"
 [[bin]]
 name = "multi-agent-runtime-system"
 path = "src/main.rs"
-
-[[bin]]
-name = "maco"
-path = "src/bin/maco.rs"
 
 [[bench]]
 name = "coordination"

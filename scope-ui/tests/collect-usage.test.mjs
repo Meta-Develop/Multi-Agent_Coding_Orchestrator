@@ -23,7 +23,7 @@ const script = fileURLToPath(new URL("../scripts/collect-usage.mjs", import.meta
 const directoryLinkType = process.platform === "win32" ? "junction" : "dir";
 
 function tempDir(t) {
-  const root = mkdtempSync(join(tmpdir(), "maco-collect-usage-test-"));
+  const root = mkdtempSync(join(tmpdir(), "mars-collect-usage-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
@@ -906,7 +906,7 @@ test("CLI links run outcomes, keeps invocations unchanged, and summarizes by out
   assert.deepEqual(doc.invocations[2], invocation({ optimization_run_id: "run-c", invocation_id: "inv-c", input_tokens: 10, output_tokens: 5 }));
 });
 
-test("CLI attributes an external manager transcript to its MACO run", (t) => {
+test("CLI attributes an external manager transcript to its MARS run", (t) => {
   const root = tempDir(t);
   writeRunTree(root, "run-1", { run_id: "run-1", success: true, accepted: true, publishable: true, status: "succeeded" }, [
     invocation({ optimization_run_id: "run-1", invocation_id: "inv-1", input_tokens: 100, output_tokens: 50 }),
@@ -1124,7 +1124,7 @@ test("renderSvg draws the four sections with role category shares", () => {
   assert.ok(svg.startsWith("<svg"));
   assert.ok(svg.trimEnd().endsWith("</svg>"));
   assert.match(svg, /<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
-  assert.match(svg, /MACO token usage shares/);
+  assert.match(svg, /MARS token usage shares/);
   assert.match(svg, /By role category/);
   assert.match(svg, /By requested model/);
   assert.match(svg, /By run outcome/);

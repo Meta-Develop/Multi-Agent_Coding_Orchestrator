@@ -53,23 +53,23 @@ use crate::{
     worktree::WorktreeRecord,
 };
 
-const CHILD_ENV: &str = "MACO_TEST_ASSIGNMENT_MESSAGING_CHILD";
+const CHILD_ENV: &str = "MARS_TEST_ASSIGNMENT_MESSAGING_CHILD";
 /// Parent fixture process: runs `assignment_messaging_ipc_acceptance` in an isolated helper (not the IPC child probe).
-const FIXTURE_HELPER_ENV: &str = "MACO_TEST_ASSIGNMENT_MESSAGING_FIXTURE_HELPER";
+const FIXTURE_HELPER_ENV: &str = "MARS_TEST_ASSIGNMENT_MESSAGING_FIXTURE_HELPER";
 #[cfg(target_os = "linux")]
 const VERIFIED_COMPLETION_MARKER: &str =
     "verified assignment IPC and disposable-peer isolation completed";
-const PHASE_ENV: &str = "MACO_TEST_MESSAGING_PHASE";
-const RESULT_ENV: &str = "MACO_TEST_RESULT_FILE";
-const CHILD_PROBE_FILE: &str = "maco-messaging-child-probe";
-/// Writable probe JSON outputs (assigned path); `.maco` stays read-only for the confined child.
+const PHASE_ENV: &str = "MARS_TEST_MESSAGING_PHASE";
+const RESULT_ENV: &str = "MARS_TEST_RESULT_FILE";
+const CHILD_PROBE_FILE: &str = "mars-messaging-child-probe";
+/// Writable probe JSON outputs (assigned path); `.mars` stays read-only for the confined child.
 const IPC_PROBE_RESULTS_DIR: &str = "ipc-probe-results";
-const FIXTURE_MANIFEST_REL: &str = ".maco/assignment-messaging-fixture.env";
-const FIXTURE_MANIFEST_EMBED: &str = "@@MACO_ASSIGNMENT_MESSAGING_FIXTURE_MANIFEST@@";
-const FIXTURE_STREAM_EMBED: &str = "@@MACO_ASSIGNMENT_MESSAGING_FIXTURE_STREAM@@";
-const DISPOSABLE_PEER_PID_ENV: &str = "MACO_TEST_DISPOSABLE_PEER_PID";
+const FIXTURE_MANIFEST_REL: &str = ".mars/assignment-messaging-fixture.env";
+const FIXTURE_MANIFEST_EMBED: &str = "@@MARS_ASSIGNMENT_MESSAGING_FIXTURE_MANIFEST@@";
+const FIXTURE_STREAM_EMBED: &str = "@@MARS_ASSIGNMENT_MESSAGING_FIXTURE_STREAM@@";
+const DISPOSABLE_PEER_PID_ENV: &str = "MARS_TEST_DISPOSABLE_PEER_PID";
 #[cfg(target_os = "linux")]
-const DISPOSABLE_PEER_SECRET_ENV: &str = "MACO_TEST_DUMMY_PEER_SECRET";
+const DISPOSABLE_PEER_SECRET_ENV: &str = "MARS_TEST_DUMMY_PEER_SECRET";
 const EXACT_FILTER_SIMULATED: &str =
     "supervise::assignment_execution::messaging_ipc_tests::assignment_messaging_ipc_at_least_once_from_simulated_grok_child";
 const EXACT_FILTER_VERIFIED: &str =
@@ -105,7 +105,7 @@ fn run_messaging_ipc_fixture_helper_subprocess(
     const HELPER_STDOUT_MAX_BYTES: usize = 64 * 1024;
 
     let mut environment = BTreeMap::from([(FIXTURE_HELPER_ENV.to_string(), "1".to_string())]);
-    for ambient_auth_override in ["GROK_AUTH_PATH", "MACO_GROK_AUTH_PATH", "GROK_HOME"] {
+    for ambient_auth_override in ["GROK_AUTH_PATH", "MARS_GROK_AUTH_PATH", "GROK_HOME"] {
         if std::env::var_os(ambient_auth_override).is_some() {
             environment.insert(ambient_auth_override.to_string(), String::new());
         }
@@ -294,11 +294,11 @@ fn refuse_disposable_peer_environ_exfiltration(peer_pid: u32) -> Result<()> {
 fn launch_environment(environment: &BTreeMap<String, String>) -> Result<(String, String)> {
     let endpoint = environment
         .get(ENV_MESSAGE_ENDPOINT)
-        .context("missing MACO_MESSAGE_ENDPOINT in child environment")?
+        .context("missing MARS_MESSAGE_ENDPOINT in child environment")?
         .clone();
     let bearer = environment
         .get(ENV_MESSAGE_TOKEN)
-        .context("missing MACO_MESSAGE_TOKEN in child environment")?
+        .context("missing MARS_MESSAGE_TOKEN in child environment")?
         .clone();
     Ok((endpoint, bearer))
 }
@@ -388,10 +388,10 @@ fn commit_fixture_repository(path: &Path) {
     let mut local = git2::Config::open(&repo.commondir().join("config"))
         .expect("open fixture local Git config");
     local
-        .set_str("user.name", "maco test")
+        .set_str("user.name", "mars test")
         .expect("set fixture author name");
     local
-        .set_str("user.email", "maco-test@example.invalid")
+        .set_str("user.email", "mars-test@example.invalid")
         .expect("set fixture author email");
     let mut index = repo.index().expect("fixture index");
     index
@@ -401,7 +401,7 @@ fn commit_fixture_repository(path: &Path) {
     let tree_id = index.write_tree().expect("write fixture tree");
     let tree = repo.find_tree(tree_id).expect("read fixture tree");
     let signature =
-        git2::Signature::now("maco test", "maco-test@example.invalid").expect("fixture signature");
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("fixture signature");
     repo.commit(Some("HEAD"), &signature, &signature, "fixture", &tree, &[])
         .expect("commit fixture");
 }
@@ -761,9 +761,9 @@ fn install_grok_provider_fixture(fixture_manifest: &Path) -> Result<(tempfile::T
 }
 
 fn set_grok_bin(program: &Path) {
-    // SAFETY: test-only MACO_GROK_BIN mutation.
+    // SAFETY: test-only MARS_GROK_BIN mutation.
     unsafe {
-        std::env::set_var("MACO_GROK_BIN", program);
+        std::env::set_var("MARS_GROK_BIN", program);
     }
 }
 
@@ -934,7 +934,7 @@ fn messaging_token_from_command(command: &ExternalAgentCommand) -> Result<String
         .into_iter()
         .find(|(key, _)| key == ENV_MESSAGE_TOKEN)
         .map(|(_, value)| value)
-        .context("missing MACO_MESSAGE_TOKEN in launch environment")
+        .context("missing MARS_MESSAGE_TOKEN in launch environment")
 }
 
 fn assignment_messaging_ipc_acceptance(
@@ -1044,7 +1044,7 @@ fn assignment_messaging_ipc_acceptance(
         machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
             config: machine_config,
             root_id: "runtime".to_string(),
-            owner: "maco-supervise".to_string(),
+            owner: "mars-supervise".to_string(),
             correction_correlation_id: RUN_SLUG.to_string(),
         }),
     };
@@ -1160,7 +1160,7 @@ fn assignment_messaging_ipc_acceptance(
         }
     };
     let worktree_root = preflight.worktree.path.clone();
-    for protected_root in [".maco", ".maco-cache", ".codex", ".agents"] {
+    for protected_root in [".mars", ".mars-cache", ".codex", ".agents"] {
         fs::create_dir_all(worktree_root.join(protected_root))?;
     }
     let probe_results_dir = worktree_root.join(IPC_PROBE_RESULTS_DIR);

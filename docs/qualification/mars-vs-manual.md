@@ -1,15 +1,15 @@
-# MACO versus manual leaf distribution
+# MARS versus manual leaf distribution
 
-MACO enters production use only when a paired comparison shows it is not worse
+MARS enters production use only when a paired comparison shows it is not worse
 than the current manual method on the quality gates below, and better on cost
 or wall-clock by the margin in the decision rule. The manual method is a root
 orchestrator that hand-writes prompts, dispatches headless implementation and
 review leaves, and merges only after independent review and hosted CI.
 
-This protocol reuses `maco evaluation` for the MACO arm's held-out checks,
+This protocol reuses `mars evaluation` for the MARS arm's held-out checks,
 usage, and coordination-token projection. It does not reuse the fake model-mix
 result documents. Those documents stay ineligible for production or default
-decisions. A model-mix pilot compares lanes inside MACO. It is not this gate.
+decisions. A model-mix pilot compares lanes inside MARS. It is not this gate.
 No live comparison has been run under this protocol.
 
 ## Arms
@@ -22,18 +22,18 @@ fixed for the sample. Neither arm may adopt the other's patch.
 
 The manual arm is the root orchestrator dispatching headless leaves
 (implementation, independent review, fix rounds) and merging after review and
-hosted CI. The root session is not a MACO process. Its provider usage export
+hosted CI. The root session is not a MARS process. Its provider usage export
 for that session is the coordination-token source. Leaf and reviewer usage are
 separate and count toward total tokens, not toward coordination tokens.
 
-The MACO arm is `maco supervise run` with those same lanes. When the task has
-held-out commands, run it as one `maco evaluation experiment` cell so the
+The MARS arm is `mars supervise run` with those same lanes. When the task has
+held-out commands, run it as one `mars evaluation experiment` cell so the
 summary below is produced for that plan. The plan, limits, and pricing contract
 are frozen before the first paid call. Commands that prepare a live cell
 without authorizing one:
 
 ```bash
-"$maco" evaluation experiment "$manifest" \
+"$mars" evaluation experiment "$manifest" \
   --validate-only --provider-plan "$plan" --json
 ```
 
@@ -71,7 +71,7 @@ it is not treated as zero.
 Record one private row per task per arm. Do not put secrets, account material,
 or raw transcripts in the row. The fields are:
 
-| Metric | MACO arm | Manual arm |
+| Metric | MARS arm | Manual arm |
 | --- | --- | --- |
 | Wall-clock to merge-ready | Clock from arm start through the final reviewed head whose required hosted CI is green. `wall_time_ms` on the evaluation cell is supervise duration only. Record both. Do not subtract CI queue time. | Same clock rule. |
 | Total tokens and reported cost per accepted change | `aggregate_reported_usage` and `aggregate_reported_cost_usd` when usage is complete and `priced_cost_complete` is true. Sum every attempt, including rejected ones. Divide by the count of changes accepted by both arms. | Provider usage and reported cost for the root, leaves, and reviewers, same inclusion rule. |
@@ -122,15 +122,15 @@ summary. Do not treat the default as zero.
 
 ## Decision rule
 
-MACO is better only when all of the following hold:
+MARS is better only when all of the following hold:
 
-1. Quality is not worse. For every task the manual arm passes, the MACO arm
+1. Quality is not worse. For every task the manual arm passes, the MARS arm
    passes the same gates: clean accept on the final head, required hosted CI
    green on that head, the same held-out commands when the task has them, and
    no later defect in the declared window. A task both arms fail is not a win.
-   If the manual arm passes and MACO does not, MACO is worse. Stop.
+   If the manual arm passes and MARS does not, MARS is worse. Stop.
 2. The later-defect window has closed. An open window withholds the decision.
-3. Coordination totals are known on every MACO row in the both-accepted subset.
+3. Coordination totals are known on every MARS row in the both-accepted subset.
    Unknown coordination cannot win and cannot be scored as zero.
 4. At least 12 tasks are accepted by both arms and have known cost, token, and
    merge-ready time. A known zero is not unknown. The primary economic
@@ -138,28 +138,28 @@ MACO is better only when all of the following hold:
    signs and of the 1.25 median. It is exactly one of total tokens per
    accepted change, reported cost per accepted change, or wall-clock to
    merge-ready. For each both-accepted task, compare that task's manual value
-   with its MACO value on this endpoint. The ordered sample has 12 values and
+   with its MARS value on this endpoint. The ordered sample has 12 values and
    its median is at least 1.25. For an even count the median is the arithmetic
    mean of the two central ordered values. The same endpoint's sign test must
    also pass. The other two of these three do not supply signs.
    Compare known token and cost numbers without dividing by zero:
-   - Both positive: the ordered value is manual divided by MACO.
+   - Both positive: the ordered value is manual divided by MARS.
    - Both zero: the arms are equal. The ordered value is 1. The pair is a
      tie. It is not unknown.
-   - MACO zero and manual positive: the pair is a MACO sign and orders above
+   - MARS zero and manual positive: the pair is a MARS sign and orders above
      every finite value.
-   - Manual zero and MACO positive: the ordered value is 0 and the pair is a
+   - Manual zero and MARS positive: the ordered value is 0 and the pair is a
      manual sign.
    A recorded wall-clock of zero is indeterminate. It is not a token or cost
    zero.
-   A MACO sign is a finite value >= 1.25, or the MACO-zero case above. A
+   A MARS sign is a finite value >= 1.25, or the MARS-zero case above. A
    manual sign is a finite value < 1, including 0. A tie is both-zero or a
    finite value in [1, 1.25). Any other unscored pair is indeterminate. Ties
    and indeterminate pairs are dropped from the sign test. Effective n is the
    number of signs that remain. The null is that each decisive sign is equally
-   likely. The gate is the exact two-sided sign test at 5% with the MACO
+   likely. The gate is the exact two-sided sign test at 5% with the MARS
    count strictly larger. Tie-free effective n of 12 passes only with at least
-   10 MACO signs. Six values of 0.9 and six of 1.6 have median 1.25 and
+   10 MARS signs. Six values of 0.9 and six of 1.6 have median 1.25 and
    sign-test p = 1, so they are not a win. Effective n below 12 does not meet
    this gate.
 5. The other two of these three endpoints each have 12 ordered values and a
@@ -168,8 +168,8 @@ MACO is better only when all of the following hold:
    sample short of 12. A cheaper arm that is slower, or a faster arm that
    costs more, is not better. Ratios of 2 on tokens, 2 on cost, and 0.5 on
    wall-clock in all 12 tasks are not a win.
-6. The median hosted-CI failure count for MACO is not higher than the manual
-   median. The median non-clean review rounds for MACO is not higher than the
+6. The median hosted-CI failure count for MARS is not higher than the manual
+   median. The median non-clean review rounds for MARS is not higher than the
    manual median.
 
 Anything else, including a mixed sample, a 1.25 median with a failed sign

@@ -101,4 +101,11 @@ with tempfile.TemporaryDirectory(prefix="operator-v1-fixtures-") as directory:
         assert q.planner_goal_bytes[-1] == q.task.encode()
     finally:
         q.doCleanups()
-    Path(__file__).with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
+    # Project the pinned envelope vocabulary without changing opaque evidence.
+    projected = (
+        json.dumps(result, indent=2)
+        .replace('"maco":', '"mars":')
+        .replace('"maco_observed_at":', '"mars_observed_at":')
+        .replace('"unit": "maco-workbench-', '"unit": "mars-workbench-')
+    )
+    Path(__file__).with_suffix(".json").write_text(projected + "\n")

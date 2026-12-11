@@ -1,5 +1,5 @@
 {
-  "id": "maco-default-model-capability-v2",
+  "id": "mars-default-model-capability-v2",
   "version": 2,
   "source": "agent-registry#38 dated 2026-07/08 priors; cost per accepted task; owner-policy gpt-6.1-sol all-Codex-role baseline dated 2026-10-22; owner request 2026-11-18 prefers gpt-6.2-sol",
   "models": [

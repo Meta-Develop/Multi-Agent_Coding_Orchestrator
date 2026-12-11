@@ -182,7 +182,7 @@ pub(super) fn retain_capacity_failure(
 /// Child environment key carrying the Mistral credential. Never argv/prompt/report.
 pub(super) const CREDENTIAL_ENV: &str = "MISTRAL_API_KEY";
 /// Operator-only dotenv source for the Mistral credential.
-pub(super) const CREDENTIAL_FILE_ENV: &str = "MACO_VIBE_CREDENTIAL_FILE";
+pub(super) const CREDENTIAL_FILE_ENV: &str = "MARS_VIBE_CREDENTIAL_FILE";
 /// Bounded read limit for the operator credential source.
 #[cfg(unix)]
 const CREDENTIAL_FILE_LIMIT_BYTES: usize = 64 * 1024;
@@ -417,7 +417,7 @@ pub(super) fn parse_dotenv_mistral_key(bytes: &[u8]) -> Result<String> {
 }
 
 /// Reads the explicit operator credential source with no-follow bounded safe parsing.
-/// There is no ambient fallback: absent `MACO_VIBE_CREDENTIAL_FILE` is `Ok(None)`.
+/// There is no ambient fallback: absent `MARS_VIBE_CREDENTIAL_FILE` is `Ok(None)`.
 pub(super) fn load_credential() -> Result<Option<String>> {
     let source = match std::env::var_os(CREDENTIAL_FILE_ENV) {
         Some(source) => source,
@@ -762,7 +762,7 @@ pub(super) fn verify_journal_shell(staging: &VibeStaging) -> Result<()> {
 /// Applies the private Vibe environment to the sanitized child environment map.
 /// The credential travels only as `MISTRAL_API_KEY`; it never reaches argv,
 /// the prompt, or public evidence. Production requires the operator credential
-/// source: a missing `MACO_VIBE_CREDENTIAL_FILE` fails closed instead of
+/// source: a missing `MARS_VIBE_CREDENTIAL_FILE` fails closed instead of
 /// launching an unauthenticated child.
 pub(super) fn apply_environment(
     staging: &VibeStaging,

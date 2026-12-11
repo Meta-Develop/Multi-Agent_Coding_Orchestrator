@@ -5,7 +5,7 @@ use super::{check, Check, Status};
 use serde::Deserialize;
 
 const SETUP: &str = "run scripts/mars-wsl-setup.ps1 -Check -Distro <name>; use its explicit setup mode or mars-wsl-bootstrap.py to repair prerequisites";
-const SELECT: &str = "prepare WSL2 with scripts/mars-wsl-setup.ps1; select it with MACO_WSL_DISTRO (otherwise the WSL default is used); start it explicitly, then rerun doctor";
+const SELECT: &str = "prepare WSL2 with scripts/mars-wsl-setup.ps1; select it with MARS_WSL_DISTRO (otherwise the WSL default is used); start it explicitly, then rerun doctor";
 const QUALIFY: &str = "run Linux mars doctor inside a delegated systemd user service, then launch supervised runs through the qualified WSL2 route";
 const ROOT_BUDGET_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const INVENTORY_MAX_ENTRIES: u64 = 4096;
@@ -130,7 +130,6 @@ struct Guest {
     helpers_available: [bool; super::STRICT_CONTAINMENT_HELPERS.len()],
     runtime_directory: Option<String>,
     mars: Option<GuestBinary>,
-    maco: Option<GuestBinary>,
     codex: Option<String>,
     // Keep older guest fixtures/observations readable. Absence is an explicit
     // warning, never evidence of storage readiness.
@@ -271,8 +270,8 @@ fn guest_storage_checks(storage: &serde_json::Value) -> Vec<Check> {
                     "/tmp",
                     "/var/tmp",
                     "~/agent-work",
-                    "~/maco-*",
-                    "~/.cache/maco-*",
+                    "~/mars-*",
+                    "~/.cache/mars-*",
                 ]
                 && inventory.matched_roots.len() <= 128
                 && inventory.home.as_deref().is_none_or(|home| {
@@ -330,7 +329,9 @@ fn inventory_root_allowed(root: &str, home: Option<&str>) -> bool {
             && !home.ends_with('/')
             && home.len() <= 4096
             && !home.chars().any(char::is_control)
-            && !home.split('/').any(|part| matches!(part, "." | ".."))
+            && !home
+                .split('/')
+                .any(|part| matches!(part, "." | ".." | ".mars" | ".maco"))
     }) else {
         return false;
     };
@@ -342,12 +343,12 @@ fn inventory_root_allowed(root: &str, home: Option<&str>) -> bool {
     };
     relative == "agent-work"
         || (!relative.contains('/')
-            && relative.starts_with("maco-")
+            && relative.starts_with("mars-")
             && relative.len() > 5
             && !relative.chars().any(char::is_control))
         || relative.strip_prefix(".cache/").is_some_and(|name| {
             !name.contains('/')
-                && name.starts_with("maco-")
+                && name.starts_with("mars-")
                 && name.len() > 5
                 && !name.chars().any(char::is_control)
         })
@@ -363,7 +364,7 @@ fn collect(probe: &impl WslDoctorProbe, selected: Option<&str>) -> WslSnapshot {
         if selected.is_some_and(|name| {
             name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control)
         }) {
-            return Err("MACO_WSL_DISTRO must contain a nonempty distribution name".into());
+            return Err("MARS_WSL_DISTRO must contain a nonempty distribution name".into());
         }
         let installed = distributions(&probe.observe(&Observation::Distributions)?)?;
         let mut selected_distributions = installed.into_iter().filter(|distro| match selected {
@@ -496,24 +497,18 @@ fn evaluate_windows_wsl_route(
         ),
         Err(error) => check("wsl_runtime_directory", Status::Warn, error, SETUP),
     });
-    for (id, name, binary) in [
-        ("wsl_mars_version", "mars", guest.map(|g| &g.mars)),
-        ("wsl_maco_version", "maco", guest.map(|g| &g.maco)),
-    ] {
-        checks.push(match binary {
-            Err(error) => check(id, Status::Warn, error, SETUP),
-            Ok(None) if name == "maco" && guest.is_ok_and(|g| g.mars.is_some()) => check(id, Status::Warn,
-                "optional legacy Linux maco binary is absent; use mars", "use the Linux mars executable for supervised runs"),
-            Ok(None) => check(id, Status::Fail,
-                &format!("Linux-side {name} binary missing or fails system-file policy; native version={native_version}"), SETUP),
-            Ok(Some(binary)) => {
-                let version = binary.version.as_deref().unwrap_or("unknown");
-                check(id, if version == native_version { Status::Pass } else { Status::Fail },
-                    &format!("{}: Linux {name} version={version}; native version={native_version}; package-version parity only", binary.path),
-                    "install matching Linux mars/maco binaries using scripts/mars-wsl-setup.ps1; rerun doctor and qualify the guest launch")
-            }
-        });
-    }
+    let id = "wsl_mars_version";
+    checks.push(match guest.map(|g| &g.mars) {
+        Err(error) => check(id, Status::Warn, error, SETUP),
+        Ok(None) => check(id, Status::Fail,
+            &format!("Linux-side mars binary missing or fails system-file policy; native version={native_version}"), SETUP),
+        Ok(Some(binary)) => {
+            let version = binary.version.as_deref().unwrap_or("unknown");
+            check(id, if version == native_version { Status::Pass } else { Status::Fail },
+                &format!("{}: Linux mars version={version}; native version={native_version}; package-version parity only", binary.path),
+                "install matching Linux mars using scripts/mars-wsl-setup.ps1; rerun doctor and qualify the guest launch")
+        }
+    });
     checks.push(match guest {
         Ok(Guest { codex: Some(path), .. }) => check("wsl_runtime_executable", Status::Pass,
             &format!("guest Codex executable: {path} (system-file policy observation only; not runtime qualification)"), SETUP),
@@ -637,7 +632,7 @@ def binary(name):
         if path:
             words = query([path, '--version']).splitlines()
             tokens = words[0].split() if words else []
-            version = tokens[1] if len(tokens) == 2 and tokens[0] in ('mars', 'maco', 'multi-agent-runtime-system') else None
+            version = tokens[1] if len(tokens) == 2 and tokens[0] in ('mars', 'multi-agent-runtime-system') else None
             return {'path': path, 'version': version}
     return None
 
@@ -701,7 +696,7 @@ def root_budget():
         return {'error': 'root statvfs unavailable or invalid'}
 
 def temp_inventory():
-    paths = ['/tmp', '/var/tmp', '~/agent-work', '~/maco-*', '~/.cache/maco-*']
+    paths = ['/tmp', '/var/tmp', '~/agent-work', '~/mars-*', '~/.cache/mars-*']
     max_entries, max_depth = 4096, 6
     result = {'paths': paths, 'home': None, 'home_owned': False, 'matched_roots': [],
               'count': 0, 'total_bytes': None,
@@ -711,9 +706,11 @@ def temp_inventory():
     deadline = time.monotonic() + 1.0
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     owner_uid = os.getuid()
-    excluded = {'.ssh', '.gnupg', '.codex', '.claude', '.aws', '.azure', '.config',
-                '.kube', '.maco', '.git', 'auth.json', 'credentials', 'credentials.json',
-                'stored-accounts.json', '.env'}
+    runtime_dirs = {'.mars', '.maco'}
+    excluded = runtime_dirs | {'.ssh', '.gnupg', '.codex', '.claude', '.aws', '.azure',
+                               '.config', '.kube', '.git',
+                               'auth.json', 'credentials', 'credentials.json',
+                               'stored-accounts.json', '.env'}
 
     def incomplete(message):
         result['complete'] = False
@@ -787,7 +784,7 @@ def temp_inventory():
     def held_directory(path):
         parts = path.split('/')
         if (not path.startswith('/') or len(parts) > 32
-                or any(part in ('.', '..') for part in parts)):
+                or any(part in ('.', '..') or part in runtime_dirs for part in parts)):
             raise ValueError('invalid bounded inventory path')
         current = os.open('/', flags)
         try:
@@ -834,7 +831,7 @@ def temp_inventory():
                     # Every inspected name consumes the shared limit. Unrelated
                     # HOME/cache entries are never statted, opened or descended.
                     result['count'] += 1
-                    if entry.name.startswith('maco-') and len(entry.name) > 5:
+                    if entry.name.startswith('mars-') and len(entry.name) > 5:
                         scan_root(parent, entry.name, path + '/' + entry.name, owned=True, allow_file=True)
         except OSError:
             incomplete('HOME pattern enumeration unreadable')
@@ -901,7 +898,7 @@ ready = (uid != 0 and manager.startswith('/user.slice/') and manager.endswith('/
          and (cgroup / 'cgroup.controllers').is_file() and (cgroup / 'cgroup.kill').is_file()
          and os.access(cgroup / 'cgroup.procs', os.W_OK))
 codex = None
-pin = pathlib.Path('/etc/maco/trusted-codex')
+pin = pathlib.Path('/etc/mars/trusted-codex')
 if os.path.lexists(pin):
     try:
         # Pins may not be symlinks, including their directory ancestors.
@@ -933,7 +930,7 @@ print(json.dumps({'systemd': read('/proc/1/comm') == 'systemd',
                   'helpers_available': [bool(path) for path in helpers],
                   'runtime_directory': str(runtime) if private_runtime else None,
                   'delegated_cgroup': bool(ready), 'mars': binary('mars'),
-                  'maco': binary('maco'), 'codex': codex,
+                  'codex': codex,
                   'storage': {'drvfs': drvfs_mounts(), 'root_budget': root_budget(),
                               'temp_inventory': temp_inventory()}}))
 "#;
@@ -955,12 +952,12 @@ pub(super) fn collect_native() -> crate::host_storage::WslRoute {
 
 #[cfg(all(target_os = "windows", not(test)))]
 fn collect_native_snapshot() -> WslSnapshot {
-    let selected = std::env::var("MACO_WSL_DISTRO");
+    let selected = std::env::var("MARS_WSL_DISTRO");
     match selected {
         Ok(name) => collect(&native::NativeProbe, Some(&name)),
         Err(std::env::VarError::NotPresent) => collect(&native::NativeProbe, None),
         Err(_) => WslSnapshot {
-            distribution: Err("MACO_WSL_DISTRO is not valid Unicode".into()),
+            distribution: Err("MARS_WSL_DISTRO is not valid Unicode".into()),
             guest: Err("guest probe skipped: invalid distribution selection".into()),
         },
     }
@@ -980,7 +977,7 @@ mod storage_tests {
                 "complete": true, "error": null},
             "root_budget": {"total_bytes": 16 * ROOT_BUDGET_BYTES,
                 "used_bytes": ROOT_BUDGET_BYTES - 1, "available_bytes": 0, "error": null},
-            "temp_inventory": {"paths": ["/tmp", "/var/tmp", "~/agent-work", "~/maco-*", "~/.cache/maco-*"], "count": 2,
+            "temp_inventory": {"paths": ["/tmp", "/var/tmp", "~/agent-work", "~/mars-*", "~/.cache/mars-*"], "count": 2,
                 "home": "/home/fixture", "home_owned": true, "matched_roots": ["/tmp", "/var/tmp"], "excluded_entries": 0,
                 "total_bytes": 0, "observed_bytes_lower_bound": 0, "complete": true,
                 "max_entries": INVENTORY_MAX_ENTRIES, "max_depth": INVENTORY_MAX_DEPTH,
@@ -1119,13 +1116,13 @@ mod storage_tests {
         assert_eq!(status(&partial, "wsl_temp_inventory"), Status::Warn);
         for (path, allowed) in [
             ("/home/fixture/agent-work", true),
-            ("/home/fixture/maco-source", true),
-            ("/home/fixture/.cache/maco-temp", true),
-            ("/home/fixture2/maco-source", false),
+            ("/home/fixture/mars-source", true),
+            ("/home/fixture/.cache/mars-temp", true),
+            ("/home/fixture2/mars-source", false),
             ("/home/fixture/.ssh", false),
             ("/home/fixture/.cache/other", false),
-            ("/home/fixture/maco-source/nested", false),
-            ("/home/fixture/maco-", false),
+            ("/home/fixture/mars-source/nested", false),
+            ("/home/fixture/mars-", false),
         ] {
             assert_eq!(
                 inventory_root_allowed(path, Some("/home/fixture")),
@@ -1179,7 +1176,7 @@ mod storage_tests {
                 "systemd": true, "cgroup_v2": true, "delegated_cgroup": true,
                 "helpers_available": [true, true, true, true, true, true, true],
                 "runtime_directory": "/run/user/1000", "codex": "/usr/bin/codex",
-                "mars": {"path": "/usr/bin/mars", "version": "fixture"}, "maco": null
+                "mars": {"path": "/usr/bin/mars", "version": "fixture"}
             }))
             .unwrap()),
         };
@@ -1191,7 +1188,7 @@ mod storage_tests {
     fn storage_extension_keeps_legacy_route_contract_and_never_qualifies_launches() {
         let mut snapshot = guest_snapshot(None);
         let legacy = evaluate_windows_wsl_route(&snapshot, "fixture");
-        assert_eq!(legacy.checks.len(), 11);
+        assert_eq!(legacy.checks.len(), 10);
         assert!(legacy
             .checks
             .iter()
@@ -1200,7 +1197,7 @@ mod storage_tests {
                 && row.reason.contains("storage observations missing")));
         snapshot.guest.as_mut().unwrap().storage = Some(fixture());
         let extended = evaluate_windows_wsl_route(&snapshot, "fixture");
-        assert_eq!(extended.checks.len(), 14);
+        assert_eq!(extended.checks.len(), 13);
         assert!(extended
             .checks
             .iter()
@@ -1405,9 +1402,9 @@ class Filesystem:
         return Entries([types.SimpleNamespace(name=path.rsplit('/', 1)[1])
             for path in self.nodes if path != '/' and path.rsplit('/', 1)[0] == root])
 
-def scan(fs, clock=None):
+def scan(fs, clock=None, home='/home/fixture'):
     namespace['os'] = fs
-    namespace['pathlib'] = types.SimpleNamespace(Path=types.SimpleNamespace(home=lambda: '/home/fixture'))
+    namespace['pathlib'] = types.SimpleNamespace(Path=types.SimpleNamespace(home=lambda: home))
     namespace['time'] = types.SimpleNamespace(monotonic=clock or (lambda: 0))
     result = namespace['temp_inventory']()
     assert not fs.fds, fs.fds
@@ -1424,14 +1421,14 @@ result = scan(fs)
 assert result['complete'] and result['total_bytes'] == 9 and result['symlinks_skipped'] == 1, result
 assert '/tmp/link' not in fs.opened and '/private' not in fs.opened
 fs = Filesystem()
-for path in ('/home/fixture/agent-work', '/home/fixture/maco-copy', '/home/fixture/.cache',
-             '/home/fixture/.cache/maco-old', '/home/fixture/agent-work/repo',
+for path in ('/home/fixture/agent-work', '/home/fixture/mars-copy', '/home/fixture/.cache',
+             '/home/fixture/.cache/mars-old', '/home/fixture/agent-work/repo',
              '/home/fixture/agent-work/repo/.agents', '/home/fixture/agent-work/repo/.agents/temp',
              '/home/fixture/agent-work/repo/.worktrees'):
     fs.add(path, stat.S_IFDIR)
 for path, size in (('/home/fixture/agent-work/source', 11),
-                   ('/home/fixture/maco-copy/source', 13),
-                   ('/home/fixture/.cache/maco-old/temp', 17),
+                   ('/home/fixture/mars-copy/source', 13),
+                   ('/home/fixture/.cache/mars-old/temp', 17),
                    ('/home/fixture/agent-work/repo/.agents/temp/old', 19),
                    ('/home/fixture/agent-work/repo/.worktrees/old', 23)):
     fs.add(path, size=size)
@@ -1439,8 +1436,8 @@ for path in ('/home/fixture/.ssh', '/home/fixture/unrelated', '/home/fixture/.ca
     fs.add(path, stat.S_IFDIR)
 result = scan(fs)
 assert result['complete'] and result['total_bytes'] == 83, result
-assert set(result['matched_roots']) == {'/home/fixture/agent-work', '/home/fixture/maco-copy',
-    '/home/fixture/.cache/maco-old', '/tmp', '/var/tmp'}, result
+assert set(result['matched_roots']) == {'/home/fixture/agent-work', '/home/fixture/mars-copy',
+    '/home/fixture/.cache/mars-old', '/tmp', '/var/tmp'}, result
 assert not any(path in fs.statted for path in ('/home/fixture/.ssh', '/home/fixture/unrelated',
     '/home/fixture/.cache/unrelated'))
 fs.add('/home/fixture/agent-work/.codex', stat.S_IFDIR)
@@ -1459,7 +1456,7 @@ assert '/home/fixture/agent-work/auth.json' not in fs.statted
 assert '/home/fixture/agent-work/repo/.agents/storage' not in fs.statted
 # R3: entire Git metadata is excluded before even statting the .git entry.
 # Keep the earlier .agents/temp and .worktrees payloads in the lower bound.
-for root in ('/home/fixture/maco-copy', '/home/fixture/agent-work/repo'):
+for root in ('/home/fixture/mars-copy', '/home/fixture/agent-work/repo'):
     for suffix in ('/.git', '/.git/maco', '/.git/maco/state'):
         fs.add(root + suffix, stat.S_IFDIR)
     fs.add(root + '/.git/maco/state/repository-auth-key-v1', size=123)
@@ -1472,9 +1469,27 @@ for observed in (fs.statted, fs.opened, fs.scanned):
     assert not any('.git' in path.split('/') for path in observed), observed
 assert '/home/fixture/agent-work/repo/.agents/temp/old' in fs.statted
 assert '/home/fixture/agent-work/repo/.worktrees/old' in fs.statted
+for root in ('/tmp', '/home/fixture/agent-work/repo'):
+    for runtime_dir in ('.mars', '.maco'):
+        fs.add(root + '/' + runtime_dir, stat.S_IFDIR)
+        fs.add(root + '/' + runtime_dir + '/state', size=999)
+fs.statted, fs.opened, fs.scanned = [], [], []
+result = scan(fs)
+assert not result['complete'] and result['total_bytes'] is None, result
+assert result['observed_bytes_lower_bound'] == 83 and result['excluded_entries'] == 10, result
+for observed in (fs.statted, fs.opened, fs.scanned):
+    assert not any({'.mars', '.maco'}.intersection(path.split('/')) for path in observed), observed
+for runtime_dir in ('.mars', '.maco'):
+    fs = Filesystem()
+    fs.add('/home/' + runtime_dir, stat.S_IFDIR)
+    home = '/home/' + runtime_dir + '/guest'
+    fs.add(home, stat.S_IFDIR)
+    result = scan(fs, home=home)
+    assert not result['complete'] and not result['home_owned'], result
+    assert '/home/' + runtime_dir not in fs.statted
 fs = Filesystem()
-fs.add('/home/fixture/maco-link', stat.S_IFLNK)
-assert not scan(fs)['complete'] and '/home/fixture/maco-link' not in fs.opened
+fs.add('/home/fixture/mars-link', stat.S_IFLNK)
+assert not scan(fs)['complete'] and '/home/fixture/mars-link' not in fs.opened
 fs = Filesystem()
 fs.add('/home/fixture/agent-work', stat.S_IFDIR, uid=2000)
 assert not scan(fs)['complete'] and '/home/fixture/agent-work' not in fs.opened
@@ -1485,10 +1500,10 @@ fs = Filesystem()
 fs.add('/home/fixture/.cache', stat.S_IFLNK)
 assert not scan(fs)['complete'] and '/home/fixture/.cache' not in fs.scanned
 fs = Filesystem()
-fs.add('/home/fixture/maco-archive.tar', size=29)
+fs.add('/home/fixture/mars-archive.tar', size=29)
 assert scan(fs)['total_bytes'] == 29
 fs = Filesystem()
-for number in range(129): fs.add('/home/fixture/maco-' + str(number), stat.S_IFDIR)
+for number in range(129): fs.add('/home/fixture/mars-' + str(number), stat.S_IFDIR)
 result = scan(fs)
 assert not result['complete'] and len(result['matched_roots']) == 128, result
 fs = Filesystem()

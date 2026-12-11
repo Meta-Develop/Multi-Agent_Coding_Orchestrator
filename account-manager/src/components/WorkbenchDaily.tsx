@@ -206,7 +206,7 @@ export default function WorkbenchDailyControls({
         <h3 className="font-semibold">Existing Orca Bots &amp; automations</h3>
         <p className="my-2 text-sm">
           Open the verified selected workspace, then inspect existing workflows
-          in Orca’s first-party management. These are separate from MACO
+          in Orca’s first-party management. These are separate from MARS
           templates and run instances. Choose the matching project in Orca; its
           bot and automation inventories are global.
         </p>

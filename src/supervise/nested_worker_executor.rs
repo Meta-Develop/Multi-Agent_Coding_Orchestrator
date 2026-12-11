@@ -1155,7 +1155,7 @@ mod tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-retention.json"),
                 root_id: "runtime".into(),
-                owner: "maco-supervise".into(),
+                owner: "mars-supervise".into(),
                 correction_correlation_id: run_id.as_str().into(),
             }),
         };
@@ -1241,7 +1241,7 @@ mod tests {
             let selection: ExecutorSelection =
                 serde_json::from_value(json!({"kind":"ssh", "target":{
                     "host_id":"test-peer", "endpoint":"test.invalid", "user":"runner", "port":2222,
-                    "helper":"/opt/maco/helper", "root":"/srv/maco/workspaces"
+                    "helper":"/opt/mars/helper", "root":"/srv/mars/workspaces"
                 }}))?;
             #[cfg(target_os = "linux")]
             if ssh_cleaned {
@@ -1380,7 +1380,7 @@ mod tests {
             run.codex_permissions = Some(crate::external_agent::CodexPermissionEvidence {
                 codex_version: "0.142.3".into(),
                 minimum_version: "0.138.0".into(),
-                permission_profile: "maco_external_codex".into(),
+                permission_profile: "mars_external_codex".into(),
                 workspace_access: command.workspace_access,
                 network_enabled: false,
                 argv_digest: "fixture".into(),

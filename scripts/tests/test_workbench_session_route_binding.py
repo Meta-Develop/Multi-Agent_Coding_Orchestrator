@@ -26,8 +26,8 @@ SPEC.loader.exec_module(SESSION)
 
 
 class Host:
-    def __init__(self, repo, gitdir, maco):
-        self.repo, self.gitdir, self.maco = str(repo), str(gitdir), str(maco)
+    def __init__(self, repo, gitdir, mars):
+        self.repo, self.gitdir, self.mars = str(repo), str(gitdir), str(mars)
         self.units = {}
         self.calls = []
         self.submissions = []
@@ -87,7 +87,7 @@ class Host:
                 return result()
             props = self.units.get(unit, {"LoadState": "not-found"})
             return result(text="\n".join(k + "=" + v for k, v in props.items()))
-        if argv[0] == self.maco and argv[1:3] == ["supervise", "status"]:
+        if argv[0] == self.mars and argv[1:3] == ["supervise", "status"]:
             run_id = argv[3]
             status = self.statuses.get(run_id)
             if status is None:
@@ -115,18 +115,18 @@ class RouteBindingTests(unittest.TestCase):
         self.repo.mkdir()
         self.gitdir = self.repo / ".git"
         self.gitdir.mkdir()
-        self.maco = self.base / "maco"
-        self.maco.write_text("trusted installed fixture, never executed")
-        self.maco.chmod(0o700)
+        self.mars = self.base / "mars"
+        self.mars.write_text("trusted installed fixture, never executed")
+        self.mars.chmod(0o700)
         self.config = self.base / "machine-global.json"
         self.config.write_text('{"reviewed":true}')
         self.config.chmod(0o600)
         self.state = self.base / "state"
         self.argv = ["--repo", str(self.repo), "--github-repo", "Example/Project",
-                     "--maco", str(self.maco), "--state-dir", str(self.state),
+                     "--mars", str(self.mars), "--state-dir", str(self.state),
                      "--machine-global-config", str(self.config),
                      "--machine-global-runtime-root-id", "runtime"]
-        self.host = Host(self.repo, self.gitdir, self.maco)
+        self.host = Host(self.repo, self.gitdir, self.mars)
         self.mock = patch.object(SESSION, "invoke", self.host.invoke)
         self.mock.start()
         self.addCleanup(self.mock.stop)

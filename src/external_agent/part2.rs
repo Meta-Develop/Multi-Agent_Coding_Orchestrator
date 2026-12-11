@@ -590,7 +590,7 @@ fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, 
             // by the parent; no inherited owner variable may override them.
             !matches!(
                 key,
-                "HOME" | "TMPDIR" | "MISTRAL_API_KEY" | "MACO_VIBE_CREDENTIAL_FILE"
+                "HOME" | "TMPDIR" | "MISTRAL_API_KEY" | "MARS_VIBE_CREDENTIAL_FILE"
             ) && !key.starts_with("VIBE_")
                 && !key.starts_with("XDG_")
         }
@@ -625,7 +625,7 @@ pub(crate) fn extend_common_runtime_environment_with_assignment_messaging(
 }
 
 /// Sealed loopback messaging endpoint/token only — for test simulation overlays that must not
-/// inherit arbitrary parent `MACO_*` variables.
+/// inherit arbitrary parent `MARS_*` variables.
 #[cfg(test)]
 pub(crate) fn assignment_messaging_launch_environment_overlay(
     spec: &ExternalAgentCommand,
@@ -754,12 +754,12 @@ fn environment_remediation(category: EnvironmentFailureCategory) -> Vec<Environm
         }],
         EnvironmentFailureCategory::ProbeFailed => vec![EnvironmentRemediation {
             scope: EnvironmentRemediationScope::ProjectLocal,
-            guidance: "Correct the bounded requirement or fixed project environment, then rerun preflight; MACO will not install software or relax policy automatically."
+            guidance: "Correct the bounded requirement or fixed project environment, then rerun preflight; MARS will not install software or relax policy automatically."
                 .to_string(),
         }],
         EnvironmentFailureCategory::OomKilled => vec![EnvironmentRemediation {
             scope: EnvironmentRemediationScope::CapabilityPolicy,
-            guidance: "Relaunch after the concurrent memory pressure on the host has ended, for example another build; MACO does not raise memory limits or change the selection automatically."
+            guidance: "Relaunch after the concurrent memory pressure on the host has ended, for example another build; MARS does not raise memory limits or change the selection automatically."
                 .to_string(),
         }],
         EnvironmentFailureCategory::RuntimeModelCatalogUnavailable => vec![
@@ -1749,7 +1749,7 @@ fn codex_permission_evidence(
             "{}.{}.{}",
             CODEX_MINIMUM_VERSION.0, CODEX_MINIMUM_VERSION.1, CODEX_MINIMUM_VERSION.2
         ),
-        permission_profile: "maco_external_codex".to_string(),
+        permission_profile: "mars_external_codex".to_string(),
         workspace_access: spec.workspace_access,
         network_enabled: spec.codex_development_network_enabled,
         argv_digest: argv_digest.to_string(),
@@ -1809,7 +1809,7 @@ fn trusted_codex_fixed_candidate_exists() -> bool {
 }
 
 #[cfg(unix)]
-const TRUSTED_CODEX_PIN_FILE: &str = "/etc/maco/trusted-codex";
+const TRUSTED_CODEX_PIN_FILE: &str = "/etc/mars/trusted-codex";
 
 #[cfg(unix)]
 const TRUSTED_CODEX_PIN_MAX_BYTES: u64 = 4096;
@@ -3778,7 +3778,7 @@ fn managed_child_commit_edge_paths(
     Ok(paths.into_iter().collect())
 }
 
-const MANAGED_CHILD_PRIVATE_GIT_DIR: &str = "maco-private-git-v1";
+const MANAGED_CHILD_PRIVATE_GIT_DIR: &str = "mars-private-git-v1";
 
 #[cfg(unix)]
 fn stale_retained_private_git_remediation() -> String {
@@ -3786,7 +3786,7 @@ fn stale_retained_private_git_remediation() -> String {
         "Private state retained from a prior run is stale. Remove each retained {MANAGED_CHILD_PRIVATE_GIT_DIR} directory under the common Git worktrees directory and start a fresh managed run so private config is recreated from the current repository-local policy. Do not edit the retained file in place."
     )
 }
-const MANAGED_CHILD_PRIVATE_REF: &str = "refs/heads/maco-managed-child";
+const MANAGED_CHILD_PRIVATE_REF: &str = "refs/heads/mars-managed-child";
 
 #[cfg(unix)]
 fn validate_managed_child_private_ref_surface(private_git_dir: &Path) -> Result<()> {
@@ -3852,7 +3852,7 @@ fn validate_managed_child_private_ref_surface(private_git_dir: &Path) -> Result<
     validate_exact_directory(
         &refs.join("heads"),
         "managed child private heads directory",
-        &["maco-managed-child"],
+        &["mars-managed-child"],
     )?;
     validate_exact_directory(
         &refs.join("tags"),
@@ -3894,7 +3894,7 @@ fn validate_managed_child_private_ref_surface(private_git_dir: &Path) -> Result<
             validate_exact_directory(
                 &logs.join("refs/heads"),
                 "managed child private head logs directory",
-                &["maco-managed-child"],
+                &["mars-managed-child"],
             )?;
             validate_regular_file(
                 &logs.join(MANAGED_CHILD_PRIVATE_REF),
@@ -4050,9 +4050,9 @@ fn private_git_error_is_quiescent(error: &ProcessRunError) -> bool {
 fn protected_worktree_controls(spec: &ExternalAgentCommand) -> Result<ProtectedWorktreeControls> {
     protected_worktree_controls_with_worker_settings(
         spec,
-        std::env::var_os("MACO_WORKER_READ_ONLY_ROOTS").as_deref(),
-        std::env::var_os("MACO_WORKER_MEMORY_MAX_BYTES").as_deref(),
-        std::env::var_os("MACO_WORKER_TASKS_MAX").as_deref(),
+        std::env::var_os("MARS_WORKER_READ_ONLY_ROOTS").as_deref(),
+        std::env::var_os("MARS_WORKER_MEMORY_MAX_BYTES").as_deref(),
+        std::env::var_os("MARS_WORKER_TASKS_MAX").as_deref(),
     )
 }
 
@@ -4183,7 +4183,7 @@ fn validate_worker_memory_max_bytes(
         .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| (16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(value))
-        .context("MACO_WORKER_MEMORY_MAX_BYTES must be a decimal byte count from 16777216 through 17179869184 (16 MiB through 16 GiB)")?;
+        .context("MARS_WORKER_MEMORY_MAX_BYTES must be a decimal byte count from 16777216 through 17179869184 (16 MiB through 16 GiB)")?;
     Ok(Some(memory_max_bytes))
 }
 
@@ -4202,7 +4202,7 @@ fn validate_worker_tasks_max(
         .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|value| (1..=4096).contains(value))
-        .context("MACO_WORKER_TASKS_MAX must be a decimal task count from 1 through 4096")?;
+        .context("MARS_WORKER_TASKS_MAX must be a decimal task count from 1 through 4096")?;
     Ok(Some(tasks_max))
 }
 
@@ -4275,7 +4275,7 @@ fn validate_worker_read_only_roots(
         };
         validated.insert(validate().with_context(|| {
             format!(
-                "MACO_WORKER_READ_ONLY_ROOTS entry {:?}",
+                "MARS_WORKER_READ_ONLY_ROOTS entry {:?}",
                 declared.as_os_str()
             )
         })?);
@@ -4606,7 +4606,7 @@ fn validate_codex_writable_artifact_carrier(
             .map(|name| name.to_string_lossy())
             .collect::<Vec<_>>()
             .join(", ");
-        bail!("worker-journal carrier is missing a required Codex protected mount target: {missing}; recreate the incoming attempt with the current MACO build; do not make the carrier writable");
+        bail!("worker-journal carrier is missing a required Codex protected mount target: {missing}; recreate the incoming attempt with the current MARS build; do not make the carrier writable");
     }
     Ok(())
 }
@@ -6133,6 +6133,15 @@ fn protected_worktree_controls_for(
             &mut controls,
         )?;
     }
+    for relative in RETAINED_PERMANENT_CONTROL_ROOTS {
+        collect_protected_control(
+            workspace,
+            Path::new(relative),
+            SandboxDenialRetryability::NotRetryable,
+            false,
+            &mut controls,
+        )?;
+    }
     for relative in POLICY_CONTROL_ROOTS {
         collect_protected_control(
             workspace,
@@ -6262,13 +6271,13 @@ fn validate_artifact_parent_disjoint(
         if !parent.starts_with(&protected) && !protected.starts_with(&parent) {
             continue;
         }
-        if control.relative() == Path::new(".maco")
+        if control.relative() == Path::new(".mars")
             && matches!(
                 spec.invocation,
                 ExternalAgentInvocation::CodexConsultant
                     | ExternalAgentInvocation::ClaudeConsultant
             )
-            && is_designated_maco_incoming_parent(&parent, &protected)
+            && is_designated_mars_incoming_parent(&parent, &protected)
         {
             continue;
         }
@@ -6317,7 +6326,7 @@ fn is_designated_parent_auditor_incoming_parent(
     };
     let mut components = relative.components();
     let (
-        Some(std::path::Component::Normal(maco)),
+        Some(std::path::Component::Normal(mars)),
         Some(std::path::Component::Normal(o2)),
         Some(std::path::Component::Normal(runs)),
         Some(std::path::Component::Normal(run_id)),
@@ -6334,7 +6343,7 @@ fn is_designated_parent_auditor_incoming_parent(
     else {
         return false;
     };
-    if maco != OsStr::new(".maco") || o2 != OsStr::new("o2") || runs != OsStr::new("runs") {
+    if mars != OsStr::new(".mars") || o2 != OsStr::new("o2") || runs != OsStr::new("runs") {
         return false;
     }
     let Some(run_id) = run_id.to_str() else {
@@ -6374,8 +6383,8 @@ fn validate_staged_artifact_root_disjoint(
     Ok(staged)
 }
 
-fn is_designated_maco_incoming_parent(parent: &Path, maco_root: &Path) -> bool {
-    let Ok(relative) = parent.strip_prefix(maco_root) else {
+fn is_designated_mars_incoming_parent(parent: &Path, mars_root: &Path) -> bool {
+    let Ok(relative) = parent.strip_prefix(mars_root) else {
         return false;
     };
     let mut components = relative.components();
@@ -6474,6 +6483,7 @@ fn validate_control_exception_target(
     if relative.starts_with(".git")
         || PERMANENT_CONTROL_ROOTS
             .iter()
+            .chain(RETAINED_PERMANENT_CONTROL_ROOTS)
             .any(|root| relative.starts_with(root))
     {
         bail!(
@@ -7247,7 +7257,7 @@ fn external_side_effect_profile_with_claude_relay(
         .with_context(|| format!("executable has no parent: {}", program.display()))?;
     // The parent tee owns and holds `json_log`; the child never needs that directory writable.
     // Only the validated, disjoint incoming final-message directory can become a child artifact
-    // root. Grok, Cursor, and DeepSeek are excluded below because MACO owns publication.
+    // root. Grok, Cursor, and DeepSeek are excluded below because MARS owns publication.
     let artifact_root = protected_controls
         .writable_artifact_root
         .as_ref()
@@ -7448,7 +7458,7 @@ fn external_side_effect_profile_with_claude_relay(
                     profile = profile.with_visible_read_write_file(&artifact.path);
                 }
             }
-            // MACO captures and publishes Grok, Cursor, and DeepSeek responses. These children
+            // MARS captures and publishes Grok, Cursor, and DeepSeek responses. These children
             // need only their exact precreated journal file capabilities; they must never
             // receive the incoming publication directory as a writable root.
             if !matches!(
@@ -8245,7 +8255,7 @@ impl CredentialRedactor {
                 }
             }
         }
-        if let Some(token) = environment.get(crate::messaging::transport::MACO_MESSAGE_TOKEN_ENV) {
+        if let Some(token) = environment.get(crate::messaging::transport::MARS_MESSAGE_TOKEN_ENV) {
             add_credential_pattern(&mut patterns, token.as_bytes())?;
             if let Ok(quoted) = serde_json::to_string(token) {
                 if let Some(escaped) = quoted
@@ -8442,7 +8452,7 @@ fn command_argv_with_controls(
     spec: &ExternalAgentCommand,
     controls: &ProtectedWorktreeControls,
 ) -> Result<Vec<OsString>> {
-    let service_tier = env::var_os("MACO_CODEX_SERVICE_TIER");
+    let service_tier = env::var_os("MARS_CODEX_SERVICE_TIER");
     command_argv_with_controls_and_service_tier_input(spec, controls, service_tier.as_deref())
 }
 
@@ -8465,7 +8475,7 @@ fn parse_codex_service_tier_override(
         Some(value) if value == OsStr::new("priority") => {
             Ok(Some(CodexServiceTierOverride::Priority))
         }
-        Some(_) => bail!("MACO_CODEX_SERVICE_TIER must be unset or exactly 'priority'"),
+        Some(_) => bail!("MARS_CODEX_SERVICE_TIER must be unset or exactly 'priority'"),
     }
 }
 
@@ -8714,10 +8724,10 @@ fn codex_hardened_argv_with_service_tier(
         OsString::from("--cd"),
         spec.cwd.as_os_str().to_os_string(),
         OsString::from("-c"),
-        OsString::from("default_permissions=\"maco_external_codex\""),
+        OsString::from("default_permissions=\"mars_external_codex\""),
         OsString::from("-c"),
         OsString::from(format!(
-            "permissions.maco_external_codex.network={{enabled={}}}",
+            "permissions.mars_external_codex.network={{enabled={}}}",
             spec.codex_development_network_enabled
         )),
         OsString::from("-c"),
@@ -8792,10 +8802,10 @@ fn codex_app_server_argv(
         OsString::from("-c"),
         OsString::from("approvals_reviewer=\"user\""),
         OsString::from("-c"),
-        OsString::from("default_permissions=\"maco_external_codex\""),
+        OsString::from("default_permissions=\"mars_external_codex\""),
         OsString::from("-c"),
         OsString::from(format!(
-            "permissions.maco_external_codex.network={{enabled={}}}",
+            "permissions.mars_external_codex.network={{enabled={}}}",
             spec.codex_development_network_enabled
         )),
         OsString::from("-c"),
@@ -8894,7 +8904,7 @@ fn codex_shell_environment_include_only(controls: &ProtectedWorktreeControls) ->
 }
 
 // Codex applies its default *KEY*/*SECRET*/*TOKEN* excludes before explicit set.
-// Restore only MACO's fixed Git config names, never values from the process
+// Restore only MARS's fixed Git config names, never values from the process
 // environment. Config values and paths still come from the sanitized launcher.
 fn codex_managed_git_shell_key_overrides(controls: &ProtectedWorktreeControls) -> Vec<OsString> {
     let Some(git) = &controls.managed_git else {
@@ -9022,7 +9032,7 @@ fn codex_filesystem_permissions(
         format!("{}={}", toml_basic_string(&path), toml_basic_string(access))
     }));
     format!(
-        "permissions.maco_external_codex.filesystem={{{}}}",
+        "permissions.mars_external_codex.filesystem={{{}}}",
         entries.join(",")
     )
 }
@@ -9255,7 +9265,7 @@ fn allowed_env_with_selected_codex(
     environment
 }
 
-const WORKER_PATH_APPEND_ENV: &str = "MACO_WORKER_PATH_APPEND";
+const WORKER_PATH_APPEND_ENV: &str = "MARS_WORKER_PATH_APPEND";
 
 fn worker_path_append_from(raw: Option<&str>) -> Result<Vec<PathBuf>> {
     let raw = match raw {
@@ -9265,7 +9275,7 @@ fn worker_path_append_from(raw: Option<&str>) -> Result<Vec<PathBuf>> {
     #[cfg(not(unix))]
     {
         let _ = raw;
-        bail!("MACO_WORKER_PATH_APPEND is supported only on Unix");
+        bail!("MARS_WORKER_PATH_APPEND is supported only on Unix");
     }
     #[cfg(unix)]
     {
@@ -9274,44 +9284,44 @@ fn worker_path_append_from(raw: Option<&str>) -> Result<Vec<PathBuf>> {
         let trusted: Vec<&str> = TRUSTED_PATH.split(':').collect();
         for (index, entry) in entries.iter().enumerate() {
             if entry.is_empty() {
-                bail!("MACO_WORKER_PATH_APPEND entry {entry:?} is empty");
+                bail!("MARS_WORKER_PATH_APPEND entry {entry:?} is empty");
             }
             if !Path::new(entry).is_absolute() {
-                bail!("MACO_WORKER_PATH_APPEND entry {entry:?} is not absolute");
+                bail!("MARS_WORKER_PATH_APPEND entry {entry:?} is not absolute");
             }
             if trusted.contains(entry) {
-                bail!("MACO_WORKER_PATH_APPEND entry {entry:?} is already on the trusted PATH");
+                bail!("MARS_WORKER_PATH_APPEND entry {entry:?} is already on the trusted PATH");
             }
             if entries[..index].contains(entry) {
-                bail!("MACO_WORKER_PATH_APPEND entry {entry:?} is listed more than once");
+                bail!("MARS_WORKER_PATH_APPEND entry {entry:?} is listed more than once");
             }
         }
         for entry in &entries {
             let canonical = match fs::canonicalize(entry) {
                 Ok(canonical) => canonical,
                 Err(error) => {
-                    bail!("MACO_WORKER_PATH_APPEND entry {entry:?} cannot be resolved: {error}");
+                    bail!("MARS_WORKER_PATH_APPEND entry {entry:?} cannot be resolved: {error}");
                 }
             };
             if canonical.as_os_str() != OsStr::new(*entry) {
                 bail!(
-                    "MACO_WORKER_PATH_APPEND entry {entry:?} is not canonical (resolves to {canonical:?})"
+                    "MARS_WORKER_PATH_APPEND entry {entry:?} is not canonical (resolves to {canonical:?})"
                 );
             }
             let metadata = match fs::metadata(entry) {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    bail!("MACO_WORKER_PATH_APPEND entry {entry:?} cannot be resolved: {error}");
+                    bail!("MARS_WORKER_PATH_APPEND entry {entry:?} cannot be resolved: {error}");
                 }
             };
             if !metadata.is_dir() {
-                bail!("MACO_WORKER_PATH_APPEND entry {entry:?} is not a directory");
+                bail!("MARS_WORKER_PATH_APPEND entry {entry:?} is not a directory");
             }
             if metadata.mode() & 0o022 != 0 {
-                bail!("MACO_WORKER_PATH_APPEND entry {entry:?} is group- or world-writable");
+                bail!("MARS_WORKER_PATH_APPEND entry {entry:?} is group- or world-writable");
             }
             if metadata.uid() != 0 {
-                bail!("MACO_WORKER_PATH_APPEND entry {entry:?} is not owned by root");
+                bail!("MARS_WORKER_PATH_APPEND entry {entry:?} is not owned by root");
             }
         }
         Ok(entries.into_iter().map(PathBuf::from).collect())
@@ -9323,7 +9333,7 @@ fn worker_path_append_setting() -> Result<Vec<PathBuf>> {
         Ok(value) => worker_path_append_from(Some(&value)),
         Err(std::env::VarError::NotPresent) => worker_path_append_from(None),
         Err(std::env::VarError::NotUnicode(_)) => {
-            bail!("MACO_WORKER_PATH_APPEND is not valid UTF-8")
+            bail!("MARS_WORKER_PATH_APPEND is not valid UTF-8")
         }
     }
 }
@@ -9428,7 +9438,7 @@ fn ensure_existing_directory_without_symlinks(path: &Path) -> Result<()> {
 }
 
 /// Separates the start and the end of a shortened output summary (#1000).
-const OUTPUT_OMISSION_MARKER: &str = "\n[... MACO omitted the middle of this output ...]\n";
+const OUTPUT_OMISSION_MARKER: &str = "\n[... MARS omitted the middle of this output ...]\n";
 
 /// Returns `text` unchanged when it has at most `limit` characters. A longer
 /// text keeps its first `limit / 2` characters, the omission marker and its
@@ -9577,7 +9587,7 @@ mod runtime_model_catalog_auth_tests {
     #[test]
     fn configured_cam_socket_marks_codex_launch_credentials_cam_managed() -> Result<()> {
         let _socket = CamAuthoritySocketTestGuard::install(Some(std::ffi::OsStr::new(
-            "/nonexistent/maco-1022/account-authority.sock",
+            "/nonexistent/mars-1022/account-authority.sock",
         )));
         assert!(codex_launch_credentials_are_cam_managed()?);
         Ok(())
@@ -9687,7 +9697,7 @@ mod selected_codex_auth_tests {
         // Keep the full legacy loader's ancestry checks; this fixture never
         // reads the operator's auth home. Run on a normally owned filesystem.
         let root = tempfile::Builder::new()
-            .prefix("maco-local-auth-endpoint-")
+            .prefix("mars-local-auth-endpoint-")
             .tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let home = root.path().join("legacy");
         write_synthetic_auth(&home, b"FAKE-legacy-codex-auth")?;
@@ -9750,7 +9760,7 @@ mod selected_codex_auth_tests {
         // full loader's ancestry checks are covered by the admission test above.
         for entry in ["parent", "socket", "file"] {
             let root = tempfile::tempdir()?;
-            let socket = root.path().join("maco/account-authority.sock");
+            let socket = root.path().join("mars/account-authority.sock");
             let _endpoint = CamAuthoritySocketTestGuard::install_default(socket.clone());
             write_synthetic_auth(root.path(), b"FAKE-legacy-codex-auth")?;
             let path = root.path().join("auth.json");
@@ -9788,7 +9798,7 @@ mod selected_codex_auth_tests {
         use crate::account_authority::record_observed_codex_selection_from_source;
 
         let root = tempfile::tempdir()?;
-        let socket = root.path().join("maco/account-authority.sock");
+        let socket = root.path().join("mars/account-authority.sock");
         let _socket = CamAuthoritySocketTestGuard::install_default(socket.clone());
         // A missing synthetic home proves the legacy loader is reached without
         // inspecting the operator's home or any real credential file.
@@ -9845,7 +9855,7 @@ mod selected_codex_auth_tests {
         )? {
             return Ok(());
         }
-        const CHILD_MARKER: &str = "MACO_SYNTHETIC_CODEX_AUTH_CHILD";
+        const CHILD_MARKER: &str = "MARS_SYNTHETIC_CODEX_AUTH_CHILD";
         const SELECTED: &[u8] = b"FAKE-selected-managed-auth";
         const AMBIENT: &[u8] = b"FAKE-conflicting-codex-auth";
         const HOME_AUTH: &[u8] = b"FAKE-conflicting-home-auth";
@@ -9854,7 +9864,7 @@ mod selected_codex_auth_tests {
             // stays under the runner's private HOME rather than writable /tmp.
             let trusted_home = env::var_os("HOME").context("test runner HOME is required")?;
             let root = tempfile::Builder::new()
-                .prefix("maco-selected-codex-")
+                .prefix("mars-selected-codex-")
                 .tempdir_in(trusted_home)?;
             ensure_trusted_codex_auth_home(root.path())?;
             let ambient_home = root.path().join("ambient-home");
@@ -10251,7 +10261,7 @@ mod nixos_identity_regression_tests {
                 "CODEX_ACCESS_TOKEN",
                 "AWS_SECRET_ACCESS_KEY",
                 "SSH_AUTH_SOCK",
-                "MACO_CAM_AUTHORITY_SOCKET",
+                "MARS_CAM_AUTHORITY_SOCKET",
                 "NODE_OPTIONS",
                 "ARBITRARY_INPUT",
                 "GIT_CONFIG_KEY_0",

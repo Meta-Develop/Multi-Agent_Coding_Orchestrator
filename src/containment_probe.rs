@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn delegated_user_manager_detection_matches_integration_helper() {
         assert!(delegated_user_manager_available(
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/maco.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/mars.scope\n",
         ));
         assert!(!delegated_user_manager_available(
             "0::/system.slice/hosted-compute-agent.service\n",
@@ -178,7 +178,7 @@ mod tests {
         );
         assert!(skip_reason(
             "example::tests::needs_containment",
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/maco.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/mars.scope\n",
         )
         .is_none());
         assert_eq!(

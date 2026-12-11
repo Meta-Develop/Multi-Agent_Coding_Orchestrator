@@ -185,7 +185,7 @@ fn prepare_cargo_inputs(
     // JSON strings are also valid TOML strings; paths cannot become config text.
     let config = environment_root.join("cargo-config.toml");
     write_private_file(&config, format!(
-        "[source.crates-io]\nreplace-with = \"maco-vendored\"\n[source.maco-vendored]\ndirectory = {}\n[net]\noffline = true\n",
+        "[source.crates-io]\nreplace-with = \"mars-vendored\"\n[source.mars-vendored]\ndirectory = {}\n[net]\noffline = true\n",
         serde_json::to_string(&path_environment_value(&inputs.join("vendor"))?)?
     ).as_bytes())?;
     for (key, path) in [
@@ -371,16 +371,24 @@ mod tests {
             profile.writable_artifact_roots(),
             std::slice::from_ref(&environment_root)
         );
-        assert!(profile.visible_read_only_roots().contains(&control));
-        assert!(profile
-            .visible_read_only_roots()
-            .contains(&control.join("cargo-inputs")));
-        assert!(!profile.visible_read_only_roots().contains(&deps.root));
+        let cargo_inputs = control.join("cargo-inputs");
+        let read_only_roots = profile.visible_read_only_roots();
+        assert!(read_only_roots.contains(&control));
+        assert!(read_only_roots.contains(&cargo_inputs));
+        assert!(!read_only_roots.contains(&deps.root));
         assert!(profile.visible_read_write_roots().is_empty());
-        for root in profile.visible_read_only_roots() {
-            assert!(!["/home", "/root", "/run", "/etc"]
-                .iter()
-                .any(|p| root.starts_with(p)));
+        for root in read_only_roots {
+            // TMPDIR can be under /run. Only the exact fixture roots are approved.
+            if root == &control || root == &cargo_inputs {
+                continue;
+            }
+            assert!(
+                !["/home", "/root", "/run", "/etc"]
+                    .iter()
+                    .any(|p| root.starts_with(p)),
+                "unexpected read-only root: {}",
+                root.display()
+            );
         }
         for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "HOME", "TMPDIR"] {
             assert!(
@@ -411,7 +419,7 @@ mod tests {
             assert!(!environment.contains_key(key), "{key}");
         }
         let config = fs::read_to_string(&command[7])?;
-        assert!(config.contains("replace-with = \"maco-vendored\""));
+        assert!(config.contains("replace-with = \"mars-vendored\""));
         assert!(config.contains("offline = true"));
         // The copied bytes are independent of later operator pathname mutation.
         fs::write(deps.root.join("vendor/demo/Cargo.toml"), b"later change")?;

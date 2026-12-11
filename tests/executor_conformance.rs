@@ -69,8 +69,8 @@ fn config_with_limits(directory: &Path, limits: ExecutorLimits) -> SshConfig {
         port: 22,
         identity_file,
         known_hosts_file,
-        remote_root: "/var/tmp/maco-executor".to_string(),
-        helper_path: "/usr/libexec/maco-executor-helper".to_string(),
+        remote_root: "/var/tmp/mars-executor".to_string(),
+        helper_path: "/usr/libexec/mars-executor-helper".to_string(),
         limits,
     })
     .expect("valid explicit SSH fixture config")
@@ -794,7 +794,7 @@ fn scenario_reply(
         }
     };
     RemoteExecutionReply {
-        protocol: "maco-executor-v1".to_string(),
+        protocol: "mars-executor-v1".to_string(),
         assignment_id: request.assignment_id.clone(),
         executor_run_id: request.executor_run_id.clone(),
         host_id: request.host_id.clone(),
@@ -1682,8 +1682,8 @@ fn host_only_constructor_and_invalid_trust_fail_before_transport() {
         host: "127.0.0.1".to_string(),
         user: "runner".to_string(),
         port: 22,
-        remote_root: "/var/tmp/maco".to_string(),
-        helper_path: "/usr/libexec/maco-helper".to_string(),
+        remote_root: "/var/tmp/mars".to_string(),
+        helper_path: "/usr/libexec/mars-helper".to_string(),
         limits: limits(),
     })
     .expect_err("missing identity must fail");
@@ -1701,8 +1701,8 @@ fn host_only_constructor_and_invalid_trust_fail_before_transport() {
             port: 22,
             identity_file: link,
             known_hosts_file,
-            remote_root: "/var/tmp/maco".to_string(),
-            helper_path: "/usr/libexec/maco-helper".to_string(),
+            remote_root: "/var/tmp/mars".to_string(),
+            helper_path: "/usr/libexec/mars-helper".to_string(),
             limits: limits(),
         })
         .expect_err("symlink identity must fail");
@@ -1724,8 +1724,8 @@ fn trust_files_reject_symlinks_mutable_known_hosts_and_openssh_expansion_tokens(
         port: 22,
         identity_file: identity_file.clone(),
         known_hosts_file: known_hosts_file.clone(),
-        remote_root: "/var/tmp/maco".to_string(),
-        helper_path: "/usr/libexec/maco-helper".to_string(),
+        remote_root: "/var/tmp/mars".to_string(),
+        helper_path: "/usr/libexec/mars-helper".to_string(),
         limits: limits(),
     };
 
@@ -1828,8 +1828,8 @@ fn configuration_rejects_option_shaped_and_shell_shaped_values() {
         port: 22,
         identity_file: identity_file.clone(),
         known_hosts_file: known_hosts_file.clone(),
-        remote_root: "/var/tmp/maco".to_string(),
-        helper_path: "/usr/libexec/maco-helper".to_string(),
+        remote_root: "/var/tmp/mars".to_string(),
+        helper_path: "/usr/libexec/mars-helper".to_string(),
         limits: limits(),
     };
     assert!(SshConfig::new(base).is_err());
@@ -1840,8 +1840,8 @@ fn configuration_rejects_option_shaped_and_shell_shaped_values() {
         port: 22,
         identity_file: identity_file.clone(),
         known_hosts_file: known_hosts_file.clone(),
-        remote_root: "/var/tmp/maco".to_string(),
-        helper_path: "/usr/libexec/maco-helper".to_string(),
+        remote_root: "/var/tmp/mars".to_string(),
+        helper_path: "/usr/libexec/mars-helper".to_string(),
         limits: limits(),
     })
     .is_err());
@@ -1852,7 +1852,7 @@ fn configuration_rejects_option_shaped_and_shell_shaped_values() {
         port: 22,
         identity_file,
         known_hosts_file,
-        remote_root: "/var/tmp/maco".to_string(),
+        remote_root: "/var/tmp/mars".to_string(),
         helper_path: "/usr/libexec/helper;touch-pwned".to_string(),
         limits: limits(),
     })
@@ -1865,7 +1865,7 @@ fn configuration_rejects_option_shaped_and_shell_shaped_values() {
         identity_file: fixture.path().join("identity"),
         known_hosts_file: fixture.path().join("known_hosts"),
         remote_root: "/".to_string(),
-        helper_path: "/usr/libexec/maco-helper".to_string(),
+        helper_path: "/usr/libexec/mars-helper".to_string(),
         limits: limits(),
     })
     .is_err());
@@ -1967,7 +1967,7 @@ fn openssh_transport_execution_timeout_is_bounded_without_network() {
         "unexpected timeout reason: {reason}"
     );
     assert_eq!(recovery.host_id, "fixture-host");
-    assert!(recovery.workspace.starts_with("/var/tmp/maco-executor/"));
+    assert!(recovery.workspace.starts_with("/var/tmp/mars-executor/"));
     assert!(recovery.staged_input_digest.starts_with("sha256:"));
     assert!(!recovery.has_authenticated_process_identity());
     assert!(matches!(

@@ -24,7 +24,7 @@ pub(crate) fn with_paused_child<T>(run: impl FnOnce() -> T) -> T {
 
 #[test]
 fn paused_child() {
-    let Some(root) = env::var_os("MACO_TEST_PAUSED_START_GATE_CHILD") else {
+    let Some(root) = env::var_os("MARS_TEST_PAUSED_START_GATE_CHILD") else {
         return;
     };
     fs::write(PathBuf::from(root).join("ready"), b"ready").unwrap();
@@ -53,7 +53,7 @@ pub(super) fn run(
                 "process_runner::start_gate_fixture_tests::paused_child",
             ])
             .env_clear()
-            .env("MACO_TEST_PAUSED_START_GATE_CHILD", root.path())
+            .env("MARS_TEST_PAUSED_START_GATE_CHILD", root.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -371,7 +371,7 @@ fn deepseek_profile_hides_executable_sibling_canary() -> Result<()> {
     let spec = command(temp.path())?;
     let canary = temp.path().join("sibling-canary");
     fs::write(&canary, b"unrelated private file")?;
-    fs::write(&spec.program, b"#!/bin/sh\n[ -x \"$0\" ] || exit 8\n[ ! -r \"$1\" ] || exit 9\nIFS= read -r header < \"$2\" || exit 10\n[ \"$header\" = '# MACO DeepSeek headless launch overlay.' ] || exit 11\nprintf confined\n")?;
+    fs::write(&spec.program, b"#!/bin/sh\n[ -x \"$0\" ] || exit 8\n[ ! -r \"$1\" ] || exit 9\nIFS= read -r header < \"$2\" || exit 10\n[ \"$header\" = '# MARS DeepSeek headless launch overlay.' ] || exit 11\nprintf confined\n")?;
     fs::set_permissions(&spec.program, fs::Permissions::from_mode(0o700))?;
     let mut run = failed_external_run(&spec, Instant::now(), vec![], false, "fixture".into());
     deepseek_capture::bind_launch(&spec, &mut run)?;

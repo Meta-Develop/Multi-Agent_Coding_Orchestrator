@@ -13,8 +13,8 @@ const nextActions = {
 }
 
 export default function SessionsEvidence({ run }: { run: SessionRun }) {
-  const evidence = run.maco.operator_evidence
-  const denial = run.maco.resume_gate_denial
+  const evidence = run.mars.operator_evidence
+  const denial = run.mars.resume_gate_denial
   return (
     <section
       className="mt-3 space-y-3 text-sm"
@@ -26,7 +26,7 @@ export default function SessionsEvidence({ run }: { run: SessionRun }) {
           ? 'Saved observation — refresh before acting.'
           : 'Observed status; completion and independent review are separate facts.'}
       </p>
-      {!run.maco.available ? (
+      {!run.mars.available ? (
         <p>
           Native evidence unavailable. Service exit alone does not establish
           task success.
@@ -128,9 +128,9 @@ export default function SessionsEvidence({ run }: { run: SessionRun }) {
           . Not retryable. {nextActions[denial.next_safe_operation]}
         </p>
       )}
-      {!denial && run.maco.supported_next_action && (
+      {!denial && run.mars.supported_next_action && (
         <p>
-          Next safe operation: {nextActions[run.maco.supported_next_action]}
+          Next safe operation: {nextActions[run.mars.supported_next_action]}
         </p>
       )}
     </section>

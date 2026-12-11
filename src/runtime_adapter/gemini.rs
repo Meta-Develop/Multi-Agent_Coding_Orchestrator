@@ -6,7 +6,7 @@
 //! provider counters are defaulted to zero upstream, and telemetry model keys
 //! can be `response.modelVersion || request.model`. Neither completeness nor
 //! actual provider identity can be recovered from this JSON alone.
-//! No conversion to MACO Usage, pricing, private custody or capabilities occurs.
+//! No conversion to MARS Usage, pricing, private custody or capabilities occurs.
 
 use std::{collections::BTreeMap, fmt};
 

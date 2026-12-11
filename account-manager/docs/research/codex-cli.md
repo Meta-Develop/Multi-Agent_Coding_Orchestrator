@@ -162,7 +162,7 @@ or catalog-number change is implied. This update did not run a host probe,
 did not invoke `codex`, and did not call a vendor billing API. Official
 catalog prose is `[verified-docs]`. Nothing here is `[verified-local]`.
 
-**Refuse.** Do not treat any figure on these pages, any MACO placeholder
+**Refuse.** Do not treat any figure on these pages, any MARS placeholder
 rate, any interactive `/status` or `/usage` reading, or any `0`/`0` token
 tuple as Observed billed USD. Observed spend waits for a proven
 non-interactive numeric billed-spend field. Until that field exists,
@@ -263,7 +263,7 @@ pages fetched here. Whether some other unpublished RPC later exposes
 percent-used windows is `[unknown]` and still would not be billed USD
 unless that field is proven.
 
-### MACO placeholder catalog is not a vendor list
+### MARS placeholder catalog is not a vendor list
 
 In this repository, `src/llm/provider.rs`
 `DEFAULT_MODEL_PRICING_CATALOG_NOTICE` states that the default catalog
@@ -324,7 +324,7 @@ Fields that **cannot** become Observed from material already in hand:
 | Desktop or admin "estimated dollar" views                          | Official copy: planning estimates, not invoices `[verified-docs]`.                                 |
 | Interactive `/status` or `/usage`                                  | TUI session commands `[verified-docs]`, not a non-interactive billed-spend field.                  |
 | `codex login status`                                               | Auth method only `[verified-docs]`.                                                                |
-| MACO `DEFAULT_MODEL_PRICING_CATALOG` placeholders                  | Project notice: not vendor list prices.                                                            |
+| MARS `DEFAULT_MODEL_PRICING_CATALOG` placeholders                  | Project notice: not vendor list prices.                                                            |
 | Official list prices copied into Rust                              | Catalog text must not be relabeled Observed.                                                       |
 | `turn.completed` token counts, including `0`/`0`                   | Tokens only; `0`/`0` is Unknown, not `$0`.                                                         |
 | CAM `QuotaSnapshot` / Codex `quota()` empty vector                 | No environment-spend field; empty is no signal, not zero dollars.                                  |

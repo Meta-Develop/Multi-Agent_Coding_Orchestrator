@@ -80,6 +80,17 @@ try:
         result['issue_status'] = b.request('start', request_id='fixture-issue', issue={'owner':'Example', 'repo':'Project', 'number':43})[1]
 finally:
     b.doCleanups()
-output.write_text(json.dumps(result, indent=2) + '\n')
+# Project the pinned producer's envelope vocabulary onto the renamed protocol.
+# Keep opaque identifiers and captured evidence digests intact.
+projected = (
+    json.dumps(result, indent=2)
+    .replace('"maco":', '"mars":')
+    .replace('"maco_observed_at":', '"mars_observed_at":')
+    .replace('"unit": "maco-workbench-', '"unit": "mars-workbench-')
+    .replace('"native_maco_gates_no_acceptance_inferred"', '"native_mars_gates_no_acceptance_inferred"')
+    .replace("with a MACO resumable finalization checkpoint", "with a MARS resumable finalization checkpoint")
+    .replace("MACO will author a plan", "MARS will author a plan")
+)
+output.write_text(projected + '\n')
 
 workspace.cleanup()

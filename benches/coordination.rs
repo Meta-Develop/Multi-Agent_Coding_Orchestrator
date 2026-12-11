@@ -1,4 +1,4 @@
-//! Reproducible Criterion baselines for MACO's public coordination substrate.
+//! Reproducible Criterion baselines for MARS's public coordination substrate.
 //!
 //! Successful public-API cases remain the default. The Git-native worktree and
 //! merge envelope in `envelope.rs` measures production
@@ -37,7 +37,7 @@ const SAMPLE_SIZE: usize = 10;
 const WARM_UP_TIME: Duration = Duration::from_millis(300);
 const MEASUREMENT_TIME: Duration = Duration::from_millis(700);
 #[cfg(target_os = "linux")]
-const FORCE_CONTAINMENT_UNAVAILABLE_ENV: &str = "MACO_BENCH_FORCE_CONTAINMENT_UNAVAILABLE";
+const FORCE_CONTAINMENT_UNAVAILABLE_ENV: &str = "MARS_BENCH_FORCE_CONTAINMENT_UNAVAILABLE";
 
 struct RepositoryFixture {
     _temp: TempDir,
@@ -126,7 +126,7 @@ fn commit_all(repo: &Repository, message: &str) -> Oid {
     let tree = repo
         .find_tree(tree_id)
         .expect("find benchmark fixture tree");
-    let signature = Signature::now("maco benchmark", "maco-benchmark@example.invalid")
+    let signature = Signature::now("mars benchmark", "mars-benchmark@example.invalid")
         .expect("create benchmark signature");
     repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &[])
         .expect("commit benchmark fixture")
@@ -384,7 +384,7 @@ fn skip_repository_queries_if_containment_unavailable() -> bool {
     if std::env::var_os(FORCE_CONTAINMENT_UNAVAILABLE_ENV).is_some() {
         return containment::skip_if_unavailable_for_cgroups(
             GROUP_NAME,
-            "0::/system.slice/maco-bench-forced-unavailable.service\n",
+            "0::/system.slice/mars-bench-forced-unavailable.service\n",
         );
     }
 

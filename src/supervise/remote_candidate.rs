@@ -262,7 +262,7 @@ fn create_revalidation_scratch_root_in(
             continue;
         }
         let scratch_dir = tempfile::Builder::new()
-            .prefix(".maco-ssh-revalidate-")
+            .prefix(".mars-ssh-revalidate-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(&parent)
             .with_context(|| format!("create SSH revalidation scratch in {}", parent.display()));
@@ -1187,7 +1187,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sync_candidate_tree_handles_wide_directories() -> Result<()> {
-        const CHILD: &str = "MACO_CANDIDATE_FD_LIMIT_TEST_CHILD";
+        const CHILD: &str = "MARS_CANDIDATE_FD_LIMIT_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args([
@@ -1430,7 +1430,7 @@ mod tests {
         fs::write(file_blocked.path(), b"rollback blocker")?;
 
         let noncanonical = root.reserve_direct_child_directory(format!(".{seed}.01-2.tmp"))?;
-        let malformed = root.reserve_direct_child_directory(".maco-delete-v2-malformed")?;
+        let malformed = root.reserve_direct_child_directory(".mars-delete-v2-malformed")?;
         let legacy_stage = root.reserve_random_direct_child_directory("import")?;
         let published = root.reserve_direct_child_directory(&key)?;
         fs::write(published.path().join("candidate.json"), b"published")?;

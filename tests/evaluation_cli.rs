@@ -199,7 +199,7 @@ fn evaluation_experiment_cli_runs_two_profiles_as_json() -> Result<()> {
 
     let output = Command::new(BIN)
         .current_dir(working.path())
-        .env("MACO_CAM_AUTHORITY_SOCKET", &absent_authority_socket)
+        .env("MARS_CAM_AUTHORITY_SOCKET", &absent_authority_socket)
         .arg("evaluation")
         .arg("experiment")
         .arg(&manifest_path)

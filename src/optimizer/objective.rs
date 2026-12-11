@@ -1270,7 +1270,7 @@ pub fn render_preference_surface_html(
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>MACO optimizer preference surface</title>
+<title>MARS optimizer preference surface</title>
 <style>
 body {{ font-family: ui-sans-serif, system-ui, sans-serif; margin: 1.5rem; color: #111; }}
 h1 {{ font-size: 1.25rem; }}

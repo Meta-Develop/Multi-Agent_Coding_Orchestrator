@@ -184,8 +184,8 @@ fn held_out_public_shell_omits_only_a_redundant_file_binding() -> Result<()> {
     }
     assert_eq!(command_profile(profile.clone(), "/bin/sh"), profile);
     for missing in [
-        "/maco-missing-held-out-executable",
-        "/usr/bin/maco-missing-held-out-executable",
+        "/mars-missing-held-out-executable",
+        "/usr/bin/mars-missing-held-out-executable",
     ] {
         assert_eq!(
             command_profile(profile.clone(), missing),
@@ -217,7 +217,7 @@ fn held_out_relative_programs_require_an_executable_in_the_isolated_view() -> Re
         validate_relative_program(program, &workspace, &environment)?;
     }
     for missing in [
-        "maco-missing-held-out-executable",
+        "mars-missing-held-out-executable",
         "./missing-check",
         "checks/missing",
     ] {
@@ -240,7 +240,7 @@ fn held_out_missing_relative_programs_are_unknown_but_target_exit_127_is_failed(
     let (_temp, preview) = unchanged_preview()?;
     let cancellation = ProcessCancellation::new();
     for program in [
-        "maco-missing-held-out-executable",
+        "mars-missing-held-out-executable",
         "./missing-check",
         "checks/missing",
     ] {

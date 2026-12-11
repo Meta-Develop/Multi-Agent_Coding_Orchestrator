@@ -986,7 +986,7 @@ impl ProviderAdapter for CodexCliAdapter {
         if !data_dir.is_absolute() {
             return Err(self.config_read("managed Codex data directory must be absolute"));
         }
-        // A declaration only: the MACO consumer captures auth through its existing
+        // A declaration only: the MARS consumer captures auth through its existing
         // trusted no-follow file reader. Never consult the live/ambient Codex home.
         let home = managed_account_dir(&data_dir, self.id(), &account.id);
         let cwd = std::env::current_dir()

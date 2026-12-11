@@ -1395,7 +1395,7 @@ mod codex_budget_interruption_settlement_tests {
         run.codex_permissions = Some(CodexPermissionEvidence {
             codex_version: "0.144.4".into(),
             minimum_version: "0.138.0".into(),
-            permission_profile: "maco_external_codex".into(),
+            permission_profile: "mars_external_codex".into(),
             workspace_access: command.workspace_access,
             network_enabled: false,
             argv_digest: "fixture".into(),

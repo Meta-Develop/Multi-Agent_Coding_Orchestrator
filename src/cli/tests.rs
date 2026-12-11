@@ -12,7 +12,7 @@ static MERGE_LOCAL_GIT_TIMEOUT_ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn doctor_parses_default_arguments() {
-    let cli = Cli::try_parse_from(["maco", "doctor"]).unwrap();
+    let cli = Cli::try_parse_from(["mars", "doctor"]).unwrap();
     let Command::Doctor(args) = cli.command else {
         panic!("expected doctor command");
     };
@@ -22,7 +22,7 @@ fn doctor_parses_default_arguments() {
 
 #[test]
 fn doctor_parses_repo_and_json() {
-    let cli = Cli::try_parse_from(["maco", "doctor", "--repo", "X", "--json"]).unwrap();
+    let cli = Cli::try_parse_from(["mars", "doctor", "--repo", "X", "--json"]).unwrap();
     let Command::Doctor(args) = cli.command else {
         panic!("expected doctor command");
     };
@@ -32,7 +32,7 @@ fn doctor_parses_repo_and_json() {
 
 #[test]
 fn doctor_rejects_unknown_flag() {
-    assert!(Cli::try_parse_from(["maco", "doctor", "--unknown"]).is_err());
+    assert!(Cli::try_parse_from(["mars", "doctor", "--unknown"]).is_err());
 }
 
 #[cfg(unix)]
@@ -111,7 +111,7 @@ fn documented_mixed_script_checks_binary_compatibility_before_launch_and_preserv
     .unwrap();
     for (name, script) in [
         (
-            "maco",
+            "mars",
             r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -150,9 +150,9 @@ if '--from-goal' in args:
         plan = json.loads(pathlib.Path(os.environ['PAIRED_GENERATED']).read_text())
     if mode == 'override':
         worker = plan['assignments'][0]
-        directive = json.loads(worker['notes'].removeprefix('maco-preclaim-v1:'))
+        directive = json.loads(worker['notes'].removeprefix('mars-preclaim-v1:'))
         directive['operator_override'] = {'reason': 'must not bypass the contract'}
-        worker['notes'] = 'maco-preclaim-v1:' + json.dumps(directive)
+        worker['notes'] = 'mars-preclaim-v1:' + json.dumps(directive)
     if mode == 'extra-worker':
         plan['assignments'].append(plan['assignments'][0].copy())
     if mode.startswith('generated-'):
@@ -223,14 +223,14 @@ sys.exit(7)
             .env("GENERATED", root.join("generated.json"))
             .env("PAIRED_GENERATED", root.join("paired-generated.json"))
             .env("LAUNCH", &launch)
-            .env("maco", root.join("bin/maco"))
+            .env("mars", root.join("bin/mars"))
             .env("repo", root.join("repo"))
             .env("base", root.join("base"))
             .env("run_id", "mixed-regression")
             .env("OUT", &out)
             .env("XDG_RUNTIME_DIR", root)
             .env("DBUS_SESSION_BUS_ADDRESS", "fixture")
-            .env("MACO_GROK_BIN", "/fixture/grok")
+            .env("MARS_GROK_BIN", "/fixture/grok")
             .env("codex_executable", "/fixture/codex")
             .output()
             .unwrap();
@@ -274,7 +274,7 @@ sys.exit(7)
             let args: Vec<String> = serde_json::from_slice(&fs::read(&launch).unwrap()).unwrap();
             assert!(args.contains(&"--scope".to_string()));
             let executable = args.iter().position(|arg| arg == "--").unwrap() + 1;
-            assert_eq!(args[executable], root.join("bin/maco").to_str().unwrap());
+            assert_eq!(args[executable], root.join("bin/mars").to_str().unwrap());
             assert_eq!(&args[executable + 1..executable + 3], ["supervise", "run"]);
             assert_eq!(fs::read_to_string(&args[executable + 3]).unwrap(), plan);
             assert!(args.windows(2).any(|pair| pair == ["--runtime", "codex"]));
@@ -346,7 +346,7 @@ fn pr_intake_producer_report(success: bool) -> crate::pr_intake::PrIntakeProduce
 fn inbox_intake_parses_exact_operator_inputs_and_positive_u64_max() {
     let maximum = u64::MAX.to_string();
     let args = inbox_intake_args(&[
-        "maco",
+        "mars",
         "inbox",
         "intake",
         "--pr",
@@ -363,7 +363,7 @@ fn inbox_intake_parses_exact_operator_inputs_and_positive_u64_max() {
     assert_eq!(args.codex_bin, Some(PathBuf::from("review-codex")));
     assert!(args.json);
 
-    let defaults = inbox_intake_args(&["maco", "inbox", "intake", "--pr", "1"]);
+    let defaults = inbox_intake_args(&["mars", "inbox", "intake", "--pr", "1"]);
     assert_eq!(defaults.repo, PathBuf::from("."));
     assert_eq!(defaults.codex_bin, None);
     assert!(!defaults.json);
@@ -371,11 +371,11 @@ fn inbox_intake_parses_exact_operator_inputs_and_positive_u64_max() {
 
 #[test]
 fn inbox_intake_rejects_missing_or_non_positive_u64_values() {
-    assert!(Cli::try_parse_from(["maco", "inbox", "intake"]).is_err());
-    assert!(Cli::try_parse_from(["maco", "inbox", "intake", "--pr"]).is_err());
+    assert!(Cli::try_parse_from(["mars", "inbox", "intake"]).is_err());
+    assert!(Cli::try_parse_from(["mars", "inbox", "intake", "--pr"]).is_err());
     for invalid in ["0", "-1", "not-a-number", "18446744073709551616"] {
         assert!(
-            Cli::try_parse_from(["maco", "inbox", "intake", "--pr", invalid]).is_err(),
+            Cli::try_parse_from(["mars", "inbox", "intake", "--pr", invalid]).is_err(),
             "invalid PR number {invalid:?} must be rejected"
         );
     }
@@ -399,7 +399,7 @@ fn inbox_intake_rejects_caller_controlled_trust_fields() {
         "--delivery-id",
         "--effect-id",
     ] {
-        let argv = ["maco", "inbox", "intake", "--pr", "17", flag, "attacker"];
+        let argv = ["mars", "inbox", "intake", "--pr", "17", flag, "attacker"];
         assert!(
             Cli::try_parse_from(argv).is_err(),
             "trust-field injection {flag} must be rejected"
@@ -410,7 +410,7 @@ fn inbox_intake_rejects_caller_controlled_trust_fields() {
 #[test]
 fn inbox_intake_maps_only_fixed_production_options() {
     let args = inbox_intake_args(&[
-        "maco",
+        "mars",
         "inbox",
         "intake",
         "--pr",
@@ -437,7 +437,7 @@ fn inbox_intake_maps_only_fixed_production_options() {
 
 #[test]
 fn inbox_intake_dispatch_seam_delivers_typed_report_before_failure() {
-    let args = inbox_intake_args(&["maco", "inbox", "intake", "--pr", "17", "--json"]);
+    let args = inbox_intake_args(&["mars", "inbox", "intake", "--pr", "17", "--json"]);
     let expected = pr_intake_producer_report(false);
     let produced = expected.clone();
     let mut observed_options = None;
@@ -469,7 +469,7 @@ fn inbox_intake_dispatch_seam_delivers_typed_report_before_failure() {
 
 #[test]
 fn inbox_intake_dispatch_seam_returns_success_after_typed_delivery() {
-    let args = inbox_intake_args(&["maco", "inbox", "intake", "--pr", "17"]);
+    let args = inbox_intake_args(&["mars", "inbox", "intake", "--pr", "17"]);
     let expected = pr_intake_producer_report(true);
     let first_json = serde_json::to_string_pretty(&expected).expect("serialize typed report");
     let second_json = serde_json::to_string_pretty(&expected).expect("repeat serialization");
@@ -536,7 +536,7 @@ impl Drop for MergeLocalGitTimeoutEnvironmentGuard {
 #[test]
 fn artifact_prune_parses_family_age_size_and_unfinalized_grace() {
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "artifacts",
         "prune",
         "--family",
@@ -583,7 +583,7 @@ fn artifact_prune_parses_family_age_size_and_unfinalized_grace() {
         "inbox-workspace",
         "program",
     ] {
-        Cli::try_parse_from(["maco", "artifacts", "prune", "--family", family])
+        Cli::try_parse_from(["mars", "artifacts", "prune", "--family", family])
             .unwrap_or_else(|error| panic!("retention family {family} must parse: {error}"));
     }
 }
@@ -591,7 +591,7 @@ fn artifact_prune_parses_family_age_size_and_unfinalized_grace() {
 #[test]
 fn worktree_sweep_defaults_to_dry_run_and_requires_workspace() {
     let parsed =
-        Cli::try_parse_from(["maco", "worktree", "sweep", "--workspace", "/srv/workspace"])
+        Cli::try_parse_from(["mars", "worktree", "sweep", "--workspace", "/srv/workspace"])
             .expect("workspace sweep should parse");
     let Command::Worktree(WorktreeCommand {
         command: WorktreeSubcommand::Sweep(args),
@@ -608,7 +608,7 @@ fn worktree_sweep_defaults_to_dry_run_and_requires_workspace() {
     assert_eq!(args.max_total_bytes, None);
     assert!(!args.json);
 
-    let error = Cli::try_parse_from(["maco", "worktree", "sweep"])
+    let error = Cli::try_parse_from(["mars", "worktree", "sweep"])
         .expect_err("workspace sweep must require --workspace");
     assert!(error.to_string().contains("--workspace"));
 }
@@ -628,7 +628,7 @@ fn worktree_sweep_zero_root_formatter_emits_prominent_warning() {
 #[test]
 fn worktree_sweep_parses_apply_retention_target_and_json_flags() {
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "worktree",
         "sweep",
         "--workspace",
@@ -670,7 +670,7 @@ fn worktree_sweep_parses_apply_retention_target_and_json_flags() {
 
 #[test]
 fn worktree_lifecycle_defaults_all_automation_off_and_dry_run() {
-    let parsed = Cli::try_parse_from(["maco", "worktree", "lifecycle"])
+    let parsed = Cli::try_parse_from(["mars", "worktree", "lifecycle"])
         .expect("default lifecycle pass should parse");
     let Command::Worktree(WorktreeCommand {
         command: WorktreeSubcommand::Lifecycle(args),
@@ -706,7 +706,7 @@ fn worktree_lifecycle_defaults_all_automation_off_and_dry_run() {
 
 #[test]
 fn worktree_create_retry_supersession_is_explicit_and_apply_is_separate() {
-    let parsed = Cli::try_parse_from(["maco", "worktree", "create", "task-r2"])
+    let parsed = Cli::try_parse_from(["mars", "worktree", "create", "task-r2"])
         .expect("ordinary create should parse unchanged");
     let Command::Worktree(WorktreeCommand {
         command: WorktreeSubcommand::Create(args),
@@ -719,7 +719,7 @@ fn worktree_create_retry_supersession_is_explicit_and_apply_is_separate() {
     assert!(!args.o2_launch_retention_defaults);
 
     assert!(Cli::try_parse_from([
-        "maco",
+        "mars",
         "worktree",
         "create",
         "task-r2",
@@ -727,7 +727,7 @@ fn worktree_create_retry_supersession_is_explicit_and_apply_is_separate() {
     ])
     .is_err());
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "worktree",
         "create",
         "task-r2",
@@ -750,7 +750,7 @@ fn worktree_create_retry_supersession_is_explicit_and_apply_is_separate() {
 #[test]
 fn worktree_lifecycle_parses_explicit_automation_and_safety_inputs() {
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "worktree",
         "lifecycle",
         "--repo",
@@ -839,22 +839,22 @@ fn worktree_lifecycle_parses_explicit_automation_and_safety_inputs() {
 fn worktree_lifecycle_rejects_unscoped_destructive_and_artifact_flags() {
     for args in [
         vec![
-            "maco",
+            "mars",
             "worktree",
             "lifecycle",
             "--destructive-reconciliation",
         ],
         vec![
-            "maco",
+            "mars",
             "worktree",
             "lifecycle",
             "--startup-reconciliation",
             "--destructive-reconciliation",
         ],
-        vec!["maco", "worktree", "lifecycle", "--artifact-keep", "3"],
-        vec!["maco", "worktree", "lifecycle", "--reclaim-unverifiable"],
+        vec!["mars", "worktree", "lifecycle", "--artifact-keep", "3"],
+        vec!["mars", "worktree", "lifecycle", "--reclaim-unverifiable"],
         vec![
-            "maco",
+            "mars",
             "worktree",
             "lifecycle",
             "--acknowledge-external-writers-stopped",
@@ -869,7 +869,7 @@ fn worktree_lifecycle_rejects_unscoped_destructive_and_artifact_flags() {
 
 #[test]
 fn existing_worktree_gc_keeps_apply_by_default_contract() {
-    let parsed = Cli::try_parse_from(["maco", "worktree", "gc", "--repo", "repo"])
+    let parsed = Cli::try_parse_from(["mars", "worktree", "gc", "--repo", "repo"])
         .expect("existing worktree gc command should parse");
     let Command::Worktree(WorktreeCommand {
         command: WorktreeSubcommand::Gc(args),
@@ -886,7 +886,7 @@ fn existing_worktree_gc_keeps_apply_by_default_contract() {
 
 #[test]
 fn worktree_gc_parses_apparent_byte_retention() {
-    let parsed = Cli::try_parse_from(["maco", "worktree", "gc", "--max-total-bytes", "2147483648"])
+    let parsed = Cli::try_parse_from(["mars", "worktree", "gc", "--max-total-bytes", "2147483648"])
         .expect("size retention should parse");
     let Command::Worktree(WorktreeCommand {
         command: WorktreeSubcommand::Gc(args),
@@ -900,7 +900,7 @@ fn worktree_gc_parses_apparent_byte_retention() {
 #[test]
 fn worktree_gc_parses_repeatable_exact_untracked_allowlist() {
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "worktree",
         "gc",
         "--allow-untracked-path",
@@ -926,7 +926,7 @@ fn worktree_gc_parses_repeatable_exact_untracked_allowlist() {
 
 #[test]
 fn worktree_gc_and_sweep_parse_targets_only_mode() {
-    let gc = Cli::try_parse_from(["maco", "worktree", "gc", "--targets-only"])
+    let gc = Cli::try_parse_from(["mars", "worktree", "gc", "--targets-only"])
         .expect("target-only GC should parse");
     let Command::Worktree(WorktreeCommand {
         command: WorktreeSubcommand::Gc(gc),
@@ -937,7 +937,7 @@ fn worktree_gc_and_sweep_parse_targets_only_mode() {
     assert!(gc.targets_only);
 
     let sweep = Cli::try_parse_from([
-        "maco",
+        "mars",
         "worktree",
         "sweep",
         "--workspace",
@@ -976,12 +976,12 @@ fn worktree_sweep_dry_run_target_summary_counts_would_remove_entries() {
         estimated_reclaimed_bytes: 0,
         entries: vec![crate::worktree::WorktreeGcEntry {
             name: "retained-lane".to_string(),
-            branch: Some("maco/retained-lane".to_string()),
-            path: PathBuf::from("/workspace/.maco/worktrees/repo/retained-lane"),
+            branch: Some("mars/retained-lane".to_string()),
+            path: PathBuf::from("/workspace/.mars/worktrees/repo/retained-lane"),
             status: WorktreeGcStatus::Retained,
             reason: WorktreeGcReason::TargetWouldRemove,
             target_path: Some(PathBuf::from(
-                "/workspace/.maco/worktrees/repo/retained-lane/target",
+                "/workspace/.mars/worktrees/repo/retained-lane/target",
             )),
             target_liveness: None,
             apparent_worktree_bytes: None,
@@ -1018,12 +1018,12 @@ fn worktree_target_liveness_evidence_has_actionable_human_rendering() {
 fn supervise_development_codex_network_requires_an_explicit_flag() {
     for enabled in [false, true] {
         let mut argv = vec![
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
             "--machine-global-config",
-            "/tmp/maco-machine-global.json",
+            "/tmp/mars-machine-global.json",
             "--machine-global-runtime-root-id",
             "runtime",
         ];
@@ -1042,12 +1042,12 @@ fn supervise_development_codex_network_requires_an_explicit_flag() {
 #[test]
 fn supervise_run_requires_complete_machine_global_binding() {
     let complete = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ])
@@ -1058,7 +1058,7 @@ fn supervise_run_requires_complete_machine_global_binding() {
     };
     assert_eq!(
         complete.machine_global_config,
-        Some(PathBuf::from("/tmp/maco-machine-global.json"))
+        Some(PathBuf::from("/tmp/mars-machine-global.json"))
     );
     assert_eq!(
         complete.machine_global_runtime_root_id.as_deref(),
@@ -1066,17 +1066,17 @@ fn supervise_run_requires_complete_machine_global_binding() {
     );
 
     for incomplete in [
-        vec!["maco", "supervise", "run", "plan.json"],
+        vec!["mars", "supervise", "run", "plan.json"],
         vec![
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
             "--machine-global-config",
-            "/tmp/maco-machine-global.json",
+            "/tmp/mars-machine-global.json",
         ],
         vec![
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
@@ -1098,7 +1098,7 @@ fn supervise_run_requires_complete_machine_global_binding() {
 #[test]
 fn merge_arbitration_is_an_explicit_typed_opt_in() {
     let agent_primary = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "arbitrate",
         "agent-a",
@@ -1112,7 +1112,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
         "--validation-command",
         "cargo test",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
         "--approve",
@@ -1139,7 +1139,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
     assert_eq!(agent_primary.source_run_id, None);
 
     let with_refs = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "arbitrate",
         "agent-a",
@@ -1153,7 +1153,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
         "--validation-command",
         "cargo test",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
         "--decision-ref",
@@ -1181,7 +1181,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
     );
 
     let invalid_ref = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "arbitrate",
         "agent-a",
@@ -1195,7 +1195,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
         "--validation-command",
         "cargo check",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
         "--decision-ref",
@@ -1210,7 +1210,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
     );
 
     let agent_agent = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "arbitrate",
         "agent-a",
@@ -1226,7 +1226,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
         "--validation-command",
         "cargo check",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ])
@@ -1243,7 +1243,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
     assert!(!agent_agent.approve);
 
     let missing_config = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "arbitrate",
         "agent-a",
@@ -1268,7 +1268,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
     );
 
     let missing_root_id = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "arbitrate",
         "agent-a",
@@ -1282,7 +1282,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
         "--validation-command",
         "cargo check",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
     ])
     .expect_err("merge arbitration must declare a machine-global runtime root id");
     assert!(
@@ -1292,9 +1292,9 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
         "missing-root refusal must identify the launch obligation"
     );
 
-    assert!(Cli::try_parse_from(["maco", "merge", "arbitrate"]).is_err());
+    assert!(Cli::try_parse_from(["mars", "merge", "arbitrate"]).is_err());
     assert!(Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "arbitrate",
         "agent-a",
@@ -1311,7 +1311,7 @@ fn merge_arbitration_is_an_explicit_typed_opt_in() {
 fn existing_merge_preview_and_apply_parsing_remains_separate_from_arbitration() {
     let _environment = MergeLocalGitTimeoutEnvironmentGuard::install_unset();
     let preview = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "preview",
         "agent-a",
@@ -1329,7 +1329,7 @@ fn existing_merge_preview_and_apply_parsing_remains_separate_from_arbitration() 
     ));
 
     let apply = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "apply",
         "agent-a",
@@ -1352,7 +1352,7 @@ fn parse_merge_local_git_timeout(
     subcommand: &str,
     trailing_args: &[&str],
 ) -> std::result::Result<u64, clap::Error> {
-    let mut args = vec!["maco", "merge", subcommand, "agent-a"];
+    let mut args = vec!["mars", "merge", subcommand, "agent-a"];
     args.extend_from_slice(trailing_args);
     let parsed = Cli::try_parse_from(args)?;
     match parsed.command {
@@ -1384,12 +1384,12 @@ fn merge_local_git_timeout_flag_and_clap_env_wire_preview_and_apply_with_typed_b
             .expect("merge local Git timeout argument");
         assert_eq!(
             timeout.get_env(),
-            Some(std::ffi::OsStr::new("MACO_MERGE_LOCAL_GIT_TIMEOUT_SECONDS"))
+            Some(std::ffi::OsStr::new("MARS_MERGE_LOCAL_GIT_TIMEOUT_SECONDS"))
         );
     }
 
     let preview = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "preview",
         "agent-a",
@@ -1406,7 +1406,7 @@ fn merge_local_git_timeout_flag_and_clap_env_wire_preview_and_apply_with_typed_b
     assert_eq!(preview.local_git.local_git_timeout_seconds, 900);
 
     let apply = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "apply",
         "agent-a",
@@ -1429,7 +1429,7 @@ fn merge_local_git_timeout_flag_and_clap_env_wire_preview_and_apply_with_typed_b
             ("not-a-number", "integer number of seconds"),
         ] {
             let error = Cli::try_parse_from([
-                "maco",
+                "mars",
                 "merge",
                 subcommand,
                 "agent-a",
@@ -1478,7 +1478,7 @@ fn merge_local_git_timeout_flag_and_clap_env_wire_preview_and_apply_with_typed_b
 #[test]
 fn merge_auto_reap_is_default_off_and_apply_requires_classification() {
     let _environment = MergeLocalGitTimeoutEnvironmentGuard::install_unset();
-    let parsed = Cli::try_parse_from(["maco", "merge", "apply", "agent-a"])
+    let parsed = Cli::try_parse_from(["mars", "merge", "apply", "agent-a"])
         .expect("default merge apply should parse");
     let Command::Merge(MergeCommand {
         command: MergeSubcommand::Apply(args),
@@ -1491,11 +1491,11 @@ fn merge_auto_reap_is_default_off_and_apply_requires_classification() {
     assert_eq!(args.trunk_ref, None);
 
     assert!(
-        Cli::try_parse_from(["maco", "merge", "apply", "agent-a", "--apply-auto-reap",]).is_err()
+        Cli::try_parse_from(["mars", "merge", "apply", "agent-a", "--apply-auto-reap",]).is_err()
     );
 
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "merge",
         "apply",
         "agent-a",
@@ -1537,7 +1537,7 @@ fn merge_apply_json_delivers_unclaimed_edits_denial_to_integration_controller() 
     index.write().expect("write index");
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("find tree");
-    let signature = Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+    let signature = Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit fixture");
     drop(tree);
@@ -1668,7 +1668,7 @@ fn merge_apply_auto_reap_waits_for_trunk_then_reaps_on_finalization_rerun() {
     index.write().expect("write index");
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("find tree");
-    let signature = Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+    let signature = Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit fixture");
     drop(tree);
@@ -1776,7 +1776,7 @@ fn merge_apply_auto_reap_waits_for_trunk_then_reaps_on_finalization_rerun() {
 
     let primary = crate::git_repository::open(&repo_path).expect("reopen primary");
     let lane_oid = primary
-        .find_branch("maco/agent-merge-hook", git2::BranchType::Local)
+        .find_branch("mars/agent-merge-hook", git2::BranchType::Local)
         .expect("lane branch")
         .get()
         .target()
@@ -1901,7 +1901,7 @@ fn init_committed_repo(repo_path: &Path) -> git2::Signature<'static> {
     index.write().expect("write index");
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("find tree");
-    let signature = Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+    let signature = Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit fixture");
     signature
@@ -1960,7 +1960,7 @@ fn completion_reap_skips_when_no_managed_worktrees_exist() {
         .is_none());
     assert!(
         !repo_path.join(".git/maco").exists(),
-        "completion reap must not create MACO state in a repository that never used managed worktrees"
+        "completion reap must not create MARS state in a repository that never used managed worktrees"
     );
 }
 
@@ -1992,7 +1992,7 @@ fn completion_reap_removes_merged_and_preserves_unmerged_and_dirty_worktrees() {
 
     let primary = crate::git_repository::open(&repo_path).expect("reopen primary");
     let lane_oid = primary
-        .find_branch("maco/agent-merged", git2::BranchType::Local)
+        .find_branch("mars/agent-merged", git2::BranchType::Local)
         .expect("merged lane branch")
         .get()
         .target()
@@ -2055,15 +2055,15 @@ fn completion_reap_removes_merged_and_preserves_unmerged_and_dirty_worktrees() {
     let primary = crate::git_repository::open(&repo_path).expect("reopen after reap");
     assert!(
         primary
-            .find_branch("maco/agent-merged", git2::BranchType::Local)
+            .find_branch("mars/agent-merged", git2::BranchType::Local)
             .is_ok(),
         "GC retains merged branch refs; unpinning the worktree is what makes later deletion possible"
     );
     assert!(primary
-        .find_branch("maco/agent-unmerged", git2::BranchType::Local)
+        .find_branch("mars/agent-unmerged", git2::BranchType::Local)
         .is_ok());
     assert!(primary
-        .find_branch("maco/agent-dirty", git2::BranchType::Local)
+        .find_branch("mars/agent-dirty", git2::BranchType::Local)
         .is_ok());
 }
 
@@ -2083,7 +2083,7 @@ fn primary_arbitration_side_rejects_agent_claims_before_execution() {
 #[test]
 fn supervise_plan_requires_exactly_one_positional_or_goal_source() {
     let positional =
-        Cli::try_parse_from(["maco", "supervise", "plan", "task.txt", "--repo", "repo"])
+        Cli::try_parse_from(["mars", "supervise", "plan", "task.txt", "--repo", "repo"])
             .expect("positional task source should parse");
     let supervise = expect_supervise_command(positional.command);
     let SuperviseSubcommand::Plan(positional) = supervise.command else {
@@ -2093,7 +2093,7 @@ fn supervise_plan_requires_exactly_one_positional_or_goal_source() {
     assert_eq!(positional.from_goal, None);
     assert_eq!(positional.repo, PathBuf::from("repo"));
 
-    let from_goal = Cli::try_parse_from(["maco", "supervise", "plan", "--from-goal", "goal.md"])
+    let from_goal = Cli::try_parse_from(["mars", "supervise", "plan", "--from-goal", "goal.md"])
         .expect("--from-goal source should parse");
     let supervise = expect_supervise_command(from_goal.command);
     let SuperviseSubcommand::Plan(from_goal) = supervise.command else {
@@ -2102,9 +2102,9 @@ fn supervise_plan_requires_exactly_one_positional_or_goal_source() {
     assert_eq!(from_goal.task_file, None);
     assert_eq!(from_goal.from_goal, Some(PathBuf::from("goal.md")));
 
-    assert!(Cli::try_parse_from(["maco", "supervise", "plan"]).is_err());
+    assert!(Cli::try_parse_from(["mars", "supervise", "plan"]).is_err());
     assert!(Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "plan",
         "task.txt",
@@ -2117,13 +2117,13 @@ fn supervise_plan_requires_exactly_one_positional_or_goal_source() {
 #[test]
 fn supervise_only_runtime_requires_matching_explicit_executable_and_rejects_mixed_bindings() {
     let base = [
-        "maco",
+        "mars",
         "supervise",
         "run",
         "--from-goal",
         "goal.md",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ];
@@ -2169,11 +2169,11 @@ fn supervise_only_runtime_requires_matching_explicit_executable_and_rejects_mixe
 fn supervise_run_requires_exactly_one_plan_or_goal_source() {
     let retention = [
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ];
-    let mut positional = vec!["maco", "supervise", "run", "plan.json"];
+    let mut positional = vec!["mars", "supervise", "run", "plan.json"];
     positional.extend(retention);
     let positional = Cli::try_parse_from(positional).expect("positional source must parse");
     let supervise = expect_supervise_command(positional.command);
@@ -2188,7 +2188,7 @@ fn supervise_run_requires_exactly_one_plan_or_goal_source() {
     );
 
     let mut with_prior = vec![
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2202,11 +2202,11 @@ fn supervise_run_requires_exactly_one_plan_or_goal_source() {
     };
     assert_eq!(args.prior_data, Some(PathBuf::from("evidence/prior.json")));
 
-    let mut named_plan = vec!["maco", "supervise", "run", "--supervisor-plan", "plan.json"];
+    let mut named_plan = vec!["mars", "supervise", "run", "--supervisor-plan", "plan.json"];
     named_plan.extend(retention);
     assert!(Cli::try_parse_from(named_plan).is_err());
 
-    let mut from_goal = vec!["maco", "supervise", "run", "--from-goal", "goal.md"];
+    let mut from_goal = vec!["mars", "supervise", "run", "--from-goal", "goal.md"];
     from_goal.extend(retention);
     let from_goal = Cli::try_parse_from(from_goal).expect("goal source must parse");
     let supervise = expect_supervise_command(from_goal.command);
@@ -2216,11 +2216,11 @@ fn supervise_run_requires_exactly_one_plan_or_goal_source() {
     assert_eq!(args.supervisor_plan, None);
     assert_eq!(args.from_goal, Some(PathBuf::from("goal.md")));
 
-    let mut missing = vec!["maco", "supervise", "run"];
+    let mut missing = vec!["mars", "supervise", "run"];
     missing.extend(retention);
     assert!(Cli::try_parse_from(missing).is_err());
     let mut conflicting = vec![
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2234,7 +2234,7 @@ fn supervise_run_requires_exactly_one_plan_or_goal_source() {
 #[test]
 fn supervise_admission_flags_parse_and_reject_zero() {
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2257,7 +2257,7 @@ fn supervise_admission_flags_parse_and_reject_zero() {
         "--host-fallback-children",
         "2",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ])
@@ -2283,14 +2283,14 @@ fn supervise_admission_flags_parse_and_reject_zero() {
         "--host-fallback-children",
     ] {
         assert!(Cli::try_parse_from([
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
             flag,
             "0",
             "--machine-global-config",
-            "/tmp/maco-machine-global.json",
+            "/tmp/mars-machine-global.json",
             "--machine-global-runtime-root-id",
             "runtime",
         ])
@@ -2301,7 +2301,7 @@ fn supervise_admission_flags_parse_and_reject_zero() {
 #[test]
 fn supervise_parses_repository_local_quota_config() {
     let mut argv = vec![
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2310,7 +2310,7 @@ fn supervise_parses_repository_local_quota_config() {
     ];
     argv.extend([
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ]);
@@ -2345,7 +2345,7 @@ fn retired_autopilot_plan_and_run_capture_legacy_argv_and_fail_before_side_effec
             untouched_repo.as_os_str().to_owned(),
         ];
         let mut argv = vec![
-            OsString::from("maco"),
+            OsString::from("mars"),
             OsString::from("autopilot"),
             OsString::from(subcommand),
         ];
@@ -2376,12 +2376,12 @@ fn retired_autopilot_plan_and_run_capture_legacy_argv_and_fail_before_side_effec
 fn supervise_budget_flags_parse_validate_and_bind_hard_limits() {
     let retention = [
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ];
     let mut argv = vec![
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2411,7 +2411,7 @@ fn supervise_budget_flags_parse_validate_and_bind_hard_limits() {
         ("--max-cost-usd", "inf"),
         ("--max-duration-seconds", "0"),
     ] {
-        let mut invalid = vec!["maco", "supervise", "run", "plan.json", flag, value];
+        let mut invalid = vec!["mars", "supervise", "run", "plan.json", flag, value];
         invalid.extend(retention);
         assert!(
             Cli::try_parse_from(invalid).is_err(),
@@ -2420,7 +2420,7 @@ fn supervise_budget_flags_parse_validate_and_bind_hard_limits() {
     }
 
     let mut aliases = vec![
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2435,7 +2435,7 @@ fn supervise_budget_flags_parse_validate_and_bind_hard_limits() {
     assert!(Cli::try_parse_from(aliases).is_ok());
 
     let mut argv = vec![
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2466,7 +2466,7 @@ fn supervise_budget_flags_parse_validate_and_bind_hard_limits() {
         ("--max-rolling-cost-usd", "NaN"),
         ("--rolling-window-seconds", "0"),
     ] {
-        let mut invalid = vec!["maco", "supervise", "run", "plan.json", flag, value];
+        let mut invalid = vec!["mars", "supervise", "run", "plan.json", flag, value];
         invalid.extend(retention);
         assert!(
             Cli::try_parse_from(invalid).is_err(),
@@ -2479,12 +2479,12 @@ fn supervise_budget_flags_parse_validate_and_bind_hard_limits() {
 fn supervise_run_accepts_only_canonical_parent_nodes() {
     let retention = [
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ];
     let mut valid = vec![
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2500,7 +2500,7 @@ fn supervise_run_accepts_only_canonical_parent_nodes() {
     assert_eq!(args.parent_node.as_deref(), Some("driver-root"));
 
     let mut invalid = vec![
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
@@ -2514,7 +2514,7 @@ fn supervise_run_accepts_only_canonical_parent_nodes() {
 #[test]
 fn supervise_resume_accepts_run_identity_and_query_output_options() {
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "resume",
         "interrupted-run",
@@ -2537,16 +2537,16 @@ fn supervise_resume_accepts_run_identity_and_query_output_options() {
 fn supervise_run_cam_authority_socket_flag_sets_option() {
     let _guard = CamAuthoritySocketEnvironmentGuard::install_unset();
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "run",
         "plan.json",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
         "--cam-authority-socket",
-        "/tmp/maco-authority.sock",
+        "/tmp/mars-authority.sock",
     ])
     .expect("supervise run with cam authority socket should parse");
     let supervise = expect_supervise_command(parsed.command);
@@ -2555,7 +2555,7 @@ fn supervise_run_cam_authority_socket_flag_sets_option() {
     };
     assert_eq!(
         args.cam_authority_socket.as_deref(),
-        Some("/tmp/maco-authority.sock")
+        Some("/tmp/mars-authority.sock")
     );
 }
 
@@ -2563,12 +2563,12 @@ fn supervise_run_cam_authority_socket_flag_sets_option() {
 fn supervise_resume_cam_authority_socket_flag_sets_option() {
     let _guard = CamAuthoritySocketEnvironmentGuard::install_unset();
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "resume",
         "interrupted-run",
         "--cam-authority-socket",
-        "/tmp/maco-authority.sock",
+        "/tmp/mars-authority.sock",
     ])
     .expect("supervise resume with cam authority socket should parse");
     let supervise = expect_supervise_command(parsed.command);
@@ -2577,14 +2577,14 @@ fn supervise_resume_cam_authority_socket_flag_sets_option() {
     };
     assert_eq!(
         args.cam_authority_socket.as_deref(),
-        Some("/tmp/maco-authority.sock")
+        Some("/tmp/mars-authority.sock")
     );
 }
 
-const CAM_SOCKET_PARSE_CHILD_ENV: &str = "MACO_CAM_SOCKET_PARSE_CHILD";
-const CAM_AUTHORITY_SOCKET_ENV_NAME: &str = "MACO_CAM_AUTHORITY_SOCKET";
-const CAM_SOCKET_ENV_ALIAS_PARSE_RECEIPT: &str = "MACO_CAM_SOCKET_ENV_ALIAS_PARSE_OK";
-const CAM_SOCKET_ENV_MISSING_PARSE_RECEIPT: &str = "MACO_CAM_SOCKET_ENV_MISSING_PARSE_OK";
+const CAM_SOCKET_PARSE_CHILD_ENV: &str = "MARS_CAM_SOCKET_PARSE_CHILD";
+const CAM_AUTHORITY_SOCKET_ENV_NAME: &str = "MARS_CAM_AUTHORITY_SOCKET";
+const CAM_SOCKET_ENV_ALIAS_PARSE_RECEIPT: &str = "MARS_CAM_SOCKET_ENV_ALIAS_PARSE_OK";
+const CAM_SOCKET_ENV_MISSING_PARSE_RECEIPT: &str = "MARS_CAM_SOCKET_ENV_MISSING_PARSE_OK";
 
 fn cam_socket_parse_child_selected(test_name: &str) -> bool {
     std::env::var(CAM_SOCKET_PARSE_CHILD_ENV).ok().as_deref() == Some(test_name)
@@ -2657,7 +2657,7 @@ fn assert_isolated_cam_socket_parser_child(
 fn supervise_cam_authority_socket_reads_env_alias() {
     const TEST_NAME: &str = "supervise_cam_authority_socket_reads_env_alias";
     if cam_socket_parse_child_selected(TEST_NAME) {
-        let parsed = Cli::try_parse_from(["maco", "supervise", "resume", "interrupted-run"])
+        let parsed = Cli::try_parse_from(["mars", "supervise", "resume", "interrupted-run"])
             .expect("supervise resume should inherit cam authority socket from env");
         let supervise = expect_supervise_command(parsed.command);
         let SuperviseSubcommand::Resume(args) = supervise.command else {
@@ -2665,7 +2665,7 @@ fn supervise_cam_authority_socket_reads_env_alias() {
         };
         assert_eq!(
             args.cam_authority_socket.as_deref(),
-            Some("/tmp/maco-authority-from-env.sock")
+            Some("/tmp/mars-authority-from-env.sock")
         );
         println!("{CAM_SOCKET_ENV_ALIAS_PARSE_RECEIPT}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -2674,7 +2674,7 @@ fn supervise_cam_authority_socket_reads_env_alias() {
     assert_isolated_cam_socket_parser_child(
         TEST_NAME,
         "CAM env alias parse",
-        Some("/tmp/maco-authority-from-env.sock"),
+        Some("/tmp/mars-authority-from-env.sock"),
         CAM_SOCKET_ENV_ALIAS_PARSE_RECEIPT,
     );
 }
@@ -2687,12 +2687,12 @@ fn supervise_cam_authority_socket_missing_stays_none() {
         // The parent process environment is left unchanged.
         unsafe { std::env::remove_var(CAM_AUTHORITY_SOCKET_ENV_NAME) };
         let parsed = Cli::try_parse_from([
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
             "--machine-global-config",
-            "/tmp/maco-machine-global.json",
+            "/tmp/mars-machine-global.json",
             "--machine-global-runtime-root-id",
             "runtime",
         ])
@@ -2729,17 +2729,17 @@ fn pin_cam_authority_socket_rejects_explicit_empty_value() {
 #[test]
 fn pin_cam_authority_socket_pins_trimmed_path() {
     let _guard = CamAuthoritySocketEnvironmentGuard::install_unset();
-    pin_cam_authority_socket(Some("  /tmp/maco-authority.sock  ")).expect("trimmed socket pins");
+    pin_cam_authority_socket(Some("  /tmp/mars-authority.sock  ")).expect("trimmed socket pins");
     assert_eq!(
         crate::account_authority::authority_socket_config::cam_authority_socket_value(),
-        Some(OsString::from("/tmp/maco-authority.sock"))
+        Some(OsString::from("/tmp/mars-authority.sock"))
     );
 }
 
 #[test]
 fn supervise_reaudit_requires_authenticated_source_scope_and_cleanup_binding() {
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "re-audit",
         "source-run",
@@ -2749,7 +2749,7 @@ fn supervise_reaudit_requires_authenticated_source_scope_and_cleanup_binding() {
         "--repo",
         "repo",
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
         "--json",
@@ -2765,14 +2765,14 @@ fn supervise_reaudit_requires_authenticated_source_scope_and_cleanup_binding() {
     assert_eq!(reaudit.repo, PathBuf::from("repo"));
     assert_eq!(
         reaudit.machine_global_config,
-        PathBuf::from("/tmp/maco-machine-global.json")
+        PathBuf::from("/tmp/mars-machine-global.json")
     );
     assert_eq!(reaudit.machine_global_runtime_root_id, "runtime");
     assert!(reaudit.json);
     assert_eq!(reaudit.runtime, None);
 
     assert!(
-        Cli::try_parse_from(["maco", "supervise", "re-audit", "source-run", "child-a",]).is_err()
+        Cli::try_parse_from(["mars", "supervise", "re-audit", "source-run", "child-a",]).is_err()
     );
 }
 
@@ -2781,7 +2781,7 @@ fn supervise_reaudit_omitted_runtime_fails_closed_before_side_effects() {
     let temp = tempfile::tempdir().expect("tempdir");
     let untouched_repo = temp.path().join("untouched-repo");
     let parsed = Cli::try_parse_from([
-        OsString::from("maco"),
+        OsString::from("mars"),
         OsString::from("supervise"),
         OsString::from("re-audit"),
         OsString::from("source-run"),
@@ -2791,7 +2791,7 @@ fn supervise_reaudit_omitted_runtime_fails_closed_before_side_effects() {
         OsString::from("--repo"),
         untouched_repo.clone().into_os_string(),
         OsString::from("--machine-global-config"),
-        OsString::from("/tmp/maco-machine-global.json"),
+        OsString::from("/tmp/mars-machine-global.json"),
         OsString::from("--machine-global-runtime-root-id"),
         OsString::from("runtime"),
         OsString::from("--json"),
@@ -2910,7 +2910,7 @@ fn sniff_loads_without_local_identity_and_plan_command_refuses() {
     supervise::load_supervisor_plan_file_in_repo(&plan, &repo)
         .expect("load ignores repository-local identity");
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "plan",
         plan.to_str().expect("plan path"),
@@ -2972,11 +2972,11 @@ fn sniff_decision_ref_load_error_is_not_a_runtime_fallback() {
 
 #[test]
 fn route_literal_instruction_args_injects_codex_runtime() {
-    let routed = route_literal_instruction_args(["maco", "Update README.md"]);
+    let routed = route_literal_instruction_args(["mars", "Update README.md"]);
     assert_eq!(
         routed,
         [
-            OsString::from("maco"),
+            OsString::from("mars"),
             OsString::from("supervise"),
             OsString::from("run"),
             OsString::from("--literal-goal"),
@@ -2987,11 +2987,11 @@ fn route_literal_instruction_args_injects_codex_runtime() {
     );
 
     let forced =
-        route_literal_instruction_args(["maco", "--", "supervise", "is quoted instruction text"]);
+        route_literal_instruction_args(["mars", "--", "supervise", "is quoted instruction text"]);
     assert_eq!(
         forced,
         [
-            OsString::from("maco"),
+            OsString::from("mars"),
             OsString::from("supervise"),
             OsString::from("run"),
             OsString::from("--literal-goal"),
@@ -3010,7 +3010,7 @@ fn route_literal_instruction_args_injects_codex_runtime() {
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
 
     let quoted = Cli::try_parse_from(route_literal_instruction_args([
-        "maco",
+        "mars",
         "Update README.md",
         "--runtime-bin",
         "/opt/codex",
@@ -3026,7 +3026,7 @@ fn route_literal_instruction_args_injects_codex_runtime() {
     );
 
     let explicit = Cli::try_parse_from(route_literal_instruction_args([
-        "maco",
+        "mars",
         "supervise",
         "run",
         "--literal-goal",
@@ -3042,9 +3042,9 @@ fn route_literal_instruction_args_injects_codex_runtime() {
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
 
     assert_eq!(
-        route_literal_instruction_args(["maco", "supervise", "status", "run-id"]),
+        route_literal_instruction_args(["mars", "supervise", "status", "run-id"]),
         [
-            OsString::from("maco"),
+            OsString::from("mars"),
             OsString::from("supervise"),
             OsString::from("status"),
             OsString::from("run-id"),
@@ -3055,7 +3055,7 @@ fn route_literal_instruction_args_injects_codex_runtime() {
 #[test]
 fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
     let separate = Cli::try_parse_from(route_literal_instruction_args([
-        "maco",
+        "mars",
         "Update",
         "--runtime",
         "grok",
@@ -3069,7 +3069,7 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
 
     let equals = Cli::try_parse_from(route_literal_instruction_args([
-        "maco",
+        "mars",
         "Update README.md",
         "--runtime=codex",
     ]))
@@ -3081,7 +3081,7 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
 
     let defaulted =
-        Cli::try_parse_from(route_literal_instruction_args(["maco", "Update README.md"]))
+        Cli::try_parse_from(route_literal_instruction_args(["mars", "Update README.md"]))
             .expect("bare instruction defaults runtime");
     let SuperviseSubcommand::Run(args) = expect_supervise_command(defaulted.command).command else {
         panic!("expected supervise run");
@@ -3122,7 +3122,7 @@ fn supervise_machine_global_binding_names_each_missing_flag() {
 #[test]
 fn supervise_feedback_parses_fake_and_rejects_git_forge() {
     let parsed = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "feedback",
         "--run-id",
@@ -3146,7 +3146,7 @@ fn supervise_feedback_parses_fake_and_rejects_git_forge() {
     assert!(args.json);
 
     let error = Cli::try_parse_from([
-        "maco",
+        "mars",
         "supervise",
         "feedback",
         "--run-id",

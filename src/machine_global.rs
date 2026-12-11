@@ -178,6 +178,10 @@ pub(crate) fn open_configured_supervisor_worktree_root(path: &Path) -> Result<Sa
     Ok(root)
 }
 
+// Keep the private registry authority at the same path across executable renames.
+pub(crate) const REPOSITORY_STATE_REGISTRY_BASENAME: &str =
+    ".maco-repository-state-registrations-v1";
+
 /// Resolve from the OS account database, never from caller-controlled config or
 /// environment paths. Switching HOME, XDG_CONFIG_HOME, or --machine-global-config
 /// cannot create a new empty repository registration authority.
@@ -224,7 +228,7 @@ pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
             return Err(error).context("cannot inspect canonical repository-state account home")
         }
     }
-    Ok(home.join(".maco-repository-state-registrations-v1"))
+    Ok(home.join(REPOSITORY_STATE_REGISTRY_BASENAME))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -253,7 +257,7 @@ pub(crate) fn repository_state_config_path() -> Result<PathBuf> {
             home.join(".config")
         }
     };
-    Ok(config_home.join("maco").join("machine-global.json"))
+    Ok(config_home.join("mars").join("machine-global.json"))
 }
 
 pub(crate) fn default_repository_state_selection() -> Result<Option<RepositoryStateSelection>> {
@@ -1924,6 +1928,7 @@ fn quarantine_name(
     coordinate: &DeclaredPathCoordinate,
 ) -> String {
     let fingerprint = stable_checksum(coordinate.relative().to_string_lossy().as_bytes());
+    // Persisted retention records bind this name and its derived cleanup coordinate.
     format!(
         ".maco-quarantine-v1-{:016x}-{}",
         operation_id.get(),
@@ -3013,6 +3018,61 @@ mod tests {
             fs::read_to_string(victim.join("valuable")).expect("restored data"),
             "keep"
         );
+    }
+
+    #[test]
+    fn purge_resumes_persisted_legacy_cleanup_coordinate() -> Result<()> {
+        let fixture = Fixture::new(&[], 60);
+        let victim = fixture.directory("victim");
+        fs::write(victim.join("payload"), "quarantined data")?;
+        let store = fixture.store();
+        let operation = allowed_operation(store.quarantine_at(
+            "cleanup-agent",
+            "upgrade-quarantine",
+            vec![declared("victim")],
+            100,
+        )?);
+        let target = &operation.targets[0];
+        assert!(target.quarantine_name.starts_with(".maco-quarantine-v1-"));
+        assert!(target.cleanup_name.starts_with(".maco-delete-v2-"));
+
+        let lock = store.acquire_lock()?;
+        let mut state = store.load_state(&lock)?;
+        let record = state
+            .retention_operations
+            .get_mut(&operation.id)
+            .context("persisted retention record")?;
+        record.targets[0].cleanup_name.push('0');
+        let error = store
+            .write_state(&lock, &state)
+            .expect_err("reject modified cleanup coordinate");
+        assert!(error
+            .to_string()
+            .contains("durable cleanup name does not match"));
+        drop(lock);
+
+        let parent = SafeRoot::open_existing(&fixture.external_root)?;
+        quarantine_direct_child_directory(
+            &parent,
+            &target.quarantine_name,
+            &target.cleanup_name,
+            &target.identity,
+        )?;
+        assert!(!parent.direct_child_exists(&target.quarantine_name)?);
+        assert!(parent.direct_child_exists(&target.cleanup_name)?);
+        drop(store);
+
+        let purged = allowed_operation(fixture.store().purge_at(
+            "cleanup-agent",
+            "upgrade-purge",
+            operation.id,
+            &operation.token,
+            160,
+        )?);
+        assert_eq!(purged.targets[0].state, RetentionTargetState::Purged);
+        assert!(!parent.direct_child_exists(&target.cleanup_name)?);
+        assert!(!victim.exists());
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/supervisor-final-report-v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/supervisor-final-report-v1.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -27240,6 +27240,6 @@
     "remaining_risk",
     "next_safe_action"
   ],
-  "title": "MACO Newly Finalized Supervisor Report v1",
+  "title": "MARS Newly Finalized Supervisor Report v1",
   "type": "object"
 }

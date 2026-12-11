@@ -246,7 +246,7 @@ export function FailedCIInbox({
   return (
     <div className="space-y-3" aria-label="Failed CI revision">
       <p>
-        Read failed CI through the operator’s authenticated MACO service. Linear
+        Read failed CI through the operator’s authenticated MARS service. Linear
         remains link only.
       </p>
       <button
@@ -406,7 +406,7 @@ export function FailedCIInbox({
             {runOutcome(revision.run)} · attempt {revision.run.attempt} · native{' '}
             {revision.run.native_run_id ?? 'unconfirmed'}
           </p>
-          <p>MACO lifecycle: {revision.run.maco.lifecycle ?? 'unavailable'}</p>
+          <p>MARS lifecycle: {revision.run.mars.lifecycle ?? 'unavailable'}</p>
           <p>
             Inspect this run in Sessions for candidate preview, exact validation
             and evidence-only review.

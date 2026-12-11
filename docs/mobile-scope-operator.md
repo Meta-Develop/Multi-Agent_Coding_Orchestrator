@@ -1,6 +1,6 @@
 # Everyday mobile observation and returning to a durable run
 
-Scope is the real read-only client embedded in `maco scope serve`. Open its normal
+Scope is the real read-only client embedded in `mars scope serve`. Open its normal
 root URL through an **already authenticated private access route** that you own.
 The observer stays bound to loopback; a phone's `localhost` refers to the phone,
 not the desktop. If you do not already have a suitable route, use your authenticated
@@ -26,7 +26,7 @@ Tailscale, or bind address to make this page work.
    only this browser's event cursor. Use **Jump to live** to return to its edge.
 4. **Return to this exact run** is an ordinary Scope link carrying `repo`,
    `family`, and `run`. It opens that identity in Live. Bookmark it only in your
-   own browser if desired; MACO does not persist it. The link contains run
+   own browser if desired; MARS does not persist it. The link contains run
    identity, never an Orca invitation. It neither launches a model nor resumes
    a process. Catalog's **Open live** uses the same filter contract.
 5. If the identity is no longer discovered, Scope preserves the filters and says
@@ -40,7 +40,7 @@ Tailscale, or bind address to make this page work.
 
 Scope has no pairing, terminal, authentication, or command execution API. It
 cannot create an authenticated route, control Orca, open another device's desktop,
-or map MACO run IDs to Orca/provider conversation IDs. Its relative API requests
+or map MARS run IDs to Orca/provider conversation IDs. Its relative API requests
 stay on the origin you opened: `/api/projects` and `/api/stream`; the existing
 per-run events endpoint remains unchanged.
 
@@ -48,11 +48,11 @@ per-run events endpoint remains unchanged.
 
 On your already authenticated desktop, or in the official companion's existing
 terminal on the same execution host, return to the exact repository and durable
-MACO run. The selection displays the repository path **on the observer host**;
-WSL paths are not Windows paths. For the `o2` family, use MACO's read-only query:
+MARS run. The selection displays the repository path **on the observer host**;
+WSL paths are not Windows paths. For the `o2` family, use MARS's read-only query:
 
 ```text
-maco supervise status '<exact-run-id>' --repo '<exact-repository-path>' --json
+mars supervise status '<exact-run-id>' --repo '<exact-repository-path>' --json
 ```
 
 Replace the placeholders with your own recorded identity and quote them for the
@@ -77,7 +77,7 @@ orca pair --mobile
 
 The installed CLI says to scan with **Orca Mobile → Pair**, or use the offered
 link inside Orca Mobile. Read the invitation only there. Do not paste it into
-MACO, a Scope URL, logs, issue reports, clipboard helpers, or another MACO terminal
+MARS, a Scope URL, logs, issue reports, clipboard helpers, or another MARS terminal
 surface that captures output. For another desktop Orca (not a phone), the pinned
 CLI documents **Settings → Remote Orca Servers → Add Server**; that is a separate
 access-link workflow, not the phone's Pair screen.
@@ -97,7 +97,7 @@ For an **already paired** phone, reopen its existing Orca connection and select
 the original host/workspace/terminal. Do not mint a fresh invitation merely to
 reconnect. Existing paired clients keep access across unused-offer reuse and
 rotation under Orca's own rules. If that connection or the official screen is
-unavailable, stop at the existing desktop workflow; MACO cannot repair or replace
+unavailable, stop at the existing desktop workflow; MARS cannot repair or replace
 pairing. No owner phone was accessed in implementation verification. Windows and
 second-client acceptance must be performed separately by the parent/operator.
 
@@ -105,11 +105,11 @@ second-client acceptance must be performed separately by the parent/operator.
 
 | Component | Execution location | Authority |
 | --- | --- | --- |
-| MACO durable run and Scope observer | Existing desktop/WSL execution host | Existing run authority; Scope only reads artifacts |
+| MARS durable run and Scope observer | Existing desktop/WSL execution host | Existing run authority; Scope only reads artifacts |
 | Scope HTML, phone list, filters and replay | Browser on the phone or desktop | Read-only existing Scope API; no shell |
 | Orca runtime and `orca pair --mobile` | Existing Orca host, explicitly operated | Orca owns authentication and invitations |
 | Installed `mobile-web` / `shared/mobile-bridge` | Official companion/browser client and host bridge | Orca's own paired access, separate from Scope |
-| Manual `maco supervise status` | Authenticated terminal on the MACO run's host | Read-only durable status; no model launch |
+| Manual `mars supervise status` | Authenticated terminal on the MARS run's host | Read-only durable status; no model launch |
 
 ## Contract evidence and license
 

@@ -335,7 +335,7 @@ mod tests {
     }
 
     const GROK_ACP_STEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
-    const PERMANENT_CONTROL_ROOTS: &[&str] = &[".maco", ".maco-cache", ".codex"];
+    const PERMANENT_CONTROL_ROOTS: &[&str] = &[".mars", ".mars-cache", ".codex"];
     const POLICY_CONTROL_ROOTS: &[&str] = &[".agents"];
 
     const STEERABLE_GROK_ACP_DRIVER_PY: &str = r#"import json, sys

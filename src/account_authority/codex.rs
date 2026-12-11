@@ -380,7 +380,7 @@ mod tests {
 
         let (root, registry, frozen) = selected_fixture();
         let _socket = CamAuthoritySocketTestGuard::install_default(
-            root.path().join("maco/account-authority.sock"),
+            root.path().join("mars/account-authority.sock"),
         );
         struct RestoreRegistry(Option<PathBuf>);
         impl Drop for RestoreRegistry {
@@ -403,14 +403,14 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         let (root, _registry, mut frozen) = selected_fixture();
-        let socket = root.path().join("maco/account-authority.sock");
+        let socket = root.path().join("mars/account-authority.sock");
         std::fs::create_dir(socket.parent().unwrap()).unwrap();
         let _listener = UnixListener::bind(&socket).unwrap();
         let _socket = CamAuthoritySocketTestGuard::install_default(socket.clone());
         frozen.authority_socket = Some(socket.clone());
         cam_socket_for_frozen_selection(frozen.authority_socket.as_deref()).unwrap();
         std::fs::remove_file(&socket).unwrap();
-        // A remaining maco directory still requires the socket and refuses.
+        // A remaining mars directory still requires the socket and refuses.
         assert!(acquire_codex_launch_authority(&frozen, None).is_err());
         std::fs::remove_dir(socket.parent().unwrap()).unwrap();
         assert!(super::super::configured_cam_authority_socket().is_none());
@@ -431,7 +431,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let (root, registry, _) = selected_fixture();
-        let parent = root.path().join("maco");
+        let parent = root.path().join("mars");
         std::fs::create_dir(&parent).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = parent.join("account-authority.sock");
@@ -473,7 +473,7 @@ mod tests {
         use super::super::authority_socket_config::CamAuthoritySocketTestGuard;
 
         let (root, _registry, frozen) = selected_fixture();
-        let socket = root.path().join("maco/account-authority.sock");
+        let socket = root.path().join("mars/account-authority.sock");
         {
             let _explicit = CamAuthoritySocketTestGuard::install(Some(socket.as_os_str()));
             assert!(acquire_codex_launch_authority(&frozen, None).is_err());

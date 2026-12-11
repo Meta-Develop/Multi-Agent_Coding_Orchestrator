@@ -33,7 +33,9 @@ use std::os::unix::{
 
 const CLAIMS_DIR: &str = ".agents/live/claims";
 const TEMPLATE_FILE: &str = "CLAIM_TEMPLATE.md";
+// Both versions must lock the same inode even when initializing a new board.
 const BOARD_LOCK_FILE: &str = ".maco-live-claims.lock";
+const RENAMED_BOARD_LOCK_FILE: &str = ".mars-live-claims.lock";
 const DEFAULT_STALE_AFTER_MINUTES: u64 = 720;
 const MAX_STALE_AFTER_MINUTES: u64 = 525_600;
 const MAX_CLAIM_ENTRIES: usize = 256;
@@ -58,14 +60,16 @@ const MAX_DRAFT_LEAF_BYTES: usize = 255;
 const MAX_FUTURE_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
 const VALID_STATUSES: &[&str] = &["active", "blocked", "ready-for-review", "handoff", "done"];
 #[cfg(target_os = "linux")]
-const CLAIM_FALLBACK_RESIDUE_PREFIX: &str = ".maco-live-old-v1.";
+const CLAIM_FALLBACK_RESIDUE_PREFIX: &str = ".mars-live-old-v1.";
 #[cfg(target_os = "linux")]
-const CLAIM_FALLBACK_RESIDUE_SUFFIX: &str = ".txn";
+const LEGACY_CLAIM_FALLBACK_RESIDUE_PREFIX: &str = ".maco-live-old-v1.";
+#[cfg(target_os = "linux")]
+const CLAIM_TRANSACTION_SUFFIX: &str = ".txn";
 
 #[cfg(target_os = "linux")]
 static CLAIM_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Boot-scoped identity for the MACO process that acquired a durable path claim.
+/// Boot-scoped identity for the MARS process that acquired a durable path claim.
 ///
 /// A PID alone is not enough to decide whether a retained claim still belongs to
 /// a live process because the operating system may reuse it.  The start-time
@@ -524,7 +528,7 @@ where
         .context("claim board does not exist")?;
     let lock = acquire_claim_board_lock(root)?;
     if placement.projection.is_some() {
-        AtomicStateWriter::scavenge_direct_temps(root, PROJECTION_MANIFEST)?;
+        scavenge_projection_manifest_temps(root, &lock)?;
     }
     prepare_claim_board(root, &lock)?;
     sync_projection(&placement, &lock)?;
@@ -831,7 +835,7 @@ where
         .context("claim board does not exist")?;
     let lock = acquire_claim_board_lock(root)?;
     if placement.projection.is_some() {
-        AtomicStateWriter::scavenge_direct_temps(root, PROJECTION_MANIFEST)?;
+        scavenge_projection_manifest_temps(root, &lock)?;
     }
     prepare_claim_board(root, &lock)?;
     sync_projection(&placement, &lock)?;
@@ -1087,7 +1091,7 @@ where
     let staged = stage_claim_file(&directory, file_name, updated)?;
     let claim_path = root.direct_child(file_name)?;
     let publish_result = (|| -> Result<()> {
-        lock.verify_direct_binding(root)
+        verify_claim_board_lock(root, lock)
             .map_err(|_| anyhow::anyhow!("claim board mutation lock binding changed"))?;
         root.verify()
             .map_err(|_| anyhow::anyhow!("claim board root binding changed"))?;
@@ -1096,7 +1100,7 @@ where
             bail!("claim board generation changed before atomic replacement");
         }
         before_publish(&claim_path)?;
-        lock.verify_direct_binding(root)
+        verify_claim_board_lock(root, lock)
             .map_err(|_| anyhow::anyhow!("claim board mutation lock binding changed"))?;
         root.verify()
             .map_err(|_| anyhow::anyhow!("claim board root binding changed"))?;
@@ -1397,7 +1401,7 @@ impl ClaimFallbackTransaction {
         let new_checksum = compact_claim_checksum(&staged.generation.bytes);
         let other_board_checksum = claim_board_other_checksum(initial_board, file_name);
         let name = OsString::from(format!(
-            "{CLAIM_FALLBACK_RESIDUE_PREFIX}{target_checksum}.{old_checksum}.{new_checksum}.{other_board_checksum}.{:016x}.{:016x}.{:016x}.{:016x}{CLAIM_FALLBACK_RESIDUE_SUFFIX}",
+            "{CLAIM_FALLBACK_RESIDUE_PREFIX}{target_checksum}.{old_checksum}.{new_checksum}.{other_board_checksum}.{:016x}.{:016x}.{:016x}.{:016x}{CLAIM_TRANSACTION_SUFFIX}",
             initial_target.identity.device,
             initial_target.identity.file,
             staged.generation.identity.device,
@@ -1418,12 +1422,11 @@ impl ClaimFallbackTransaction {
     }
 
     fn parse(name: &OsStr) -> Result<Option<Self>> {
-        let Some(text) = name.to_str() else {
-            return Ok(None);
-        };
-        let Some(body) = text
-            .strip_prefix(CLAIM_FALLBACK_RESIDUE_PREFIX)
-            .and_then(|value| value.strip_suffix(CLAIM_FALLBACK_RESIDUE_SUFFIX))
+        let Some(body) = claim_transaction_body(
+            name,
+            CLAIM_FALLBACK_RESIDUE_PREFIX,
+            LEGACY_CLAIM_FALLBACK_RESIDUE_PREFIX,
+        )?
         else {
             return Ok(None);
         };
@@ -1484,6 +1487,23 @@ impl ClaimFallbackTransaction {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn claim_transaction_body<'a>(
+    name: &'a OsStr,
+    current_prefix: &str,
+    legacy_prefix: &str,
+) -> Result<Option<&'a str>> {
+    let name = name.as_bytes();
+    name.strip_prefix(current_prefix.as_bytes())
+        .or_else(|| name.strip_prefix(legacy_prefix.as_bytes()))
+        .map(|body| {
+            std::str::from_utf8(body)?
+                .strip_suffix(CLAIM_TRANSACTION_SUFFIX)
+                .context("invalid claim transaction suffix")
+        })
+        .transpose()
 }
 
 #[cfg(target_os = "linux")]
@@ -1807,20 +1827,33 @@ fn open_claims_root(claims_dir: &Path) -> Result<Option<SafeRoot>> {
 }
 
 fn acquire_claim_board_lock(root: &SafeRoot) -> Result<KernelStateLock> {
+    reject_renamed_board_lock(root)?;
     let lock = KernelStateLock::acquire_direct_empty_coordination(root, BOARD_LOCK_FILE)
         .map_err(|error| error.context("claim board lock is unsafe or unavailable"))?;
-    lock.verify_direct_binding(root)
+    verify_claim_board_lock(root, &lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed"))?;
     Ok(lock)
 }
 
-fn prepare_claim_board(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
+fn reject_renamed_board_lock(root: &SafeRoot) -> Result<()> {
+    if root.direct_child_exists(RENAMED_BOARD_LOCK_FILE)? {
+        bail!("claim board contains a competing lock pathname; manual inspection is required");
+    }
+    Ok(())
+}
+
+fn verify_claim_board_lock(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
+    reject_renamed_board_lock(root)?;
     lock.verify_direct_binding(root)
+}
+
+fn prepare_claim_board(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
+    verify_claim_board_lock(root, lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed"))?;
     #[cfg(target_os = "linux")]
     recover_claim_fallback_transactions(root, lock)?;
     scavenge_claim_board_residue(root)?;
-    lock.verify_direct_binding(root)
+    verify_claim_board_lock(root, lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed"))?;
     Ok(())
 }
@@ -1840,7 +1873,7 @@ fn load_stable_claim_board_with_hook<F>(
 where
     F: FnOnce() -> Result<()>,
 {
-    lock.verify_direct_binding(root)
+    verify_claim_board_lock(root, lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed"))?;
     let before = capture_claim_board_snapshot(root, None)?;
     let claims = parsed_claims_from_snapshot(&before)?;
@@ -1849,7 +1882,7 @@ where
     if before != after {
         bail!("claim board generation changed during bounded read");
     }
-    lock.verify_direct_binding(root)
+    verify_claim_board_lock(root, lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed"))?;
     Ok((claims, before))
 }
@@ -2001,6 +2034,10 @@ fn bounded_claim_entry_names_with_writer(
 fn raw_claim_entry_names(root: &SafeRoot, max_entries: usize) -> Result<Vec<OsString>> {
     root.verify()
         .map_err(|_| anyhow::anyhow!("claim board directory binding changed"))?;
+    let control = root.path().file_name() == Some(OsStr::new(LIVE_CONTROL_DIRECTORY));
+    if control {
+        existing_projection_namespace(root)?;
+    }
     let entries =
         fs::read_dir(root.path()).map_err(|_| anyhow::anyhow!("claim board cannot be listed"))?;
     let mut names = Vec::new();
@@ -2012,12 +2049,10 @@ fn raw_claim_entry_names(root: &SafeRoot, max_entries: usize) -> Result<Vec<OsSt
         }
         let entry = entry.map_err(|_| anyhow::anyhow!("claim board entry cannot be listed"))?;
         let name = entry.file_name();
-        if root.path().file_name() == Some(OsStr::new(LIVE_CONTROL_DIRECTORY))
-            && (name == PROJECTION_MANIFEST
-                || is_projection_manifest_temp(&name)
-                || AtomicStateWriter::canonical_direct_temp_target_in(root, &name)?.as_deref()
-                    == Some(OsStr::new(PROJECTION_MANIFEST)))
-        {
+        if name == RENAMED_BOARD_LOCK_FILE {
+            bail!("claim board contains a competing lock pathname; manual inspection is required");
+        }
+        if control && is_projection_manifest_entry(root, &name)? {
             continue;
         }
         names.push(name);
@@ -2032,36 +2067,34 @@ fn raw_claim_entry_names(root: &SafeRoot, max_entries: usize) -> Result<Vec<OsSt
 }
 
 #[cfg(target_os = "linux")]
+fn find_claim_fallback_transaction(names: &[OsString]) -> Result<Option<ClaimFallbackTransaction>> {
+    let mut transaction = None;
+    for name in names {
+        let Some(parsed) = ClaimFallbackTransaction::parse(name)
+            .context("claim fallback transaction residue is malformed")?
+        else {
+            continue;
+        };
+        if transaction.replace(parsed).is_some() {
+            bail!(
+                "claim board contains duplicate or ambiguous fallback transaction residue; manual inspection is required"
+            );
+        }
+    }
+    Ok(transaction)
+}
+
+#[cfg(target_os = "linux")]
 fn recover_claim_fallback_transactions(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
     recover_linked_claim_moves(root, lock)?;
     let names = raw_claim_entry_names(
         root,
         MAX_CLAIM_ENTRIES.saturating_add(MAX_CLAIM_RESIDUE_ENTRIES),
     )?;
-    let mut transactions = Vec::new();
-    for name in &names {
-        let Some(text) = name.to_str() else {
-            continue;
-        };
-        if !text.starts_with(CLAIM_FALLBACK_RESIDUE_PREFIX) {
-            continue;
-        }
-        let transaction = ClaimFallbackTransaction::parse(name)?
-            .context("claim fallback transaction residue is malformed")?;
-        transactions.push(transaction);
-    }
-    if transactions.is_empty() {
+    let Some(transaction) = find_claim_fallback_transaction(&names)? else {
         return Ok(());
-    }
-    if transactions.len() != 1 {
-        bail!(
-            "claim board contains duplicate or ambiguous fallback transaction residue; manual inspection is required"
-        );
-    }
-    let transaction = transactions
-        .pop()
-        .context("claim fallback transaction residue disappeared from recovery inventory")?;
-    lock.verify_direct_binding(root)
+    };
+    verify_claim_board_lock(root, lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed during recovery"))?;
     root.verify()
         .map_err(|_| anyhow::anyhow!("claim board root binding changed during recovery"))?;
@@ -2108,7 +2141,7 @@ fn recover_claim_fallback_transactions(root: &SafeRoot, lock: &KernelStateLock) 
     let board = capture_claim_board_snapshot_excluding(root, &permitted)?;
     transaction.verify_other_board(&board, &target)?;
     let target_generation = board.entries.get(&target).cloned();
-    lock.verify_direct_binding(root)
+    verify_claim_board_lock(root, lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed during recovery"))?;
     root.verify()
         .map_err(|_| anyhow::anyhow!("claim board root binding changed during recovery"))?;
@@ -2162,7 +2195,7 @@ fn recover_claim_fallback_transactions(root: &SafeRoot, lock: &KernelStateLock) 
             "claim fallback transaction state is unexpected or ambiguous; preserving it for manual inspection"
         ),
     }
-    lock.verify_direct_binding(root)
+    verify_claim_board_lock(root, lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed after recovery"))?;
     root.verify()
         .map_err(|_| anyhow::anyhow!("claim board root binding changed after recovery"))?;
@@ -2250,7 +2283,7 @@ fn is_canonical_claim_quarantine_for(name: &OsStr, target: &OsStr) -> bool {
         return false;
     };
     let prefix = format!(
-        ".maco-temp-quarantine-{}-",
+        ".mars-temp-quarantine-{}-",
         stable_checksum(target.as_bytes())
     );
     let Some(body) = name.strip_prefix(&prefix) else {

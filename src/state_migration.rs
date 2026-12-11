@@ -888,7 +888,7 @@ pub(crate) fn authenticated_legacy_adoption(
     if !state_root.direct_child_exists(MANIFEST_ROOT_NAME)? {
         if legacy_exists {
             bail!(
-                "legacy {file_name} has no signed migration manifest; run `maco state migrate --repo <repo> --apply` offline before retrying"
+                "legacy {file_name} has no signed migration manifest; run `mars state migrate --repo <repo> --apply` offline before retrying"
             );
         }
         return Ok(LegacyAdoption::Missing);
@@ -1457,15 +1457,15 @@ fn verify_preflight_repository_binding(preflight: &LegacyPreflight) -> Result<()
         bail!("migration Git common-directory capability changed after preflight");
     }
 
-    let maco_binding = preflight
+    let mars_binding = preflight
         .common_root
         .bind_existing_managed_direct_child_directory("maco")
         .context("migration state parent is no longer bound to the Git common directory")?;
-    let maco_root = SafeRoot::open_existing(maco_binding.path())?;
-    if maco_root.identity() != maco_binding.identity() {
+    let mars_root = SafeRoot::open_existing(mars_binding.path())?;
+    if mars_root.identity() != mars_binding.identity() {
         bail!("migration state parent binding changed while it was opened");
     }
-    let state_binding = maco_root
+    let state_binding = mars_root
         .bind_existing_managed_direct_child_directory("state")
         .context("migration state root is no longer bound to its state parent")?;
     if state_binding.identity() != preflight.state_root.identity()
@@ -1473,9 +1473,9 @@ fn verify_preflight_repository_binding(preflight: &LegacyPreflight) -> Result<()
     {
         bail!("migration state root is no longer associated with the preflight repository");
     }
-    state_binding.verify(&maco_root)?;
-    maco_root.verify()?;
-    maco_binding.verify(&preflight.common_root)?;
+    state_binding.verify(&mars_root)?;
+    mars_root.verify()?;
+    mars_binding.verify(&preflight.common_root)?;
     preflight.state_root.verify()?;
     preflight.common_root.verify()
 }
@@ -2098,7 +2098,9 @@ struct ManagedWorktreeBindingWire {
     metadata_gitdir_file_identity: FileIdentity,
     metadata_head_file_identity: FileIdentity,
     branch: String,
-    branch_created_by_maco: bool,
+    // Preserve the field bytes used by the existing checksummed registry.
+    #[serde(rename = "branch_created_by_maco")]
+    branch_created_by_mars: bool,
     base_oid: String,
     created_branch_oid: String,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2136,7 +2138,8 @@ enum ManagedWorktreeOperationPhaseWire {
 enum ManagedBranchOwnershipWire {
     Unknown,
     Preexisting,
-    CreatedByMaco,
+    #[serde(rename = "created_by_maco")]
+    CreatedByMars,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -1,6 +1,6 @@
 # Shared-account coordinator admission
 
-Use `maco supervise run PLAN --shared-account-trust FILE` with an explicit
+Use `mars supervise run PLAN --shared-account-trust FILE` with an explicit
 owner-controlled trust file. See [the operator configuration schema](qualification/shared-peer-quota.md)
 for the local and registry-pinned SSH configuration. Each run captures its routes
 in the run-budget ledger, including across scheduler threads.
@@ -46,7 +46,7 @@ principal to its configured numeric host and account references. For example,
 the fixed wrapper for host 11/account 1 invokes:
 
 ```sh
-exec /opt/maco/bin/peer-quota-authority /var/lib/maco/shared-account 7 1 11 1
+exec /opt/mars/bin/peer-quota-authority /var/lib/mars/shared-account 7 1 11 1
 ```
 
 Arguments are directory, authority ID, authority generation, authenticated host

@@ -81,7 +81,7 @@ async function scenario(name) {
   assert.equal(b.closure.length, 12);
   assert.deepEqual([...b.deniedOptionalImports].sort(), ["bufferutil", "encoding", "long"]);
   if (name === "unknown-dependency") {
-    await assert.rejects(import("maco-unlisted-package"), /import_resolution_/);
+    await assert.rejects(import("mars-unlisted-package"), /import_resolution_/);
     assert.equal(b.unit.snapshot().stopped, true); assert.equal(sends, 0); return;
   }
   if (name === "userinfo") {
@@ -269,7 +269,7 @@ if (process.argv[2] === "--offline-scenario") {
     assert.throws(() => managedSessionResult("foreign", "completed", false, ["text"]), /managed_session_incomplete/);
   });
   test("native tool journal waits for begin and terminal ACK with original arguments", async () => {
-    const root = mkdtempSync(join(tmpdir(), "maco-native-journal-"));
+    const root = mkdtempSync(join(tmpdir(), "mars-native-journal-"));
     const filename = join(root, "sample.txt"), candidate = process.cwd();
     const events = []; let beginAck, terminalAck, beginSeen, terminalSeen;
     const began = new Promise((resolve) => { beginSeen = resolve; });
@@ -351,8 +351,8 @@ if (process.argv[2] === "--offline-scenario") {
   });
 
   async function privateChannelCase(reply, operation) {
-    const root = process.platform === "win32" ? null : mkdtempSync(join(tmpdir(), "maco-gemini-private-channel-"));
-    const address = root ? join(root, "parent.sock") : `\\\\.\\pipe\\maco-gemini-private-channel-${randomUUID()}`;
+    const root = process.platform === "win32" ? null : mkdtempSync(join(tmpdir(), "mars-gemini-private-channel-"));
+    const address = root ? join(root, "parent.sock") : `\\\\.\\pipe\\mars-gemini-private-channel-${randomUUID()}`;
     const connections = new Set(); const messages = []; let cancelled = 0;
     const server = net.createServer((socket) => {
       connections.add(socket); socket.on("error", () => {});
@@ -423,7 +423,7 @@ if (process.argv[2] === "--offline-scenario") {
   }
   const directory = dirname(fileURLToPath(import.meta.url));
   test("managed bootstrap reports only an allowlisted pre-handshake category", () => {
-    const root = mkdtempSync(join(tmpdir(), "maco-gemini-bootstrap-category-"));
+    const root = mkdtempSync(join(tmpdir(), "mars-gemini-bootstrap-category-"));
     const control = join(root, "control");
     const profile = join(control, "profile");
     const candidate = join(root, "candidate");
@@ -462,7 +462,7 @@ if (process.argv[2] === "--offline-scenario") {
         [manifest, { ...environment, PWD: candidate, SHLVL: "0" }, "hello_ack"],
       ]) {
         const result = spawnSync(process.execPath,
-          [join(directory, "gemini_managed_bootstrap.mjs"), "--maco-managed", manifestPath],
+          [join(directory, "gemini_managed_bootstrap.mjs"), "--mars-managed", manifestPath],
           { cwd: candidate, encoding: "utf8", env, timeout: 5000, maxBuffer: 4096 });
         assert.equal(result.error, undefined, String(result.error));
         assert.equal(result.status, 1);
@@ -505,8 +505,8 @@ exec env -i HOME=/profile GEMINI_CLI_HOME=/profile GEMINI_CLI_SYSTEM_SETTINGS_PA
 `;
   for (const name of ["installed", "replay", "hostile-config", "sdk", "alias", "profile", "ambient-file", "preloaded", "tools", "tools-write-refusal", "tools-edit-refusal", "mcp-empty", "tool-spoof", "shell", "extensions", "logging-backend", "setup-methods", "receiver", "ownership", "unclassified", "unknown-dependency", "userinfo"]) {
     test(`installed 0.41.2 offline namespace: ${name}`, { timeout: 45000 }, () => {
-      const root = mkdtempSync(join(tmpdir(), "maco-gemini-phase-j-"));
-      assert.match(root, /^\/tmp\/maco-gemini-phase-j-[A-Za-z0-9]+$/);
+      const root = mkdtempSync(join(tmpdir(), "mars-gemini-phase-j-"));
+      assert.match(root, /^\/tmp\/mars-gemini-phase-j-[A-Za-z0-9]+$/);
       try {
         const result = spawnSync("/usr/bin/unshare", ["--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "/bin/bash", "-c", sandbox, "phase-j", root, directory, process.execPath, name], { encoding: "utf8", timeout: 40000, maxBuffer: 1024 * 1024 });
         if (result.stdout) console.log(result.stdout.trim());

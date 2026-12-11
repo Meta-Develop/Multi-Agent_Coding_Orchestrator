@@ -754,7 +754,7 @@ describe('Dashboard quota visibility', () => {
 
   it('offers the remembered run without inventing current progress', async () => {
     const id = 'wb-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-    localStorage.setItem('maco.sessions.v1.selected', id)
+    localStorage.setItem('mars.sessions.v1.selected', id)
     render(<Dashboard />, { wrapper: MemoryRouter })
     expect(
       screen.getByRole('link', { name: `Open run ${id}` }),
@@ -781,7 +781,7 @@ describe('Dashboard quota visibility', () => {
         state: 'running',
         terminal: false,
         freshness: 'saved_snapshot',
-        maco: { available: false },
+        mars: { available: false },
       },
     }
     const evidence: OverviewEvidence = {
@@ -811,11 +811,11 @@ describe('Dashboard quota visibility', () => {
     }
     const value = {
       workspace: {
-        project: { handle: 'p', name: 'MACO', path: 'C:/code/maco' },
+        project: { handle: 'p', name: 'MARS', path: 'C:/code/mars' },
         tree: {
           handle: 't',
           name: 'Daily work',
-          path: 'C:/code/maco/daily',
+          path: 'C:/code/mars/daily',
           branch: 'daily',
         },
       },
@@ -833,7 +833,7 @@ describe('Dashboard quota visibility', () => {
       </MemoryRouter>,
     )
     expect(screen.getByText('Daily work · daily')).toBeVisible()
-    expect(screen.getByText('C:/code/maco/daily')).toBeVisible()
+    expect(screen.getByText('C:/code/mars/daily')).toBeVisible()
     expect(screen.getByText('Which verification target?')).toBeVisible()
     expect(screen.getByText(/candidate pending; native failed/)).toBeVisible()
     expect(screen.getByText(/Saved service snapshot/)).toHaveTextContent(

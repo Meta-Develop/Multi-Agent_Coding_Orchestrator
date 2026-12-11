@@ -9,7 +9,7 @@ checksum-less version-1 state independently reviewed by the operator. Do not
 use it for a different inventory, authentication, rollback, or incomplete
 initialization error.
 
-The repository must remain offline for the entire procedure: stop every MACO
+The repository must remain offline for the entire procedure: stop every MARS
 writer and verify that none can restart. Do not delete, replace, or "repair"
 `claims.lock`; a lock error is a reason to abort. Run the commands below from
 one Bash session, replace the two absolute placeholders, and stop on every
@@ -23,7 +23,7 @@ unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
 REPO=/absolute/path/to/repository
 REPO=$(realpath -e -- "$REPO")
-DEV=/absolute/path/to/reviewed-current-dev-maco
+DEV=/absolute/path/to/reviewed-current-dev-mars
 PINNED_PATH="$REPO/.agents/scripts/maco"
 test -x "$PINNED_PATH"
 test -f "$PINNED_PATH"
@@ -254,7 +254,7 @@ quarantine in place for investigation; do not automatically move it back.
 
 Manually inspect the complete `claims-v1.reviewed.json`, including
 `next_token`, agent ids, tokens, and every path. Compute the digest independently
-of MACO, paste the reviewed lowercase value, and verify it against both the
+of MARS, paste the reviewed lowercase value, and verify it against both the
 review copy and the still-active plaintext file:
 
 ```bash

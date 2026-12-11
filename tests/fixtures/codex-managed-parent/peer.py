@@ -44,7 +44,7 @@ send({"id": start["id"], "result": {
     "reasoningEffort": json.loads(next(arg.split("=", 1)[1] for arg in sys.argv
                                      if arg.startswith("model_reasoning_effort="))),
     "approvalPolicy": params["approvalPolicy"], "approvalsReviewer": "user",
-    "activePermissionProfile": {"id": "maco_external_codex"}}})
+    "activePermissionProfile": {"id": "mars_external_codex"}}})
 request = receive()
 assert request["method"] == "turn/start"
 prompt = request["params"]["input"][0]["text"]
@@ -64,7 +64,7 @@ send({"method": "turn/started", "params": {
 
 if payload["mode"] == "initial":
     assert len(params["dynamicTools"]) == 1
-    assert params["dynamicTools"][0]["name"] == "maco_worker_request"
+    assert params["dynamicTools"][0]["name"] == "mars_worker_request"
     for ordinal, proposal in enumerate(report["requests"], 1):
         arguments = {"operation": "submit_worker_request", **proposal}
         if payload["case"] == "forged-identity":
@@ -75,11 +75,11 @@ if payload["mode"] == "initial":
         for retry in range(repeats):
             call_id = f"submit-{ordinal}-{retry}"
             item = {"id": call_id, "type": "dynamicToolCall", "status": "inProgress",
-                    "tool": "maco_worker_request", "arguments": arguments}
+                    "tool": "mars_worker_request", "arguments": arguments}
             event("item/started", item)
             send({"id": call_id, "method": "item/tool/call", "params": {
                 "threadId": thread, "turnId": turn, "callId": call_id,
-                "tool": "maco_worker_request", "arguments": arguments}})
+                "tool": "mars_worker_request", "arguments": arguments}})
             response = receive()
             assert response["id"] == call_id
             if not response["result"]["success"]:

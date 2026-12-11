@@ -1,4 +1,4 @@
-# Matched MACO / Orca workbench pilot
+# Matched MARS / Orca workbench pilot
 
 This is an offline recorder for a small, pre-registered product workbench pilot.
 It launches no agents, models, acceptance commands or network clients. It needs
@@ -12,15 +12,15 @@ The contract follows [the evaluation guidance in README](../README.md#provisiona
 [operator quickstart](OPERATOR_QUICKSTART.md),
 [pricing guidance](OPERATOR_PRICING.md) and
 [qualification evidence rules](qualification/README.md).
-The separate [MACO versus manual protocol](qualification/maco-vs-manual.md)
+The separate [MARS versus manual protocol](qualification/mars-vs-manual.md)
 requires its own sample and decision rule; this pilot does not satisfy that gate.
 
 The Python schema is separate because the Rust `EvaluationManifest`/v4 results
 family describes provisional deterministic model-mix fixtures, with explicit
 Phase-B comparability deferral. Real held-out experiment observations belong to
-another family. Neither family represents paired MACO/Orca interactive product
+another family. Neither family represents paired MARS/Orca interactive product
 runs. No Rust schema, source instruction, launch gate or evidence eligibility
-flag is changed. Retain native MACO evidence, including authenticated journals,
+flag is changed. Retain native MARS evidence, including authenticated journals,
 alongside this normalized workbench record; this tool is not a replacement for
 native admission, containment, review or publication gates.
 
@@ -33,7 +33,7 @@ prompt, acceptance argv, quality criteria and file scope from that document.
 Use a separate fresh checkout per task, repetition and product, with the same
 hardware, OS, toolchain, caches, network policy and test environment. Do not
 copy a candidate or review from the other arm. Reviewers must not see the other
-arm's diff. Run arms in the frozen order (`maco`, then `orca` for this pilot),
+arm's diff. Run arms in the frozen order (`mars`, then `orca` for this pilot),
 serially to avoid contention; report the order effect as a limitation.
 
 | Task | Workbench flow | Acceptance and review |
@@ -146,13 +146,13 @@ absolute paths for your own evidence location and evaluated checkout:
 
 ```bash
 python3 scripts/workbench-evaluation.py snapshot \
-  examples/workbench-evaluation-plan.json --repo /path/to/maco-checkout \
-  --task strict-version-core --product maco --repetition 1 \
-  --output /path/to/evidence/maco-start.json
+  examples/workbench-evaluation-plan.json --repo /path/to/mars-checkout \
+  --task strict-version-core --product mars --repetition 1 \
+  --output /path/to/evidence/mars-start.json
 python3 scripts/workbench-evaluation.py template \
   examples/workbench-evaluation-plan.json --repo . \
-  --task strict-version-core --product maco --repetition 1 \
-  --output /path/to/evidence/maco-run.json
+  --task strict-version-core --product mars --repetition 1 \
+  --output /path/to/evidence/mars-run.json
 ```
 
 Repeat for Orca and every registered task/repetition. `snapshot` checks actual
@@ -202,7 +202,7 @@ including product friction. Automated rework is recorded in execution evidence
 and usage, not invented as a human intervention.
 
 Cost source evidence must include completeness and attributable billing/contract
-provenance. For a native MACO held-out observation, preserve the original
+provenance. For a native MARS held-out observation, preserve the original
 `aggregate_reported_usage`, `aggregate_reported_cost_usd`, `priced_cost_complete`,
 budget charges, all attempts and reviews. A supervise-only `wall_time_ms` does
 not measure the full workbench wall clock. Preserve native Orca exports/logs and
@@ -212,7 +212,7 @@ assertion count, LOC or a worker's self-review cannot replace acceptance.
 Create references without executing or sending the artifact:
 
 ```bash
-python3 scripts/workbench-evaluation.py hash /path/to/evidence/maco-start.json
+python3 scripts/workbench-evaluation.py hash /path/to/evidence/mars-start.json
 python3 scripts/workbench-evaluation.py hash /path/to/evidence/native-run.json
 ```
 
@@ -236,10 +236,10 @@ Seal a completed normalized form and report all indices, including failed ones:
 
 ```bash
 python3 scripts/workbench-evaluation.py record \
-  examples/workbench-evaluation-plan.json /path/to/evidence/maco-run.json \
-  --repo /path/to/local-object-repository --output /path/to/evidence/maco-index.json
+  examples/workbench-evaluation-plan.json /path/to/evidence/mars-run.json \
+  --repo /path/to/local-object-repository --output /path/to/evidence/mars-index.json
 python3 scripts/workbench-evaluation.py report \
-  examples/workbench-evaluation-plan.json /path/to/evidence/maco-index.json \
+  examples/workbench-evaluation-plan.json /path/to/evidence/mars-index.json \
   /path/to/evidence/orca-index.json --repo /path/to/local-object-repository
 ```
 
@@ -322,13 +322,13 @@ is performed.
 ## Actual offline smoke (2026-11-30)
 
 The CLI was exercised against a fresh **local** clone of the available repository
-at the matrix's exact base. No MACO/Orca process, account, provider, test task or
+at the matrix's exact base. No MARS/Orca process, account, provider, test task or
 paid execution was launched. This checked the recorder, not product performance.
 
 | Check | Observed exit/result |
 | --- | --- |
 | `validate` shipped matrix against local Git objects | 0, valid frozen plan |
-| `snapshot` clean clone for MACO / `strict-version-core` | 0, observed base commit/tree and empty status |
+| `snapshot` clean clone for MARS / `strict-version-core` | 0, observed base commit/tree and empty status |
 | `template` same cell | 0, unmeasured form created |
 | `report` with no run indices | 1, 0/3 matched pairs; all three cells missing for each product |
 | `record` unfilled form | 2, required evidence absent |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline matched MACO/Orca evidence recorder (Python 3.11+, standard library).
+"""Offline matched MARS/Orca evidence recorder (Python 3.11+, standard library).
 
 Never launches products, models, tests, shells, or network clients. Only local
 Git inspection and explicitly requested JSON writes are performed.
@@ -21,7 +21,7 @@ import sys
 import tempfile
 
 
-ARMS = ("maco", "orca")
+ARMS = ("mars", "orca")
 NOTICE = ("Descriptive pilot only: no superiority, production economics, or named-default "
           "decision is established; fixtures are never measured product results.")
 
@@ -237,7 +237,7 @@ def validate_plan(plan, repo):
     commit_tree(repo, plan["repository_base_snapshot"])
     integer(plan["repetitions"], 1)
     require(plan["repetitions"] <= 100, "at most 100 repetitions")
-    require(plan["arm_order"] in (["maco", "orca"], ["orca", "maco"]), "invalid arm order")
+    require(plan["arm_order"] in (["mars", "orca"], ["orca", "mars"]), "invalid arm order")
     roles = plan["role_models"]
     require(isinstance(roles, dict) and {"coordinator", "implementation", "review"} <= roles.keys(),
             "pin coordinator, implementation, review and every additional role")
@@ -607,7 +607,7 @@ def report(plan, plan_path, records, repo):
                 "status": "missing", "accepted": False, "failure_reasons": ["no retained record supplied"]})
                     for arm in ARMS}
             matched = all(arms[arm]["status"] not in ("missing", "unverifiable") for arm in ARMS)
-            if matched and arms["maco"]["checkout"] == arms["orca"]["checkout"]:
+            if matched and arms["mars"]["checkout"] == arms["orca"]["checkout"]:
                 matched = False
                 pair_reason = "arms must use separate starting checkouts"
             else:

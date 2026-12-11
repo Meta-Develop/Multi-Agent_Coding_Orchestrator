@@ -460,7 +460,7 @@ function WorkOverview() {
             </p>
             <p className="mt-2 text-sm">
               Attempt {session.run.attempt} ·{' '}
-              {session.run.maco.lifecycle ?? session.run.state}. Assignment
+              {session.run.mars.lifecycle ?? session.run.state}. Assignment
               progress is not reported.
             </p>
             <p className="mt-2 text-xs text-ink-muted">

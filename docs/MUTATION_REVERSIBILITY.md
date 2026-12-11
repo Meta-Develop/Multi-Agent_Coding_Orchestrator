@@ -2,7 +2,7 @@
 
 ## Status and enforcement boundary
 
-This document defines version 9 of MACO's mutation taxonomy in
+This document defines version 9 of MARS's mutation taxonomy in
 `src/mutation_taxonomy.rs`. The policy is enforced at both autonomous child
 dispatch boundaries:
 
@@ -89,7 +89,7 @@ the callee cannot mint the grant from run identity plus the caller repository.
 
 The hook rows cover the independently owned worktree-guard integration without
 coupling this taxonomy port to the guard implementation files. Only a verified
-MACO-owned, prior-hook-preserving install qualifies as `hook-install`.
+MARS-owned, prior-hook-preserving install qualifies as `hook-install`.
 Read-only verification is `hook-verify`; removal of the captured guard binding
 is `hook-uninstall`. An arbitrary hook rewrite, deletion, or replacement is
 unlisted and therefore fails closed.
@@ -103,7 +103,7 @@ publication journaling, or any other existing gate.
 
 ## Definition
 
-A mutation is **Reversible** only when MACO can cheaply and deterministically
+A mutation is **Reversible** only when MARS can cheaply and deterministically
 restore the pre-operation state from retained state without:
 
 - losing user data, intended build output, or audit and acceptance evidence;
@@ -112,7 +112,7 @@ restore the pre-operation state from retained state without:
 - requiring cooperation from another process, user, forge, or remote system;
 - leaving an externally visible effect such as a pushed ref, pull request, or
   issue; or
-- changing state outside the bounded MACO-controlled recovery surface.
+- changing state outside the bounded MARS-controlled recovery surface.
 
 All conditions are required. Local, idempotent, re-creatable, or usually safe
 does not imply Reversible. Recomputing deleted output is not an undo from
@@ -220,7 +220,7 @@ Consequences of this rule:
 
 | Operation ID | Classification | Justification | Explicit gate ID |
 | --- | --- | --- | --- |
-| `repository-initialize` | Irreversible | Establishes repository identity without retaining a MACO rollback bundle for prior filesystem and Git state. | `explicit-init-cli` |
+| `repository-initialize` | Irreversible | Establishes repository identity without retaining a MARS rollback bundle for prior filesystem and Git state. | `explicit-init-cli` |
 | `megafile-telemetry-seed` | Irreversible | Persists coordination telemetry and no supported operation restores the exact prior authenticated telemetry state. | `explicit-megafile-telemetry-seed-cli` |
 | `state-migration-preview` | Reversible | Validates and reports migration work without changing durable state. | `none` |
 | `state-migration-apply` | Irreversible | Rewrites authenticated durable state and does not retain a supported lossless rollback to the legacy representation. | `offline-migration-apply-attestation` |
@@ -229,7 +229,7 @@ Consequences of this rule:
 | `worktree-garbage-collect` | Irreversible | Removes lanes or leftover directories and may destroy work or forensic state even when guarded by cleanliness checks. | `explicit-worktree-destructive-cleanup` |
 | `worktree-target-reclaim` | Irreversible | Deletes build output; rebuilding is recomputation rather than restoration from retained state. | `explicit-worktree-destructive-cleanup` |
 | `worktree-remove` | Irreversible | Deletes a working directory and can discard uncommitted or untracked work even when an exact managed binding is selected. | `force-worktree-remove` |
-| `worktree-branch-delete` | Irreversible | Deletes a Git reference and MACO does not promise a retained, lossless ref restoration path. | `worktree-delete-branch` |
+| `worktree-branch-delete` | Irreversible | Deletes a Git reference and MARS does not promise a retained, lossless ref restoration path. | `worktree-delete-branch` |
 | `claim-acquire` | Reversible | The bounded coordination record can be released without changing claimed user data. | `none` |
 | `claim-renew` | Reversible | Extends only the owner's bounded lease metadata and the claim remains releasable. | `none` |
 | `claim-release` | Irreversible | Relinquishes exclusion immediately; another actor can acquire the paths, so the same ownership state cannot be recreated deterministically. | `exact-claim-release-authority` |
@@ -251,15 +251,15 @@ Consequences of this rule:
 | `machine-global-quarantine` | Reversible | Moves the complete declared target set into retained quarantine with a durable restore operation and no purge. | `none` |
 | `machine-global-restore` | Reversible | Restores retained quarantined bytes to their original declared coordinates without deleting their contents. | `none` |
 | `machine-global-purge` | Irreversible | Permanently deletes quarantined bytes and already requires the dedicated bearer capability. | `machine-global-operation-id-bearer` |
-| `hook-install` | Reversible | Adds only verified MACO-owned conditional hook state, leaves prior hook bytes untouched and chained, and can remove that exact owned state. | `none` |
+| `hook-install` | Reversible | Adds only verified MARS-owned conditional hook state, leaves prior hook bytes untouched and chained, and can remove that exact owned state. | `none` |
 | `hook-verify` | Reversible | Reads and validates the exact guard ownership, configuration, hook bytes, and prior-hook binding without changing them. | `none` |
 | `hook-uninstall` | Irreversible | Deletes the captured guard binding and owned hook state without retaining the complete pre-uninstall state for deterministic restoration. | `worktree-guard-uninstall-authority` |
 | `pinned-executable-exec` | Irreversible | Replaces the running process and may initiate effects that cannot be rolled back by the original process. | `internal-sealed-pinned-exec-capability` |
 | `agent-process-stop` | Irreversible | Terminates a live process; restarting cannot restore its exact in-memory execution state. | `exact-agent-process-selector` |
 | `scope-event-append` | Irreversible | Emits durable observability history whose removal would destroy audit evidence and whose consumers cannot be rewound. | `bounded-external-scope-event-api` |
-| `supervisor-catalog-codex-preflight` | Irreversible | Spawns a trusted Codex catalog probe whose process, network, and captured output cannot be restored from retained MACO state. | `explicit-supervisor-catalog-codex-preflight-grant` |
-| `inbox-pr-intake-catalog-codex-preflight` | Irreversible | Spawns a trusted Codex catalog probe for Inbox independent-audit or PR-intake whose process, network, and captured output cannot be restored from retained MACO state. | `explicit-inbox-pr-intake-catalog-codex-preflight-grant` |
-| `assignment-parent-auditor-process-launch` | Irreversible | Spawns a trusted assignment-child or parent-auditor process whose process, network, and captured output cannot be restored from retained MACO state. | `explicit-assignment-parent-auditor-process-launch-grant` |
-| `inbox-independent-auditor-process-launch` | Irreversible | Spawns a trusted Inbox independent-auditor process whose process, network, and captured output cannot be restored from retained MACO state. | `explicit-inbox-independent-auditor-process-launch-grant` |
-| `consult-process-launch` | Irreversible | Spawns a trusted consult Codex or Claude consultant process whose process, network, and captured output cannot be restored from retained MACO state. | `explicit-consult-process-launch-grant` |
-| `merge-arbiter-process-launch` | Irreversible | Spawns a trusted merge-arbiter process whose process, network, and captured output cannot be restored from retained MACO state. | `explicit-merge-arbiter-process-launch-grant` |
+| `supervisor-catalog-codex-preflight` | Irreversible | Spawns a trusted Codex catalog probe whose process, network, and captured output cannot be restored from retained MARS state. | `explicit-supervisor-catalog-codex-preflight-grant` |
+| `inbox-pr-intake-catalog-codex-preflight` | Irreversible | Spawns a trusted Codex catalog probe for Inbox independent-audit or PR-intake whose process, network, and captured output cannot be restored from retained MARS state. | `explicit-inbox-pr-intake-catalog-codex-preflight-grant` |
+| `assignment-parent-auditor-process-launch` | Irreversible | Spawns a trusted assignment-child or parent-auditor process whose process, network, and captured output cannot be restored from retained MARS state. | `explicit-assignment-parent-auditor-process-launch-grant` |
+| `inbox-independent-auditor-process-launch` | Irreversible | Spawns a trusted Inbox independent-auditor process whose process, network, and captured output cannot be restored from retained MARS state. | `explicit-inbox-independent-auditor-process-launch-grant` |
+| `consult-process-launch` | Irreversible | Spawns a trusted consult Codex or Claude consultant process whose process, network, and captured output cannot be restored from retained MARS state. | `explicit-consult-process-launch-grant` |
+| `merge-arbiter-process-launch` | Irreversible | Spawns a trusted merge-arbiter process whose process, network, and captured output cannot be restored from retained MARS state. | `explicit-merge-arbiter-process-launch-grant` |

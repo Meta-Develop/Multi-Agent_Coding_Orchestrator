@@ -327,7 +327,7 @@ impl SystemdUnitPermit {
             // Slot zero stays available for operations whose total deadline is at most one second;
             // longer and unbounded runs share the remaining slots.
             for slot in first_slot..max_concurrent_units {
-                let path = runtime_root.join(format!("maco-process-runner-slot-{slot}.lock"));
+                let path = runtime_root.join(format!("mars-process-runner-slot-{slot}.lock"));
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -453,7 +453,7 @@ impl SystemdUnit {
         timings: &mut PhaseTimings,
     ) -> std::io::Result<Self> {
         #[cfg(test)]
-        if env::var_os("MACO_TEST_DISABLE_STRICT_CONTAINMENT").is_some() {
+        if env::var_os("MARS_TEST_DISABLE_STRICT_CONTAINMENT").is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "strict containment disabled by isolated regression test",
@@ -553,7 +553,7 @@ impl SystemdUnit {
         }
         let sequence = NEXT_SYSTEMD_UNIT_ID.fetch_add(1, Ordering::Relaxed);
         let runner_pid = std::process::id();
-        let name = format!("maco-process-{runner_pid}-{sequence}.service");
+        let name = format!("mars-process-{runner_pid}-{sequence}.service");
         #[cfg(test)]
         record_systemd_unit_name_for_test(&name);
         let cgroup_membership = manager_cgroup
@@ -565,7 +565,7 @@ impl SystemdUnit {
         let oom_kill_baseline = cgroup_oom_kill_count(&manager_path.join("app.slice"));
         let runtime_dir = client_runtime
             .clone()
-            .join(format!("maco-process-{runner_pid}-{sequence}"));
+            .join(format!("mars-process-{runner_pid}-{sequence}"));
         let environment_file = runtime_dir.join("environment");
         let ready_path = runtime_dir.join("environment-ready");
         let waiting_path = runtime_dir.join("guardian-waiting");
@@ -838,7 +838,7 @@ impl SystemdUnit {
             .args([
                 OsStr::new("-c"),
                 OsStr::new(SYSTEMD_GUARDIAN_SCRIPT),
-                OsStr::new("maco-containment-guardian"),
+                OsStr::new("mars-containment-guardian"),
             ])
             .arg(&self.environment_file)
             .arg(&self.ready_path)
@@ -919,7 +919,7 @@ impl SystemdUnit {
                     .arg(&self.shell)
                     .arg("-c")
                     .arg(crate::runtime_adapter::grok::GROK_WORKER_CONTINUATION_SCRIPT)
-                    .arg("maco-grok-bounded-continuation");
+                    .arg("mars-grok-bounded-continuation");
             }
             match &spec.command {
                 ProcessCommand::Shell {
@@ -1062,7 +1062,7 @@ impl SystemdUnit {
         let output = String::from_utf8_lossy(&bytes[..count]);
         let mut messages = Vec::new();
         for line in output.lines() {
-            if let Some(metadata) = line.strip_prefix("maco containment guardian root: ") {
+            if let Some(metadata) = line.strip_prefix("mars containment guardian root: ") {
                 let fields = metadata.split_whitespace().collect::<Vec<_>>();
                 if fields.len() == 5
                     && matches!(fields[0], "results=0" | "results=1" | "results=2")
@@ -1088,14 +1088,14 @@ impl SystemdUnit {
                     })
                     && matches!(fields[4], "ro=true" | "ro=false")
                 {
-                    let report = format!("maco containment guardian root: {}", fields.join(" "));
+                    let report = format!("mars containment guardian root: {}", fields.join(" "));
                     if !messages.contains(&report) {
                         messages.push(report);
                     }
                 }
                 continue;
             }
-            let Some(message) = line.strip_prefix("maco containment guardian: ") else {
+            let Some(message) = line.strip_prefix("mars containment guardian: ") else {
                 continue;
             };
             for literal in ["fail_guardian \"", "fail_isolated_root \""]
@@ -1115,7 +1115,7 @@ impl SystemdUnit {
                             .strip_prefix(safe)
                             .is_some_and(|suffix| suffix.starts_with(": ")))
                 {
-                    let report = format!("maco containment guardian: {safe}");
+                    let report = format!("mars containment guardian: {safe}");
                     if !messages.contains(&report) {
                         messages.push(report);
                     }
@@ -1199,9 +1199,9 @@ impl SystemdUnit {
                 publish_systemd_environment_file(&self.environment_file, &environment)?;
                 self.environment_published = true;
                 #[cfg(test)]
-                if let Some(marker) = env::var_os("MACO_TEST_ENVIRONMENT_PUBLISHED_MARKER") {
+                if let Some(marker) = env::var_os("MARS_TEST_ENVIRONMENT_PUBLISHED_MARKER") {
                     fs::write(marker, b"published")?;
-                    while env::var_os("MACO_TEST_HOLD_AFTER_ENVIRONMENT_PUBLISH").is_some() {
+                    while env::var_os("MARS_TEST_HOLD_AFTER_ENVIRONMENT_PUBLISH").is_some() {
                         thread::sleep(POLL_INTERVAL);
                     }
                 }
@@ -1237,7 +1237,7 @@ impl SystemdUnit {
                     });
                 }
                 #[cfg(test)]
-                if env::var_os("MACO_TEST_ABORT_BEFORE_START_RELEASE").is_some() {
+                if env::var_os("MARS_TEST_ABORT_BEFORE_START_RELEASE").is_some() {
                     std::process::abort();
                 }
                 attach_checkpoint("before_attachment_success", deadline, cancellation)?;
@@ -1786,7 +1786,7 @@ fn create_gemini_isolated_root(client_runtime: &Path) -> std::io::Result<tempfil
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let root = tempfile::Builder::new()
-        .prefix("maco-gemini-root-")
+        .prefix("mars-gemini-root-")
         .tempdir_in(client_runtime)?;
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
     let metadata = fs::symlink_metadata(root.path())?;
@@ -2363,8 +2363,8 @@ fn environment_with_private_runtime_home(
         );
         values.insert("AGENT_CLI_CREDENTIAL_STORE".to_string(), "file".to_string());
         values.insert(
-            "MACO_CURSOR_PARENT_SOCKET".to_string(),
-            format!("{runtime_dir}/maco-cursor-parent.sock"),
+            "MARS_CURSOR_PARENT_SOCKET".to_string(),
+            format!("{runtime_dir}/mars-cursor-parent.sock"),
         );
     }
     Ok(if clear {

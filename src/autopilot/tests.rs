@@ -740,15 +740,15 @@ fn create_committed_autopilot_repo(root: &Path) -> PathBuf {
     let repo_path = root.join("repo");
     WorktreeManager::init_repository(&repo_path, "main").expect("init repository");
     fs::write(repo_path.join("README.md"), "# Test\n").expect("write README");
-    fs::write(repo_path.join(".gitignore"), ".maco/\n.agents/\n").expect("write gitignore");
+    fs::write(repo_path.join(".gitignore"), ".mars/\n.agents/\n").expect("write gitignore");
     let repository = crate::git_repository::open(&repo_path).expect("open repository");
     {
         let mut config = repository.config().expect("open isolated Autopilot config");
         config
-            .set_str("user.name", "maco test")
+            .set_str("user.name", "mars test")
             .expect("set fixture author name");
         config
-            .set_str("user.email", "maco-test@example.invalid")
+            .set_str("user.email", "mars-test@example.invalid")
             .expect("set fixture author email");
         config
             .set_bool("core.splitIndex", false)
@@ -771,7 +771,7 @@ fn create_committed_autopilot_repo(root: &Path) -> PathBuf {
     let tree_id = index.write_tree().expect("write tree");
     let tree = repository.find_tree(tree_id).expect("find tree");
     let signature =
-        git2::Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     repository
         .commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit fixture");
@@ -816,7 +816,7 @@ fn secure_autopilot_machine_global_retention(
     MachineGlobalRetentionBinding {
         config,
         root_id: "runtime".to_string(),
-        owner: "maco-autopilot-test".to_string(),
+        owner: "mars-autopilot-test".to_string(),
         correction_correlation_id: correlation_id.to_string(),
     }
 }
@@ -2086,7 +2086,7 @@ fn bound_inbox_pr_gate_accepts_local_b_when_primary_is_a_and_refuses_missing_b()
         .find_tree(index.write_tree().expect("primary tree"))
         .unwrap();
     let signature =
-        git2::Signature::now("maco test", "maco-test@example.invalid").expect("fixture signature");
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("fixture signature");
     let primary_a = repo
         .commit(
             Some("HEAD"),
@@ -2528,7 +2528,7 @@ fn interrupted_autopilot_queue_resumes_through_supervise_without_duplicate_ident
     assert_eq!(interrupted_queue.dispatch_started_count, 0);
 
     let supervisor_plan_file = repo
-        .join(".maco/autopilot/runs")
+        .join(".mars/autopilot/runs")
         .join(run_name)
         .join("supervisor-plan.json");
     let resume_cancellation = ProcessCancellation::new();
@@ -2654,7 +2654,7 @@ fn autopilot_missing_retention_binding_fails_before_any_repository_or_runtime_si
     assert_eq!(before, after);
     assert_eq!(fs::read(&sentinel).expect("read sentinel"), b"unchanged");
     assert!(!safety_hook_called.get());
-    assert!(!temp.path().join(".maco").exists());
+    assert!(!temp.path().join(".mars").exists());
     assert!(format!("{error:#}").contains("--machine-global-config"));
 }
 
@@ -2696,7 +2696,7 @@ fn autopilot_rechecks_dirty_primary_immediately_before_supervisor_dispatch() {
     let tree_id = index.write_tree().expect("write tree");
     let tree = repository.find_tree(tree_id).expect("find tree");
     let signature =
-        git2::Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     repository
         .commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit");
@@ -2735,7 +2735,7 @@ fn autopilot_rechecks_dirty_primary_immediately_before_supervisor_dispatch() {
         Some(MachineGlobalRetentionBinding {
             config: temp.path().join("must-not-open.json"),
             root_id: "runtime".to_string(),
-            owner: "maco-autopilot".to_string(),
+            owner: "mars-autopilot".to_string(),
             correction_correlation_id: "predispatch-primary-drift".to_string(),
         }),
     )
@@ -2751,7 +2751,7 @@ fn autopilot_rechecks_dirty_primary_immediately_before_supervisor_dispatch() {
             ..
         }]
     ));
-    assert!(!repo.join(".maco/o2").exists());
+    assert!(!repo.join(".mars/o2").exists());
 }
 
 #[test]
@@ -2791,7 +2791,7 @@ fn autopilot_reloads_effective_profile_at_call_site_before_starting_supervisor()
         Some(MachineGlobalRetentionBinding {
             config: temp.path().join("must-not-open.json"),
             root_id: "runtime".to_string(),
-            owner: "maco-autopilot".to_string(),
+            owner: "mars-autopilot".to_string(),
             correction_correlation_id: "effective-profile-callsite".to_string(),
         }),
     )
@@ -2805,7 +2805,7 @@ fn autopilot_reloads_effective_profile_at_call_site_before_starting_supervisor()
         AutopilotProfileBindingStatus::Mismatch
     );
     assert!(!report.generated_follow_up_dispatch_performed);
-    assert!(!repo.join(".maco/o2").exists());
+    assert!(!repo.join(".mars/o2").exists());
 }
 
 #[test]
@@ -2828,7 +2828,7 @@ fn autopilot_plan_input_is_bounded_nofollow_and_json_fail_closed() {
     let error = autopilot_plan_from_task_file(&repo, &oversized)
         .expect_err("oversized plan must fail before parsing");
     assert!(format!("{error:#}").contains("bounded read limit"));
-    assert!(!repo.join(".maco/autopilot").exists());
+    assert!(!repo.join(".mars/autopilot").exists());
 }
 
 #[test]
@@ -2928,7 +2928,7 @@ fn unsupported_depth_shapes_are_typed_preflight_permission_expansions() {
             Some(MachineGlobalRetentionBinding {
                 config: temp.path().join("must-not-open.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-autopilot".to_string(),
+                owner: "mars-autopilot".to_string(),
                 correction_correlation_id: run_id.to_string(),
             }),
         )
@@ -2950,7 +2950,7 @@ fn unsupported_depth_shapes_are_typed_preflight_permission_expansions() {
                 ..
             }]
         ));
-        assert!(!repo.join(".maco/o2").exists());
+        assert!(!repo.join(".mars/o2").exists());
     }
 }
 
@@ -2991,7 +2991,7 @@ fn autopilot_plan_bounds_attempts_and_defaults_validation_timeout() {
     let error = autopilot_plan_from_task_file(&repo, &plan_path)
         .expect_err("excessive repair attempts must fail");
     assert!(format!("{error:#}").contains("max_repair_attempts"));
-    assert!(!repo.join(".maco/autopilot").exists());
+    assert!(!repo.join(".mars/autopilot").exists());
 }
 
 #[test]
@@ -3044,6 +3044,39 @@ fn autopilot_plan_input_refuses_symlink_leaf_and_ancestor() {
 }
 
 #[test]
+fn dirty_path_filter_excludes_untracked_legacy_runtime_roots() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = create_committed_autopilot_repo(temp.path());
+    for root in [".maco", ".maco-cache", "src"] {
+        fs::create_dir(repo.join(root)).expect("create fixture directory");
+        fs::write(repo.join(root).join("entry.rs"), "fixture\n").expect("write fixture file");
+    }
+
+    let repository = crate::git_repository::open(&repo).expect("open fixture");
+    let mut options = git2::StatusOptions::new();
+    options.include_untracked(true).recurse_untracked_dirs(true);
+    let statuses = repository.statuses(Some(&mut options)).expect("git status");
+    let untracked = statuses
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry.status(), git2::Status::WT_NEW);
+            normalize_repo_relative_path(PathBuf::from(entry.path().expect("UTF-8 fixture path")))
+                .expect("repo-relative fixture path")
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        untracked,
+        BTreeSet::from(
+            [".maco/entry.rs", ".maco-cache/entry.rs", "src/entry.rs"].map(PathBuf::from)
+        )
+    );
+    assert_eq!(
+        filter_local_runtime_paths(untracked.into_iter().collect()),
+        vec![PathBuf::from("src/entry.rs")]
+    );
+}
+
+#[test]
 fn bounded_repository_status_detects_present_deleted_and_untracked_paths() {
     skip_without_containment!();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3052,8 +3085,12 @@ fn bounded_repository_status_detects_present_deleted_and_untracked_paths() {
         .expect("clean status")
         .is_empty());
 
-    fs::create_dir_all(repo.join(".maco/runtime")).expect("runtime dir");
-    fs::write(repo.join(".maco/runtime/ignored"), "ignored\n").expect("runtime file");
+    fs::create_dir_all(repo.join(".mars/runtime")).expect("runtime dir");
+    fs::write(repo.join(".mars/runtime/ignored"), "ignored\n").expect("runtime file");
+    // The bounded Git backend's directory excludes do not match root-level files.
+    for root in [".maco", ".maco-cache"] {
+        fs::write(repo.join(root), "retained runtime file\n").expect("legacy runtime file");
+    }
     fs::write(repo.join("untracked.txt"), "untracked\n").expect("untracked");
     let dirty = bounded_repository_dirty_paths(&repo).expect("untracked status");
     assert_eq!(dirty, vec![PathBuf::from("untracked.txt")]);
@@ -3079,7 +3116,7 @@ fn active_artifact_status_uses_nofollow_inventory() {
     let repo = temp.path().join("repo");
     WorktreeManager::init_repository(&repo, "main").expect("init repo");
     let run_id = RunId::new("active-inventory").expect("run id");
-    let run_dir = repo.join(".maco/autopilot/runs/active-inventory");
+    let run_dir = repo.join(".mars/autopilot/runs/active-inventory");
     fs::create_dir_all(&run_dir).expect("run dir");
     fs::write(run_dir.join("plan.json"), "{}\n").expect("plan");
 
@@ -3107,16 +3144,16 @@ fn create_managed_worktree_fixture(root: &Path, agent_id: &str) -> (PathBuf, Wor
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("find tree");
     let signature =
-        git2::Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit fixture");
     repo.config()
         .expect("repo config")
-        .set_str("user.name", "maco test")
+        .set_str("user.name", "mars test")
         .expect("set user name");
     repo.config()
         .expect("repo config")
-        .set_str("user.email", "maco-test@example.invalid")
+        .set_str("user.email", "mars-test@example.invalid")
         .expect("set user email");
     drop(tree);
     drop(repo);
@@ -3189,7 +3226,7 @@ fn create_deterministic_prepublication_fixture(
     let tree = candidate_repo
         .find_tree(snapshot_tree)
         .expect("find candidate tree");
-    let signature = git2::Signature::now("maco test", "maco-test@example.invalid")
+    let signature = git2::Signature::now("mars test", "mars-test@example.invalid")
         .expect("candidate signature");
     let agent_head = candidate_repo
         .commit(

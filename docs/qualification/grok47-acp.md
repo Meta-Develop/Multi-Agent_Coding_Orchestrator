@@ -46,30 +46,30 @@ Offline validation (does not contact a provider):
 ```bash
 fixture=examples/supervise/qualification-grok47-acp.json
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$maco" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 ```
 
 After independent review of the implementation, fixture, prior and prerequisites,
 the exact live command is:
 
 ```bash
-export MACO_GROK_BIN="$(readlink -f "$(command -v grok)")"
-test -f "$MACO_GROK_BIN" && test ! -L "$MACO_GROK_BIN" || exit 1
+export MARS_GROK_BIN="$(readlink -f "$(command -v grok)")"
+test -f "$MARS_GROK_BIN" && test ! -L "$MARS_GROK_BIN" || exit 1
 test -n "$prior47" && test -f "$repo/$prior47" || exit 1
-"$MACO_GROK_BIN" --version > "$OUT/grok-version.txt"
-sha256sum "$MACO_GROK_BIN" > "$OUT/grok-sha256.txt"
+"$MARS_GROK_BIN" --version > "$OUT/grok-version.txt"
+sha256sum "$MARS_GROK_BIN" > "$OUT/grok-sha256.txt"
 sha256sum "$repo/$prior47" > "$OUT/prior-sha256.txt"
 run_id=qualification-grok47-acp-01
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
-  --working-directory="$repo" -- env MACO_GROK_BIN="$MACO_GROK_BIN" \
-  MACO_GROK_INTERACTION_PROTOCOL=acp_stdio \
-  "$maco" supervise run "$fixture" --runtime codex --repo "$repo" \
+  --working-directory="$repo" -- env MARS_GROK_BIN="$MARS_GROK_BIN" \
+  MARS_GROK_INTERACTION_PROTOCOL=acp_stdio \
+  "$mars" supervise run "$fixture" --runtime codex --repo "$repo" \
   --run-id "$run_id" --codex-bin codex --qualify-grok47-acp --prior-data "$prior47" \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$maco" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" supervise collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```

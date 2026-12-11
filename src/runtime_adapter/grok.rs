@@ -62,7 +62,7 @@ const GROK_CONFIG_FILE: &str = "config.toml";
 #[cfg(target_os = "linux")]
 const GROK_MODEL_CACHE_FILE: &str = "models_cache.json";
 
-/// Fixed host entry point used when the operator does not set `MACO_GROK_BIN`.
+/// Fixed host entry point used when the operator does not set `MARS_GROK_BIN`.
 ///
 /// The Nix system profile entry is expected to be a symlink. Resolution binds
 /// its canonical store identity before either catalog observation or launch;
@@ -73,14 +73,14 @@ pub const fn default_grok_executable() -> &'static str {
     TRUSTED_SYSTEM_GROK_EXECUTABLE
 }
 
-/// Validate the operator-controlled `MACO_GROK_BIN` value without consulting
+/// Validate the operator-controlled `MARS_GROK_BIN` value without consulting
 /// ambient `PATH`. The screened catalog runner and launch preflight perform
 /// the remaining filesystem identity checks before starting Grok.
 pub fn explicit_grok_executable(program: &OsStr) -> Result<PathBuf> {
     let program = PathBuf::from(program);
     if !program.is_absolute() {
         bail!(
-            "MACO_GROK_BIN must be an absolute path; ambient PATH and relative resolution are refused (requested {})",
+            "MARS_GROK_BIN must be an absolute path; ambient PATH and relative resolution are refused (requested {})",
             program.display()
         );
     }
@@ -133,7 +133,7 @@ fn resolve_grok_executable_candidate(
 }
 
 /// Grok 1.0.60 documents `off` as disabling its headless inner profile. Production
-/// launches still require MACO's verified ExternalGrok outer containment.
+/// launches still require MARS's verified ExternalGrok outer containment.
 pub const GROK_INNER_SANDBOX_PROFILE: &str = "off";
 pub const GROK_INNER_SANDBOX_EVIDENCE: &str = "inner_sandbox=disabled_outer_containment_enforced";
 /// ACP has no verified outer bubblewrap wrapper; retain its native strict profile.
@@ -276,7 +276,7 @@ pub(crate) fn native_inference_failure_tail(home: &Path) -> Option<String> {
 /// Immutable Grok headless protocol supported by this adapter.
 ///
 /// Model and reasoning effort remain selector inputs. Every protocol, approval,
-/// and confinement argument below is fixed by MACO and is not an operator
+/// and confinement argument below is fixed by MARS and is not an operator
 /// template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrokRuntimeDescriptor {
@@ -658,7 +658,7 @@ impl GrokEndEvent {
     }
 
     /// Exact native spend observation from this end event. This is never a
-    /// Codex `turn.completed` mapping and never invents MACO `Usage` counts.
+    /// Codex `turn.completed` mapping and never invents MARS `Usage` counts.
     pub fn usage_status(&self) -> &GrokUsageStatus {
         &self.usage_status
     }
@@ -1003,9 +1003,9 @@ pub fn load_grok_output_schema_argv(path: &Path) -> Result<String> {
     Ok(rendered)
 }
 
-/// Produce the canonical compact JSON that MACO may publish for a
+/// Produce the canonical compact JSON that MARS may publish for a
 /// schema-bound Grok command. Native schema validation is represented by the
-/// terminal `structuredOutput` field; MACO additionally requires the report
+/// terminal `structuredOutput` field; MARS additionally requires the report
 /// envelope to be an object and independently enforces its publication bound.
 pub fn canonical_grok_structured_output(value: &Value) -> Result<Vec<u8>> {
     if !value.is_object() {
@@ -2416,7 +2416,7 @@ pub(crate) const GROK_WORKER_CONTINUATION_SCRIPT: &str = r#"
 [ "$2" = --no-auto-update ] && [ "$3" = --prompt-file ] || exit 125
 "$@" </dev/null
 code=$?
-printf '{"type":"maco_grok_turn_exit","code":%s}\n' "$code"
+printf '{"type":"mars_grok_turn_exit","code":%s}\n' "$code"
 IFS= read -r resume || exit "$code"
 [ -n "$resume" ] || exit "$code"
 [ "$code" = 0 ] || exit "$code"
@@ -2425,7 +2425,7 @@ program=$1
 shift 4
 "$program" --no-auto-update --single 'Perform the assignment now using your tools, then return the final report.' --resume "$resume" "$@" </dev/null
 code=$?
-printf '{"type":"maco_grok_turn_exit","code":%s}\n' "$code"
+printf '{"type":"mars_grok_turn_exit","code":%s}\n' "$code"
 IFS= read -r done_token || :
 exit "$code"
 "#;
@@ -2454,7 +2454,7 @@ mod tests {
                     .count(),
                 1
             );
-            assert!(!template.iter().any(|arg| arg == "maco-strict-resolver"));
+            assert!(!template.iter().any(|arg| arg == "mars-strict-resolver"));
         }
     }
 
@@ -3209,10 +3209,10 @@ mod tests {
     #[test]
     fn relative_explicit_grok_override_fails_closed_without_path_search() {
         let error = resolve_configured_grok_executable(Some(OsStr::new("relative/grok")))
-            .expect_err("relative MACO_GROK_BIN must fail closed")
+            .expect_err("relative MARS_GROK_BIN must fail closed")
             .to_string();
         assert!(
-            error.contains("MACO_GROK_BIN must be an absolute path"),
+            error.contains("MARS_GROK_BIN must be an absolute path"),
             "{error}"
         );
         assert!(error.contains("ambient PATH"), "{error}");
@@ -3674,7 +3674,7 @@ mod tests {
         );
         assert!(process.private_runtime_home);
         assert!(process.private_runtime_grok_home);
-        let private_home = Path::new("/run/user/1000/maco-test-runtime");
+        let private_home = Path::new("/run/user/1000/mars-test-runtime");
         let EnvironmentMode::ClearAndSet(private_environment) =
             crate::process_runner::private_runtime_environment_for_test(&process, private_home)?
         else {
@@ -3944,7 +3944,7 @@ mod tests {
             &workspace,
         )?;
         assert!(properties.contains(&format!("--property=InaccessiblePaths=-{}", home.display())));
-        let private_home = Path::new("/run/user/1000/maco-test-runtime");
+        let private_home = Path::new("/run/user/1000/mars-test-runtime");
         let target = private_home.join(GROK_MODEL_CACHE_FILE);
         assert!(properties.contains(&format!(
             "--property=BindReadOnlyPaths={}:{}",
@@ -4117,13 +4117,13 @@ mod tests {
     #[test]
     fn screened_runner_fails_closed_on_a_missing_program_without_starting_grok() {
         let spec = GrokCatalogCommandSpec::new("/workspace")
-            .with_program("/maco-definitely-missing-grok-catalog");
+            .with_program("/mars-definitely-missing-grok-catalog");
         let error = ScreenedGrokCatalogCommandRunner
             .run(&spec)
             .expect_err("missing catalog executable must fail closed")
             .to_string();
         assert!(
-            error.contains("maco-definitely-missing-grok-catalog"),
+            error.contains("mars-definitely-missing-grok-catalog"),
             "{error}"
         );
         assert!(error.contains("missing"), "{error}");

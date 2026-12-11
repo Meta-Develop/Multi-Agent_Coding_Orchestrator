@@ -1480,7 +1480,7 @@ impl BudgetDegradationController {
                 policy.worker_effort_degradation_steps,
                 ProcessObservation::NotProcessObservable,
                 Some(
-                    "admission-only nested-worker effort binding; retry-time active effort is recorded in selection_decisions and prompt evidence, and MACO does not separately observe a worker process or runtime identity"
+                    "admission-only nested-worker effort binding; retry-time active effort is recorded in selection_decisions and prompt evidence, and MARS does not separately observe a worker process or runtime identity"
                         .to_string(),
                 ),
             );
@@ -4547,7 +4547,7 @@ fn prepare_supervisor_run(
         &repo,
         RunArtifactFamily::Supervise,
         options.run_id.clone(),
-        "maco-supervise",
+        "mars-supervise",
     )?;
     super::helper_inventory::persist_catalog(&mut artifact_writer, &runtime_model_catalog)?;
     let preflight_spec = crate::run_ops::LaunchPreflightSpec {
@@ -10236,10 +10236,10 @@ mod selection_policy_tests {
         let mut local = git2::Config::open(&repository.path().join("config"))
             .expect("open selector fixture config");
         local
-            .set_str("user.name", "maco test")
+            .set_str("user.name", "mars test")
             .expect("set selector fixture user.name");
         local
-            .set_str("user.email", "maco-test@example.invalid")
+            .set_str("user.email", "mars-test@example.invalid")
             .expect("set selector fixture user.email");
         fs::write(repo_path.join("README.md"), "baseline\n").expect("write baseline");
         fs::create_dir(repo_path.join("tests")).expect("create selector test directory");
@@ -10259,7 +10259,7 @@ mod selection_policy_tests {
         let tree_id = index.write_tree().expect("write tree");
         let tree = repository.find_tree(tree_id).expect("find tree");
         let signature =
-            git2::Signature::now("maco test", "maco-test@example.invalid").expect("test signature");
+            git2::Signature::now("mars test", "mars-test@example.invalid").expect("test signature");
         repository
             .commit(Some("HEAD"), &signature, &signature, "baseline", &tree, &[])
             .expect("commit baseline");
@@ -10650,7 +10650,7 @@ mod selection_policy_tests {
         controller.commit_completed_selection_prefix(
             &indexed_outcomes,
             SupervisorRuntime::Codex,
-            Path::new("/nonexistent-maco-cpo-refresh"),
+            Path::new("/nonexistent-mars-cpo-refresh"),
         )?;
 
         let continue_plan = controller.policy.apply(&plan);
@@ -11049,7 +11049,7 @@ mod selection_policy_tests {
         controller.commit_completed_selection_prefix(
             &indexed_outcomes,
             SupervisorRuntime::Codex,
-            Path::new("/nonexistent-maco-cpo-refresh"),
+            Path::new("/nonexistent-mars-cpo-refresh"),
         )?;
         assert_eq!(controller.next_selection_commit_index, 0);
 
@@ -11060,7 +11060,7 @@ mod selection_policy_tests {
         controller.commit_completed_selection_prefix(
             &indexed_outcomes,
             SupervisorRuntime::Codex,
-            Path::new("/nonexistent-maco-cpo-refresh"),
+            Path::new("/nonexistent-mars-cpo-refresh"),
         )?;
         assert_eq!(controller.next_selection_commit_index, 2);
         assert_eq!(
@@ -12021,7 +12021,7 @@ mod selection_policy_tests {
             plan.assignments[0].assigned_paths = vec!["marker.txt".into()];
             plan.assignments[0].task = Some(plan.task.clone());
             plan.assignments[0].notes = Some(format!(
-                "maco-preclaim-v1:{}",
+                "mars-preclaim-v1:{}",
                 serde_json::json!({"verification_contract": {
                     "kind": "direct_explicit_new_file_creation",
                     "assigned_path": "marker.txt",
@@ -12344,7 +12344,7 @@ mod selection_policy_tests {
 
             let runtime = tempfile::tempdir()?;
             let _socket = CamAuthoritySocketTestGuard::install_default(
-                runtime.path().join("maco/account-authority.sock"),
+                runtime.path().join("mars/account-authority.sock"),
             );
             assert!(crate::account_authority::configured_cam_authority_socket().is_none());
             let _selected = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
@@ -12377,7 +12377,7 @@ mod selection_policy_tests {
             use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
 
             let runtime = tempfile::tempdir()?;
-            let socket = runtime.path().join("maco/account-authority.sock");
+            let socket = runtime.path().join("mars/account-authority.sock");
             {
                 let _explicit = CamAuthoritySocketTestGuard::install(Some(socket.as_os_str()));
                 assert!(
@@ -12405,7 +12405,7 @@ mod selection_policy_tests {
             use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
 
             let root = tempfile::tempdir()?;
-            let socket = root.path().join("maco/account-authority.sock");
+            let socket = root.path().join("mars/account-authority.sock");
             let _socket = CamAuthoritySocketTestGuard::install_default(socket.clone());
             for runtime in [
                 SupervisorRuntime::Codex,
@@ -13293,7 +13293,7 @@ mod selection_policy_tests {
             }
 
             let dir = tempfile::Builder::new()
-                .prefix("maco-t")
+                .prefix("mars-t")
                 .tempdir_in("/tmp")
                 .expect("tempdir");
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -13430,7 +13430,7 @@ mod selection_policy_tests {
 
             let _freeze = FrozenGrokSelectionGuard::pin(None);
             let dir = tempfile::Builder::new()
-                .prefix("maco-t")
+                .prefix("mars-t")
                 .tempdir_in("/tmp")
                 .expect("tempdir");
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod");

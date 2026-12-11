@@ -14,11 +14,11 @@
     "eligible_for_production_or_default_decisions": false,
     "notice": "provisional deterministic fake evidence over a hand-authored plan; no isolated repository state was observed, so Issue #26 requirement-4 comparability is not established and is deferred to Phase B; ineligible for production or default decisions"
   },
-  "declared_inputs_digest": "fnv1a64:d2d6201e928aed5f",
+  "declared_inputs_digest": "fnv1a64:421b44b5a66350c2",
   "dispatch_comparability_claim": {
     "scope": "dispatch",
     "provider_execution_difference_established": false,
-    "notice": "comparison is scoped to MACO-dispatched model selections; it does not establish that the provider executed profiles differently"
+    "notice": "comparison is scoped to MARS-dispatched model selections; it does not establish that the provider executed profiles differently"
   },
   "dispatch_comparisons": [
     {
@@ -605,7 +605,7 @@
     "claim": {
       "scope": "dispatch",
       "provider_execution_difference_established": false,
-      "notice": "comparison is scoped to MACO-dispatched model selections; it does not establish that the provider executed profiles differently"
+      "notice": "comparison is scoped to MARS-dispatched model selections; it does not establish that the provider executed profiles differently"
     }
   },
   "pareto_frontier": [],
@@ -613,9 +613,9 @@
     "kind": "original",
     "applied_profile": {
       "profile": {
-        "id": "maco-default-objective-v2",
+        "id": "mars-default-objective-v2",
         "version": 2,
-        "content_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
+        "content_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
         "quality": {
           "held_out_percent": 50,
           "breadth_percent": 25,

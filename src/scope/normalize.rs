@@ -710,7 +710,7 @@ impl PendingRunWatch {
         let Some(run_name) = self.path.file_name().and_then(|name| name.to_str()) else {
             return Err(invalid_data("Scope pending run path is missing a name"));
         };
-        let components = [".maco", self.family_directory, "runs", run_name];
+        let components = [".mars", self.family_directory, "runs", run_name];
         let Some(path) = validate_directory_chain(&self.repository_root, &components)? else {
             return Ok(None);
         };
@@ -727,7 +727,7 @@ impl PendingRunWatch {
         let Some(run_name) = self.path.file_name().and_then(|name| name.to_str()) else {
             return Err(invalid_data("Scope pending run path is missing a name"));
         };
-        let components = [".maco", self.family_directory, "runs", run_name, "events"];
+        let components = [".mars", self.family_directory, "runs", run_name, "events"];
         let Some(events_directory) = validate_directory_chain(&self.repository_root, &components)?
         else {
             return Ok(None);
@@ -738,7 +738,7 @@ impl PendingRunWatch {
 
 impl RunRootWatch {
     fn current_fingerprint(&self) -> io::Result<Option<DirectoryFingerprint>> {
-        let components = [".maco", self.family_directory, "runs"];
+        let components = [".mars", self.family_directory, "runs"];
         let Some(path) = validate_directory_chain(&self.repository_root, &components)? else {
             return Ok(None);
         };
@@ -755,7 +755,7 @@ impl RunRootWatch {
 impl JournalWatch {
     fn validated_path(&self, key: &RunKey) -> io::Result<Option<PathBuf>> {
         let components = [
-            ".maco",
+            ".mars",
             self.family_directory,
             "runs",
             key.run.as_str(),
@@ -789,10 +789,10 @@ fn run_root_watches(repositories: &[RepositoryTarget]) -> io::Result<Vec<RunRoot
         for (_, family_directory) in RUN_FAMILIES {
             let path = target
                 .path
-                .join(".maco")
+                .join(".mars")
                 .join(family_directory)
                 .join("runs");
-            let components = [".maco", family_directory, "runs"];
+            let components = [".mars", family_directory, "runs"];
             let fingerprint = match validate_directory_chain(&target.path, &components) {
                 Ok(Some(validated)) if validated == path => {
                     directory_fingerprint(&validated).ok().flatten()
@@ -921,7 +921,7 @@ fn scan_repository(target: &RepositoryTarget) -> io::Result<ProjectSnapshot> {
     }
     let mut discovered = Vec::new();
     let mut scan_errors = Vec::new();
-    match validate_directory_chain(&repository_root, &[".maco"]) {
+    match validate_directory_chain(&repository_root, &[".mars"]) {
         Ok(None) => {
             return Ok(ProjectSnapshot {
                 id: target.id.clone(),
@@ -935,7 +935,7 @@ fn scan_repository(target: &RepositoryTarget) -> io::Result<ProjectSnapshot> {
     }
     for (family, directory) in RUN_FAMILIES {
         let run_root =
-            match validate_directory_chain(&repository_root, &[".maco", directory, "runs"]) {
+            match validate_directory_chain(&repository_root, &[".mars", directory, "runs"]) {
                 Ok(Some(run_root)) => run_root,
                 Ok(None) => continue,
                 Err(error) => {
@@ -2567,7 +2567,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let journal = temp
             .path()
-            .join(".maco/o2/runs/cached/events/orchestration.jsonl");
+            .join(".mars/o2/runs/cached/events/orchestration.jsonl");
         write(&journal, &journal_event("first"));
         let mut cache = CachedScope::new(vec![target(temp.path())]);
 
@@ -2666,7 +2666,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let journal = temp
             .path()
-            .join(".maco/o2/runs/partial/events/orchestration.jsonl");
+            .join(".mars/o2/runs/partial/events/orchestration.jsonl");
         let first = journal_event("first");
         let second_body = journal_event("second");
         let second_partial = second_body
@@ -2706,7 +2706,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let journal = temp
             .path()
-            .join(".maco/o2/runs/straddle/events/orchestration.jsonl");
+            .join(".mars/o2/runs/straddle/events/orchestration.jsonl");
         let first = journal_event("first");
         write(&journal, &first);
         let mut cache = CachedScope::new(vec![target(temp.path())]);
@@ -2766,7 +2766,7 @@ mod tests {
     #[test]
     fn cached_scope_picks_up_journal_created_after_first_scan() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let run_dir = temp.path().join(".maco/o2/runs/late-journal");
+        let run_dir = temp.path().join(".mars/o2/runs/late-journal");
         fs::create_dir_all(&run_dir).expect("create run directory");
         let mut cache = CachedScope::new(vec![target(temp.path())]);
         assert!(cache.refresh().expect("initial run-dir scan"));
@@ -2807,7 +2807,7 @@ mod tests {
     #[test]
     fn cached_scope_picks_up_late_state_on_journal_less_run() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let run_dir = temp.path().join(".maco/o2/runs/late-state");
+        let run_dir = temp.path().join(".mars/o2/runs/late-state");
         fs::create_dir_all(&run_dir).expect("create run directory");
         let mut cache = CachedScope::new(vec![target(temp.path())]);
         assert!(cache.refresh().expect("initial fallback scan"));
@@ -2839,7 +2839,7 @@ mod tests {
     #[test]
     fn cached_scope_discovers_new_run_when_directory_metadata_is_unchanged() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let run_root = temp.path().join(".maco/o2/runs");
+        let run_root = temp.path().join(".mars/o2/runs");
         write(
             &run_root.join("first/events/orchestration.jsonl"),
             &journal_event("first"),
@@ -2883,13 +2883,13 @@ mod tests {
         write(
             &temp
                 .path()
-                .join(".maco/autopilot/runs/shared-run/events/orchestration.jsonl"),
+                .join(".mars/autopilot/runs/shared-run/events/orchestration.jsonl"),
             event,
         );
         write(
             &temp
                 .path()
-                .join(".maco/o2/runs/shared-run/events/orchestration.jsonl"),
+                .join(".mars/o2/runs/shared-run/events/orchestration.jsonl"),
             event,
         );
 
@@ -2905,7 +2905,7 @@ mod tests {
     #[test]
     fn journal_is_primary_and_deduplicates_valid_records() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let run = temp.path().join(".maco/o2/runs/run-journal");
+        let run = temp.path().join(".mars/o2/runs/run-journal");
         let event = json!({
             "ts": "2026-07-20T00:00:00Z",
             "repo": "journal-repository-hash",
@@ -2953,7 +2953,7 @@ mod tests {
     #[test]
     fn fallback_reconstructs_tree_acceptance_liveness_and_inferred_escalation() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let run = temp.path().join(".maco/o2/runs/run-fallback");
+        let run = temp.path().join(".mars/o2/runs/run-fallback");
         write(
             &run.join("assignments/supervisor-plan.json"),
             r#"{
@@ -3071,13 +3071,13 @@ mod tests {
         write(
             &temp
                 .path()
-                .join(".maco/o2/runs/flat-run/assignments/supervisor-plan.json"),
+                .join(".mars/o2/runs/flat-run/assignments/supervisor-plan.json"),
             r#"{"assignments":[]}"#,
         );
         write(
             &temp
                 .path()
-                .join(".maco/o2/runs/three-layer/assignments/supervisor-plan.json"),
+                .join(".mars/o2/runs/three-layer/assignments/supervisor-plan.json"),
             r#"{
                 "assignments":[{
                     "id":"o1-a","role":"child_orchestrator",
@@ -3111,7 +3111,7 @@ mod tests {
     #[test]
     fn legacy_root_reports_replay_autopilot_inbox_and_consult_runs() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let autopilot = temp.path().join(".maco/autopilot/runs/auto-run");
+        let autopilot = temp.path().join(".mars/autopilot/runs/auto-run");
         write(
             &autopilot.join("final-report.json"),
             r#"{"run_id":"auto-run","status":"succeeded","success":true}"#,
@@ -3125,13 +3125,13 @@ mod tests {
             r#"{"status":"running"}"#,
         );
 
-        let partial = temp.path().join(".maco/autopilot/runs/auto-partial");
+        let partial = temp.path().join(".mars/autopilot/runs/auto-partial");
         write(
             &partial.join("supervisor-report.json"),
             r#"{"status":"running"}"#,
         );
 
-        let inbox = temp.path().join(".maco/inbox/runs/inbox-run");
+        let inbox = temp.path().join(".mars/inbox/runs/inbox-run");
         write(
             &inbox.join("final-report.json"),
             r#"{"run_id":"inbox-run","status":"failed","success":false}"#,
@@ -3150,12 +3150,12 @@ mod tests {
             r#"{"id":"must-not-be-an-event","status":"succeeded"}"#,
         );
 
-        let trusted_consult = temp.path().join(".maco/consult/runs/consult-trusted");
+        let trusted_consult = temp.path().join(".mars/consult/runs/consult-trusted");
         write(
             &trusted_consult.join("trusted/consultant-report.json"),
             r#"{"run_id":"consult-trusted","status":"succeeded","success":true}"#,
         );
-        let root_consult = temp.path().join(".maco/consult/runs/consult-root");
+        let root_consult = temp.path().join(".mars/consult/runs/consult-root");
         write(
             &root_consult.join("consultant-report.json"),
             r#"{"run_id":"consult-root","status":"failed","success":false}"#,
@@ -3232,7 +3232,7 @@ mod tests {
     #[test]
     fn report_identity_drives_attempt_log_liveness_roles_and_parents() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let run = temp.path().join(".maco/o2/runs/o2-log-run");
+        let run = temp.path().join(".mars/o2/runs/o2-log-run");
         write(
             &run.join("assignments/supervisor-plan.json"),
             r#"{"assignments":[{"id":"child","role":"child_orchestrator"}]}"#,
@@ -3279,34 +3279,34 @@ mod tests {
         write(
             &temp
                 .path()
-                .join(".maco/o2/runs/o2-run/reports/supervisor-final.json"),
+                .join(".mars/o2/runs/o2-run/reports/supervisor-final.json"),
             "{}",
         );
         write(
             &temp
                 .path()
-                .join(".maco/autopilot/runs/autopilot-run/final-report.json"),
+                .join(".mars/autopilot/runs/autopilot-run/final-report.json"),
             "{}",
         );
         write(
             &temp
                 .path()
-                .join(".maco/inbox/runs/inbox-run/final-report.json"),
+                .join(".mars/inbox/runs/inbox-run/final-report.json"),
             "{}",
         );
         write(
             &temp
                 .path()
-                .join(".maco/consult/runs/consult-run/trusted/consultant-report.json"),
+                .join(".mars/consult/runs/consult-run/trusted/consultant-report.json"),
             "{}",
         );
         write(
             &temp
                 .path()
-                .join(".maco/o2-autopilot/runs/o2-auto-run/SUMMARY.md"),
+                .join(".mars/o2-autopilot/runs/o2-auto-run/SUMMARY.md"),
             "complete",
         );
-        fs::create_dir_all(temp.path().join(".maco/o2/runs/unfinalized")).expect("unfinalized run");
+        fs::create_dir_all(temp.path().join(".mars/o2/runs/unfinalized")).expect("unfinalized run");
 
         let snapshot = scan_repositories(&[target(temp.path())]).expect("scan summaries");
         let runs = &snapshot.projects[0].runs;
@@ -3338,13 +3338,13 @@ mod tests {
             &outside,
             r#"{"ts":"2026-07-20T00:00:00Z","repo":"x","run":"x","node":"x","parent":null,"role":"worker","kind":"status","payload":{}}"#,
         );
-        let events_dir = temp.path().join(".maco/o2/runs/symlinked/events");
+        let events_dir = temp.path().join(".mars/o2/runs/symlinked/events");
         fs::create_dir_all(&events_dir).expect("events dir");
         symlink(&outside, events_dir.join("orchestration.jsonl")).expect("journal symlink");
         write(
             &temp
                 .path()
-                .join(".maco/o2/runs/healthy/events/orchestration.jsonl"),
+                .join(".mars/o2/runs/healthy/events/orchestration.jsonl"),
             &journal_event("healthy-worker"),
         );
 
@@ -3394,15 +3394,15 @@ mod tests {
     fn scanning_isolates_symlinked_fixed_intermediate_directories() {
         use std::os::unix::fs::symlink;
 
-        let maco_temp = tempfile::tempdir().expect("maco tempdir");
-        let outside_maco = maco_temp.path().join("outside-maco");
-        fs::create_dir(&outside_maco).expect("outside maco");
-        let watched = maco_temp.path().join("watched");
+        let mars_temp = tempfile::tempdir().expect("mars tempdir");
+        let outside_mars = mars_temp.path().join("outside-mars");
+        fs::create_dir(&outside_mars).expect("outside mars");
+        let watched = mars_temp.path().join("watched");
         fs::create_dir(&watched).expect("watched repo");
-        symlink(&outside_maco, watched.join(".maco")).expect("maco symlink");
-        let healthy = maco_temp.path().join("healthy");
+        symlink(&outside_mars, watched.join(".mars")).expect("mars symlink");
+        let healthy = mars_temp.path().join("healthy");
         write(
-            &healthy.join(".maco/o2/runs/ok/events/orchestration.jsonl"),
+            &healthy.join(".mars/o2/runs/ok/events/orchestration.jsonl"),
             &journal_event("healthy-worker"),
         );
         let snapshot = scan_repositories(&[
@@ -3415,7 +3415,7 @@ mod tests {
                 path: healthy,
             },
         ])
-        .expect("isolate maco symlink");
+        .expect("isolate mars symlink");
         let watched_project = snapshot
             .projects
             .iter()
@@ -3433,14 +3433,14 @@ mod tests {
         assert_eq!(healthy_events[0].node, "healthy-worker");
 
         let events_temp = tempfile::tempdir().expect("events tempdir");
-        let run = events_temp.path().join(".maco/o2/runs/run/events-parent");
+        let run = events_temp.path().join(".mars/o2/runs/run/events-parent");
         fs::create_dir_all(&run).expect("run directory");
-        let run_root = events_temp.path().join(".maco/o2/runs/run");
+        let run_root = events_temp.path().join(".mars/o2/runs/run");
         symlink(&run, run_root.join("events")).expect("events symlink");
         write(
             &events_temp
                 .path()
-                .join(".maco/o2/runs/ok/events/orchestration.jsonl"),
+                .join(".mars/o2/runs/ok/events/orchestration.jsonl"),
             &journal_event("healthy-worker"),
         );
         let snapshot =
@@ -3491,12 +3491,12 @@ mod tests {
         write(
             &good
                 .path()
-                .join(".maco/o2/runs/ok/events/orchestration.jsonl"),
+                .join(".mars/o2/runs/ok/events/orchestration.jsonl"),
             &journal_event("good-worker"),
         );
         write(
             &bad.path()
-                .join(".maco/o2/runs/ok/events/orchestration.jsonl"),
+                .join(".mars/o2/runs/ok/events/orchestration.jsonl"),
             &journal_event("before-poison"),
         );
 
@@ -3517,7 +3517,7 @@ mod tests {
             use std::os::unix::fs::symlink;
             let journal = bad
                 .path()
-                .join(".maco/o2/runs/ok/events/orchestration.jsonl");
+                .join(".mars/o2/runs/ok/events/orchestration.jsonl");
             fs::remove_file(&journal).expect("remove journal");
             symlink(bad.path().join("missing.jsonl"), journal).expect("poison journal");
         }
@@ -3525,7 +3525,7 @@ mod tests {
         {
             let journal = bad
                 .path()
-                .join(".maco/o2/runs/ok/events/orchestration.jsonl");
+                .join(".mars/o2/runs/ok/events/orchestration.jsonl");
             fs::OpenOptions::new()
                 .write(true)
                 .open(&journal)

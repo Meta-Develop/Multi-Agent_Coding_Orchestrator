@@ -13,7 +13,7 @@ mod support;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mars");
 const RETIRED_AUTOPILOT_MESSAGE: &str =
-    "autopilot plan/run is retired; use literal instruction routing: maco <instruction>";
+    "autopilot plan/run is retired; use literal instruction routing: mars <instruction>";
 
 #[test]
 fn supervise_help_advertises_role_category_override() -> Result<()> {
@@ -48,7 +48,7 @@ fn supervise_rejects_unknown_role_category_and_autopilot_stays_retired() -> Resu
             "--role-category",
             "weak_model",
             "--machine-global-config",
-            "/tmp/maco-machine-global.json",
+            "/tmp/mars-machine-global.json",
             "--machine-global-runtime-root-id",
             "runtime",
         ])
@@ -279,7 +279,7 @@ fn write_plan(path: &Path, model: Option<&str>) -> Result<()> {
 #[cfg(target_os = "linux")]
 fn read_plan_snapshot(repo: &Path, run_id: &str) -> Result<Value> {
     let path = repo
-        .join(".maco/o2/runs")
+        .join(".mars/o2/runs")
         .join(run_id)
         .join("assignments/supervisor-plan.json");
     serde_json::from_slice(
@@ -293,7 +293,7 @@ fn read_plan_snapshot(repo: &Path, run_id: &str) -> Result<Value> {
 fn run_json(args: &[&str]) -> Result<Value> {
     let output = command_with_test_machine_global_binding(BIN, args)
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
     serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
             "parse supervise JSON: stdout={} stderr={}",
@@ -307,10 +307,10 @@ fn run_json(args: &[&str]) -> Result<Value> {
 fn run_success_json(args: &[&str]) -> Result<Value> {
     let output = command_with_test_machine_global_binding(BIN, args)
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: stdout={} stderr={}",
+            "mars command failed: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -375,7 +375,7 @@ fn create_committed_repo(root: &Path) -> Result<PathBuf> {
         anyhow::bail!("init failed: {}", String::from_utf8_lossy(&output.stderr));
     }
     fs::create_dir_all(repo_path.join("src"))?;
-    fs::write(repo_path.join(".gitignore"), ".maco/\n")?;
+    fs::write(repo_path.join(".gitignore"), ".mars/\n")?;
     fs::write(repo_path.join("README.md"), "# Smoke\n")?;
     fs::write(
         repo_path.join("src/lib.rs"),
@@ -390,14 +390,14 @@ fn create_committed_repo(root: &Path) -> Result<PathBuf> {
 fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     // Writable child fixtures need the same local author as their baseline commit.
     let mut local = git2::Config::open(&repo.commondir().join("config"))?;
-    local.set_str("user.name", "maco test")?;
-    local.set_str("user.email", "maco-test@example.invalid")?;
+    local.set_str("user.name", "mars test")?;
+    local.set_str("user.email", "mars-test@example.invalid")?;
     let mut index = repo.index()?;
     index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
     index.write()?;
     let tree_id = index.write_tree()?;
     let tree = repo.find_tree(tree_id)?;
-    let signature = Signature::now("maco test", "maco-test@example.invalid")?;
+    let signature = Signature::now("mars test", "mars-test@example.invalid")?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(

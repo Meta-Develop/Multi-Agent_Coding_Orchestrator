@@ -1,0 +1,4 @@
+# The manifest binds the exact LF-terminated journal bytes on every checkout.
+authenticated-claims-state-v1.sha256 text eol=lf
+state/j/*.json text eol=lf
+state/j/*.tmp text eol=lf

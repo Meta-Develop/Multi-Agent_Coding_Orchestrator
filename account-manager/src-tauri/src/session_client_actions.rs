@@ -21,7 +21,7 @@ fn path(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
         && s.split('/')
-            .all(|p| !["", ".", "..", ".git", ".maco"].contains(&p))
+            .all(|p| !["", ".", "..", ".git", ".mars", ".maco"].contains(&p))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

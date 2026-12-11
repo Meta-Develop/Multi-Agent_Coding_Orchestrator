@@ -1,6 +1,30 @@
 const LIVE_CONTROL_DIRECTORY: &str = "live-claims-v1";
-const PROJECTION_MANIFEST: &str = ".maco-live-projection-v1.json";
+const PROJECTION_MANIFEST: &str = ".mars-live-projection-v1.json";
+const LEGACY_PROJECTION_MANIFEST: &str = ".maco-live-projection-v1.json";
 const MAX_PROJECTION_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ProjectionNamespace {
+    #[default]
+    Current,
+    Legacy,
+}
+
+impl ProjectionNamespace {
+    fn manifest_name(self) -> &'static str {
+        match self {
+            Self::Current => PROJECTION_MANIFEST,
+            Self::Legacy => LEGACY_PROJECTION_MANIFEST,
+        }
+    }
+
+    fn stage_prefix(self) -> &'static str {
+        match self {
+            Self::Current => ".mars-projection-v1.",
+            Self::Legacy => ".maco-projection-v1.",
+        }
+    }
+}
 
 struct LivePlacement {
     root: Option<SafeRoot>,
@@ -106,6 +130,8 @@ struct ProjectionStage {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectionManifest {
+    #[serde(skip)]
+    namespace: ProjectionNamespace,
     records: BTreeMap<String, ProjectionRecord>,
     pending: Option<ProjectionIntent>,
 }
@@ -134,7 +160,11 @@ fn projection_snapshot(
     };
     let mut entries = BTreeMap::new();
     for name in raw_claim_entry_names(&root, MAX_CLAIM_ENTRIES)? {
-        if name == TEMPLATE_FILE || name == BOARD_LOCK_FILE {
+        if name == TEMPLATE_FILE {
+            continue;
+        }
+        if name == BOARD_LOCK_FILE {
+            read_entry_generation(&root, &name, 0)?;
             continue;
         }
         if let Some(intent) = &manifest.pending {
@@ -171,13 +201,33 @@ fn authority_claims(root: &SafeRoot) -> Result<BTreeMap<String, ClaimFileGenerat
         .collect::<Result<_>>()
 }
 
-fn read_projection_manifest(root: &SafeRoot) -> Result<ProjectionManifest> {
-    if !root.direct_child_exists(PROJECTION_MANIFEST)? {
-        return Ok(ProjectionManifest::default());
+fn existing_projection_namespace(root: &SafeRoot) -> Result<Option<ProjectionNamespace>> {
+    match (
+        root.direct_child_exists(PROJECTION_MANIFEST)?,
+        root.direct_child_exists(LEGACY_PROJECTION_MANIFEST)?,
+    ) {
+        (true, true) => bail!("live claim control contains competing projection manifests"),
+        (true, false) => Ok(Some(ProjectionNamespace::Current)),
+        (false, true) => Ok(Some(ProjectionNamespace::Legacy)),
+        (false, false) => Ok(None),
     }
-    let bytes = BoundedRegularReader::read_direct(root, PROJECTION_MANIFEST, MAX_PROJECTION_BYTES)?;
-    let manifest: ProjectionManifest =
-        serde_json::from_slice(&bytes).context("invalid live projection manifest")?;
+}
+
+fn read_projection_manifest(root: &SafeRoot) -> Result<ProjectionManifest> {
+    let Some(namespace) = existing_projection_namespace(root)? else {
+        return Ok(ProjectionManifest::default());
+    };
+    let generation = read_entry_generation(
+        root,
+        OsStr::new(namespace.manifest_name()),
+        MAX_PROJECTION_BYTES,
+    )?;
+    if existing_projection_namespace(root)? != Some(namespace) {
+        bail!("live projection manifest namespace changed during read");
+    }
+    let mut manifest: ProjectionManifest =
+        serde_json::from_slice(&generation.bytes).context("invalid live projection manifest")?;
+    manifest.namespace = namespace;
     if manifest.records.len() > MAX_CLAIM_ENTRIES {
         bail!("projection manifest exceeds claim capacity");
     }
@@ -194,7 +244,7 @@ fn read_projection_manifest(root: &SafeRoot) -> Result<ProjectionManifest> {
         if let Some(stage) = &pending.stage {
             let body = stage
                 .directory
-                .strip_prefix(".maco-projection-v1.")
+                .strip_prefix(namespace.stage_prefix())
                 .and_then(|s| s.strip_suffix(".txn"))
                 .context("invalid projection stage directory")?;
             let (first, second) = body
@@ -221,10 +271,46 @@ fn write_projection_manifest(
     if bytes.len() as u64 > MAX_PROJECTION_BYTES {
         bail!("projection manifest exceeds byte capacity");
     }
-    AtomicStateWriter::scavenge_direct_temps(root, PROJECTION_MANIFEST)?;
-    AtomicStateWriter::write_direct_fenced(root, PROJECTION_MANIFEST, &bytes, || {
-        lock.verify_direct_binding(root)
-    })
+    // Keep existing binding and in-flight recovery at the producer's coordinate.
+    let verify_binding = || {
+        verify_claim_board_lock(root, lock)?;
+        match existing_projection_namespace(root)? {
+            Some(actual) if actual == manifest.namespace => Ok(()),
+            None if manifest.namespace == ProjectionNamespace::Current => Ok(()),
+            _ => bail!("live projection manifest namespace changed before write"),
+        }
+    };
+    verify_binding()?;
+    let name = manifest.namespace.manifest_name();
+    AtomicStateWriter::scavenge_direct_temps(root, name)?;
+    AtomicStateWriter::write_direct_fenced(root, name, &bytes, verify_binding)
+}
+
+fn scavenge_projection_manifest_temps(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
+    verify_claim_board_lock(root, lock)?;
+    existing_projection_namespace(root)?;
+    AtomicStateWriter::scavenge_direct_temp_namespaces_bounded(root, 4096, |_| {
+        Ok(BTreeSet::from([
+            OsString::from(PROJECTION_MANIFEST),
+            OsString::from(LEGACY_PROJECTION_MANIFEST),
+        ]))
+    })?;
+    verify_claim_board_lock(root, lock)
+}
+
+fn is_projection_manifest_entry(root: &SafeRoot, name: &OsStr) -> Result<bool> {
+    let manifests = [
+        OsStr::new(PROJECTION_MANIFEST),
+        OsStr::new(LEGACY_PROJECTION_MANIFEST),
+    ];
+    if manifests.contains(&name) {
+        return Ok(true);
+    }
+    Ok(
+        AtomicStateWriter::canonical_direct_temp_target_in(root, name)?
+            .as_deref()
+            .is_some_and(|target| manifests.contains(&target)),
+    )
 }
 
 fn projection_tampered() -> anyhow::Error {
@@ -311,7 +397,7 @@ fn sync_projection(placement: &LivePlacement, lock: &KernelStateLock) -> Result<
         .root
         .as_ref()
         .context("external claim control root missing")?;
-    lock.verify_direct_binding(root)?;
+    verify_claim_board_lock(root, lock)?;
     let authority = authority_claims(root)?;
     let mut manifest = read_projection_manifest(root)?;
     let projected = projection_snapshot(path, &manifest)?;
@@ -355,21 +441,7 @@ fn sync_projection(placement: &LivePlacement, lock: &KernelStateLock) -> Result<
         manifest.pending = None;
         write_projection_manifest(root, lock, &manifest)?;
     }
-    lock.verify_direct_binding(root)
-}
-
-fn is_projection_manifest_temp(name: &OsStr) -> bool {
-    let Some(body) = name
-        .to_str()
-        .and_then(|name| name.strip_prefix(&format!(".{PROJECTION_MANIFEST}.")))
-        .and_then(|name| name.strip_suffix(".tmp"))
-    else {
-        return false;
-    };
-    let Some((first, second)) = body.split_once('-') else {
-        return false;
-    };
-    canonical_decimal_u64(first) && canonical_decimal_u64(second)
+    verify_claim_board_lock(root, lock)
 }
 
 fn begin_projection(

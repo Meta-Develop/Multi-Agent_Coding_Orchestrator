@@ -112,7 +112,7 @@ beforeEach(() => {
             state: 'running',
             terminal: false,
             attempt: 1,
-            maco: { available: false },
+            mars: { available: false },
           },
         },
       }
@@ -342,7 +342,7 @@ it.each([
       screen.getByRole('button', { name: 'Request revision' }),
     )
     await screen.findByText(/Revision submitted, acceptance unconfirmed/)
-    const key = 'maco.inbox.revision.v1:example/project:/repo'
+    const key = 'mars.inbox.revision.v1:example/project:/repo'
     const journal = localStorage.getItem(key)
     expect(JSON.parse(journal!)).toEqual({ observation_id: id, binding })
     unmount()
@@ -378,7 +378,7 @@ it.each([
 )
 
 it('preserves an unbound legacy journal without replaying it', async () => {
-  const key = 'maco.inbox.revision.v1:example/project:/repo'
+  const key = 'mars.inbox.revision.v1:example/project:/repo'
   localStorage.setItem(key, id)
   render(<FailedCIInbox projectHandle="project-1" disabled={false} />)
   await userEvent.click(

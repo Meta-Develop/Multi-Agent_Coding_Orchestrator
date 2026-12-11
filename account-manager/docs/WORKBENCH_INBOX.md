@@ -26,7 +26,7 @@ The producer is now present: `scripts/workbench-session.py`. Its read-only
 command is the existing:
 
 ```
-maco inbox scan --github --permission github_read --repo <configured-root> --json
+mars inbox scan --github --permission github_read --repo <configured-root> --json
 ```
 
 The scan must actually report `github_read`, success and no refusal. It is a
@@ -69,7 +69,7 @@ A deterministic request identity and the normal durable reservation deduplicate
 lost replies, repeated clicks and different request IDs for the same goal.
 Once reserved, replay reconciles that same service even if GitHub's head later
 changes; it never launches replacement work. The UI shows **submitted,
-acceptance unconfirmed**, actual service outcome, native attempt and MACO
+acceptance unconfirmed**, actual service outcome, native attempt and MARS
 lifecycle. A running/queued/exited service is not an accepted revision. Inspect
 the returned run in Sessions for its candidate preview, exact validation and
 existing evidence-only re-audit. Review and publication remain separate gates.
@@ -79,8 +79,8 @@ this feature never calls it, merges, pushes, comments, or modifies a remote PR.
 ## Operator scenario
 
 A registered `C:/code/project` has an explicit operator Inbox mapping to the
-service's canonical `/srv/project`; its verified origin is `example/project`. An earlier accepted MACO Worker assignment produced head H
-on `maco/fix`; PR #12 now points to H and check-run #321 failed. The operator
+service's canonical `/srv/project`; its verified origin is `example/project`. An earlier accepted MARS Worker assignment produced head H
+on `mars/fix`; PR #12 now points to H and check-run #321 failed. The operator
 refreshes CI. The Inbox displays #12, H, #321 and the exact source run, native
 attempt and assignment. Clicking **Request revision** revalidates that evidence
 and submits a corrective task through ordinary admission. The operator sees the

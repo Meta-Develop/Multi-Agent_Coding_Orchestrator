@@ -388,10 +388,7 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             .filter(|row| {
                 matches!(
                     row.id,
-                    "wsl_distribution"
-                        | "wsl_mars_version"
-                        | "wsl_maco_version"
-                        | "wsl_guest_probe"
+                    "wsl_distribution" | "wsl_mars_version" | "wsl_guest_probe"
                 )
             })
             .map(|row| row.reason.as_str())

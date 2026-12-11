@@ -461,11 +461,11 @@ fn probe_source_inputs_in_inner_sandbox(
         let args = vec![
             OsString::from("sandbox"),
             OsString::from("--permission-profile"),
-            OsString::from("maco_external_codex"),
+            OsString::from("mars_external_codex"),
             OsString::from("--cd"),
             spec.cwd.as_os_str().to_os_string(),
             OsString::from("-c"),
-            OsString::from("permissions.maco_external_codex.network={enabled=false}"),
+            OsString::from("permissions.mars_external_codex.network={enabled=false}"),
             OsString::from("-c"),
             OsString::from(&permissions),
             OsString::from("--"),
@@ -523,7 +523,7 @@ fn probe_source_inputs_in_inner_sandbox(
 
 #[cfg(test)]
 fn pinned_test_sandbox_program(program: &Path) -> Result<bool> {
-    let Some(expected) = env::var_os("MACO_TEST_CODEX_SANDBOX_PROGRAM") else {
+    let Some(expected) = env::var_os("MARS_TEST_CODEX_SANDBOX_PROGRAM") else {
         return Ok(false);
     };
     let expected = fs::canonicalize(expected)?;
@@ -1471,7 +1471,7 @@ pub(crate) mod tests {
     #[ignore = "requires the pinned providerless Codex 0.144.4 sandbox and delegated Linux containment"]
     fn source_inputs_pinned_inner_sandbox_preserves_unlinked_snapshot_and_denials() -> Result<()> {
         let sandbox_program = PathBuf::from(
-            env::var_os("MACO_TEST_CODEX_SANDBOX_PROGRAM")
+            env::var_os("MARS_TEST_CODEX_SANDBOX_PROGRAM")
                 .context("explicit pinned sandbox program is required; no PATH fallback")?,
         );
         validate_external_program_identity(&sandbox_program, false)?;
@@ -1487,7 +1487,7 @@ pub(crate) mod tests {
         );
         let (root, mut command) = fixture()?;
         git2::Repository::init(&command.cwd)?;
-        for control in [".maco", ".maco-cache", ".codex", ".agents"] {
+        for control in [".mars", ".mars-cache", ".codex", ".agents"] {
             fs::create_dir(command.cwd.join(control))?;
         }
         let incoming = root.path().join("incoming");
@@ -1574,11 +1574,11 @@ pub(crate) mod tests {
             let args = vec![
                 OsString::from("sandbox"),
                 OsString::from("--permission-profile"),
-                OsString::from("maco_external_codex"),
+                OsString::from("mars_external_codex"),
                 OsString::from("--cd"),
                 command.cwd.as_os_str().to_os_string(),
                 OsString::from("-c"),
-                OsString::from("permissions.maco_external_codex.network={enabled=false}"),
+                OsString::from("permissions.mars_external_codex.network={enabled=false}"),
                 OsString::from("-c"),
                 OsString::from(if stage == "legacy-rebind" {
                     &legacy_permissions

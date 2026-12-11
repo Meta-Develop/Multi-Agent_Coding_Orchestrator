@@ -1,5 +1,5 @@
 {
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/supervisor-collect-report-v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/supervisor-collect-report-v1.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -497,7 +497,7 @@
       ]
     }
   ],
-  "description": "Lifecycle-aware public output from `maco supervise collect`. Finalized reports preserve the historical supervisor-final v1 fields; nonfinal states are explicit incomplete snapshots.",
+  "description": "Lifecycle-aware public output from `mars supervise collect`. Finalized reports preserve the historical supervisor-final v1 fields; nonfinal states are explicit incomplete snapshots.",
   "properties": {
     "accepted": {
       "type": "boolean"
@@ -27404,7 +27404,7 @@
       "uniqueItems": true
     },
     "schema": {
-      "const": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/supervisor-collect-report-v1.schema.json"
+      "const": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/supervisor-collect-report-v1.schema.json"
     },
     "schema_version": {
       "const": 1,
@@ -27633,6 +27633,6 @@
     "collection_state",
     "final_report_available"
   ],
-  "title": "MACO Supervisor Collect Report v1",
+  "title": "MARS Supervisor Collect Report v1",
   "type": "object"
 }

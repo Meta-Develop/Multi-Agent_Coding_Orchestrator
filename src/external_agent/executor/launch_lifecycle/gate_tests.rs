@@ -25,7 +25,7 @@ use crate::process_runner::{
 fn fixture(provider: &str) -> Result<(tempfile::TempDir, StoredAccountRegistry)> {
     // Source trust checks require ancestry below the isolated runner's private HOME.
     let root = tempfile::Builder::new()
-        .prefix("maco-gate-rollback-")
+        .prefix("mars-gate-rollback-")
         .tempdir_in(std::env::var_os("HOME").context("isolated runner HOME")?)?;
     let data = root.path().join("data");
     fs::create_dir(&data)?;

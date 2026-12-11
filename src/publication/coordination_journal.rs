@@ -1733,7 +1733,7 @@ mod tests {
     fn item() -> ForgeItem {
         let repository = ForgeRepository::new(
             "github",
-            "github.com/meta-develop/maco",
+            "github.com/meta-develop/mars",
             object(ProviderObjectKind::Repository, "R_repo"),
         )
         .expect("valid repository");
@@ -1752,7 +1752,7 @@ mod tests {
     fn config() -> CoordinationJournalConfig {
         CoordinationJournalConfig::new(
             item(),
-            "refs/heads/maco/coordination/journal",
+            "refs/heads/mars/coordination/journal",
             ANCHOR,
             vec![actor("trusted-a"), actor("trusted-b")],
             ClaimTiming::new(10, 30).expect("timing"),

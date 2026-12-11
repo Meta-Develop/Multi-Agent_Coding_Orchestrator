@@ -312,10 +312,6 @@ impl PeerCapacityAdvertisement {
         &self.data.mars_version
     }
 
-    pub fn maco_version(&self) -> &str {
-        self.mars_version()
-    }
-
     /// Recheck without refreshing the original observation timestamp or lifetime.
     /// Placement must also validate paired trust and exact runtime/role qualification.
     pub fn checked_at(&self, now_unix_secs: u64, max_age_secs: u64) -> Self {

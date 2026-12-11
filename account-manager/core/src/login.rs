@@ -1,4 +1,4 @@
-//! Shared explicit login lifecycle for managed accounts (MACO integration §5).
+//! Shared explicit login lifecycle for managed accounts (MARS integration §5).
 //!
 //! Gemini, Codex, Claude, Grok, and Cursor OAuth share the handle / idempotency /
 //! cancel path. GitHub Copilot stays allow-listed on `login.start` and
@@ -202,7 +202,7 @@ pub struct LoginAccountBinding {
     pub account_incarnation: String,
 }
 
-/// Closed login lifecycle states from MACO integration §5.
+/// Closed login lifecycle states from MARS integration §5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LoginState {

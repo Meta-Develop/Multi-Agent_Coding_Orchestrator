@@ -20,7 +20,7 @@ impl CamAuthoritySocketEndpoint {
 }
 
 /// Operator override for the headless CAM authority socket endpoint.
-pub(crate) const CAM_AUTHORITY_SOCKET_ENV: &str = "MACO_CAM_AUTHORITY_SOCKET";
+pub(crate) const CAM_AUTHORITY_SOCKET_ENV: &str = "MARS_CAM_AUTHORITY_SOCKET";
 
 #[cfg(test)]
 #[derive(Clone)]
@@ -37,7 +37,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Raw `MACO_CAM_AUTHORITY_SOCKET` value.
+/// Raw `MARS_CAM_AUTHORITY_SOCKET` value.
 ///
 /// Non-test builds read `std::env::var_os`. Test builds use a thread-local override
 /// when one is installed. An explicit unset does not fall through to the process environment.
@@ -190,7 +190,7 @@ fn default_cam_authority_socket(runtime_dir: Option<&std::ffi::OsStr>, uid: u32)
                 })
         })
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
-    runtime.join("maco/account-authority.sock")
+    runtime.join("mars/account-authority.sock")
 }
 
 #[cfg(test)]
@@ -206,7 +206,7 @@ mod tests {
     fn linux_default_uses_effective_uid_runtime_path_without_xdg() {
         assert_eq!(
             default_cam_authority_socket(None, 1000),
-            PathBuf::from("/run/user/1000/maco/account-authority.sock")
+            PathBuf::from("/run/user/1000/mars/account-authority.sock")
         );
         assert_eq!(
             default_cam_authority_socket(Some(OsStr::new("relative-runtime")), 1000),
@@ -238,7 +238,7 @@ mod tests {
             .uid();
         assert_eq!(
             default_cam_authority_socket(Some(path.as_os_str()), uid),
-            path.join("maco/account-authority.sock")
+            path.join("mars/account-authority.sock")
         );
         assert_eq!(
             default_cam_authority_socket(Some(path.as_os_str()), uid.wrapping_add(1)),
@@ -302,15 +302,15 @@ mod tests {
     fn configured_socket_reads_explicit_env() {
         let process_before = std::env::var_os(CAM_AUTHORITY_SOCKET_ENV);
         let guard =
-            CamAuthoritySocketTestGuard::install(Some(OsStr::new("/tmp/maco-authority.sock")));
+            CamAuthoritySocketTestGuard::install(Some(OsStr::new("/tmp/mars-authority.sock")));
         assert_eq!(
             configured_cam_authority_socket().expect("path"),
-            PathBuf::from("/tmp/maco-authority.sock")
+            PathBuf::from("/tmp/mars-authority.sock")
         );
         assert_eq!(
             configured_cam_authority_endpoint(),
             Some(CamAuthoritySocketEndpoint::Explicit(PathBuf::from(
-                "/tmp/maco-authority.sock"
+                "/tmp/mars-authority.sock"
             )))
         );
         assert_eq!(std::env::var_os(CAM_AUTHORITY_SOCKET_ENV), process_before);
@@ -322,7 +322,7 @@ mod tests {
     fn default_endpoint_retains_provenance_and_launch_path_and_restores_override() {
         let _outer = CamAuthoritySocketTestGuard::install(Some(OsStr::new("/explicit.sock")));
         let runtime = tempfile::tempdir().expect("runtime fixture");
-        let path = runtime.path().join("maco/account-authority.sock");
+        let path = runtime.path().join("mars/account-authority.sock");
         std::fs::create_dir(path.parent().unwrap()).unwrap();
         let default = CamAuthoritySocketTestGuard::install_default(path.clone());
         assert!(cam_authority_socket_value().is_none());
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn only_absent_implicit_socket_and_parent_are_unconfigured() {
         let runtime = tempfile::tempdir().unwrap();
-        let path = runtime.path().join("maco/account-authority.sock");
+        let path = runtime.path().join("mars/account-authority.sock");
         let _default = CamAuthoritySocketTestGuard::install_default(path.clone());
         assert!(configured_cam_authority_socket().is_none());
         {
@@ -362,7 +362,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let runtime = tempfile::tempdir().unwrap();
-        let path = runtime.path().join("maco/account-authority.sock");
+        let path = runtime.path().join("mars/account-authority.sock");
         let _default = CamAuthoritySocketTestGuard::install_default(path.clone());
         symlink("missing-parent", path.parent().unwrap()).unwrap();
         assert_eq!(configured_cam_authority_socket(), Some(path.clone()));
@@ -375,38 +375,38 @@ mod tests {
     #[test]
     fn nested_socket_override_restores_and_explicit_unset_is_distinct() {
         let process_before = std::env::var_os(CAM_AUTHORITY_SOCKET_ENV);
-        let outer = CamAuthoritySocketTestGuard::install(Some(OsStr::new("/tmp/maco-outer.sock")));
+        let outer = CamAuthoritySocketTestGuard::install(Some(OsStr::new("/tmp/mars-outer.sock")));
         assert_eq!(
             cam_authority_socket_value().as_deref(),
-            Some(OsStr::new("/tmp/maco-outer.sock"))
+            Some(OsStr::new("/tmp/mars-outer.sock"))
         );
         assert_eq!(
             configured_cam_authority_socket(),
-            Some(PathBuf::from("/tmp/maco-outer.sock"))
+            Some(PathBuf::from("/tmp/mars-outer.sock"))
         );
         {
             let inner = CamAuthoritySocketTestGuard::install(None);
             assert!(cam_authority_socket_value().is_none());
             assert!(configured_cam_authority_socket().is_none());
-            inner.set(Some(OsStr::new("/tmp/maco-inner.sock")));
+            inner.set(Some(OsStr::new("/tmp/mars-inner.sock")));
             assert_eq!(
                 cam_authority_socket_value().as_deref(),
-                Some(OsStr::new("/tmp/maco-inner.sock"))
+                Some(OsStr::new("/tmp/mars-inner.sock"))
             );
-            set_cam_authority_socket_value("  /tmp/maco-untrimmed.sock  ");
+            set_cam_authority_socket_value("  /tmp/mars-untrimmed.sock  ");
             assert_eq!(
                 cam_authority_socket_value().as_deref(),
-                Some(OsStr::new("  /tmp/maco-untrimmed.sock  "))
+                Some(OsStr::new("  /tmp/mars-untrimmed.sock  "))
             );
             assert_eq!(
                 configured_cam_authority_socket(),
-                Some(PathBuf::from("  /tmp/maco-untrimmed.sock  "))
+                Some(PathBuf::from("  /tmp/mars-untrimmed.sock  "))
             );
             assert_eq!(std::env::var_os(CAM_AUTHORITY_SOCKET_ENV), process_before);
         }
         assert_eq!(
             cam_authority_socket_value().as_deref(),
-            Some(OsStr::new("/tmp/maco-outer.sock"))
+            Some(OsStr::new("/tmp/mars-outer.sock"))
         );
         outer.set(None);
         assert!(cam_authority_socket_value().is_none());
@@ -443,11 +443,11 @@ mod tests {
         });
 
         let guard =
-            CamAuthoritySocketTestGuard::install(Some(OsStr::new("/tmp/maco-thread-a.sock")));
+            CamAuthoritySocketTestGuard::install(Some(OsStr::new("/tmp/mars-thread-a.sock")));
         phase.wait();
         assert_eq!(
             cam_authority_socket_value().as_deref(),
-            Some(OsStr::new("/tmp/maco-thread-a.sock"))
+            Some(OsStr::new("/tmp/mars-thread-a.sock"))
         );
         assert_eq!(std::env::var_os(CAM_AUTHORITY_SOCKET_ENV), process_before);
         phase.wait();

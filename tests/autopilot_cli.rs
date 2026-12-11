@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mars");
 const RETIRED_MESSAGE: &str =
-    "autopilot plan/run is retired; use literal instruction routing: maco <instruction>";
+    "autopilot plan/run is retired; use literal instruction routing: mars <instruction>";
 
 #[test]
 fn autopilot_plan_and_run_retire_before_reads_launch_or_artifacts() -> Result<()> {
@@ -30,7 +30,7 @@ fn autopilot_plan_and_run_retire_before_reads_launch_or_artifacts() -> Result<()
         use std::os::unix::fs::PermissionsExt;
         fs::write(
             &codex_probe,
-            "#!/bin/sh\n: > \"$MACO_RETIRE_TEST_LAUNCH_MARKER\"\n",
+            "#!/bin/sh\n: > \"$MARS_RETIRE_TEST_LAUNCH_MARKER\"\n",
         )
         .context("write launch probe")?;
         fs::set_permissions(&codex_probe, fs::Permissions::from_mode(0o700))
@@ -52,7 +52,7 @@ fn autopilot_plan_and_run_retire_before_reads_launch_or_artifacts() -> Result<()
     assert_retired(plan);
 
     let run = Command::new(BIN)
-        .env("MACO_RETIRE_TEST_LAUNCH_MARKER", &launch_marker)
+        .env("MARS_RETIRE_TEST_LAUNCH_MARKER", &launch_marker)
         .args([
             OsStr::new("autopilot"),
             OsStr::new("run"),
@@ -82,7 +82,7 @@ fn autopilot_plan_and_run_retire_before_reads_launch_or_artifacts() -> Result<()
     assert_retired(empty_run);
 
     assert_eq!(direct_child_names(&repo)?, before);
-    assert!(!repo.join(".maco").exists());
+    assert!(!repo.join(".mars").exists());
     assert!(!repo.join(".agents").exists());
     assert!(!missing_task.exists());
     assert!(!missing_profile.exists());
@@ -122,8 +122,8 @@ fn literal_instruction_routing_remains_available() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
     let output = Command::new(BIN)
         .current_dir(temp.path())
-        .env_remove("MACO_MACHINE_GLOBAL_CONFIG")
-        .env_remove("MACO_MACHINE_GLOBAL_RUNTIME_ROOT_ID")
+        .env_remove("MARS_MACHINE_GLOBAL_CONFIG")
+        .env_remove("MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("HOME")
         .args([
@@ -143,7 +143,7 @@ fn literal_instruction_routing_remains_available() -> Result<()> {
     );
     assert!(!stderr.contains("unrecognized subcommand"), "{stderr}");
     assert!(!stderr.contains("unexpected argument"), "{stderr}");
-    assert!(!temp.path().join(".maco").exists());
+    assert!(!temp.path().join(".mars").exists());
     assert!(!temp.path().join(".agents").exists());
     Ok(())
 }
@@ -198,6 +198,7 @@ fn status_and_collect_remain_read_only_for_legacy_artifacts() -> Result<()> {
         output_stderr(&collect)
     );
     assert_eq!(fs::read_to_string(&plan_path)?, "{\"version\":1}\n");
+    assert!(!temp.path().join(".mars").exists());
     Ok(())
 }
 

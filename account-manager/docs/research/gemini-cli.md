@@ -238,7 +238,7 @@ not replace §6. No adapter, cargo, or live-account change is implied.
 
 Existing Gemini OAuth files and a successful `oauth-personal` login do
 **not** establish Google AI Pro model access or quota. That matches
-`docs/MACO_INTEGRATION.md` §8. The local credential shapes in §3 have no
+`docs/MARS_INTEGRATION.md` §8. The local credential shapes in §3 have no
 subscription, plan, tier, or remaining-quota keys `[verified-source]`.
 `security.auth.selectedType` remains an auth **mode**, not a plan
 `[verified-source]`.

@@ -31,7 +31,7 @@ class CiDependencyCacheTests(unittest.TestCase):
             self.assertIn("needs: nix-package", job)
             self.assertLess(job.index("Verify independent bindings, import, and qualify"),
                             job.index("Cache Rust dependencies"))
-            self.assertIn('target.write(f"MACO_SOURCE_MANIFEST_SHA256=', job)
+            self.assertIn('target.write(f"MARS_SOURCE_MANIFEST_SHA256=', job)
             self.assertIn("artifact-ids: ${{ needs.nix-package.outputs.artifact_id }}", job)
             self.assertLess(job.index("Cache Rust dependencies"),
                             job.index("Require cache to preserve checked-out source"))

@@ -246,7 +246,7 @@ class IssueStartTests(unittest.TestCase):
                 self.assertEqual(run["issue_snapshot"]["body"], self.value["body"])
                 goal = (self.state / (run["run_id"] + ".goal")).read_text()
                 self.assertIn(ISSUES.canonical(run["issue_snapshot"]), goal)
-                self.assertIn("Respect protected branches and normal MACO admission and review gates.", goal)
+                self.assertIn("Respect protected branches and normal MARS admission and review gates.", goal)
                 self.assertTrue(self.fsync.called)
             return original(argv)
 
@@ -258,7 +258,7 @@ class IssueStartTests(unittest.TestCase):
         self.assertNotIn("body", response["result"]["issue"])
         self.assertNotIn(self.value["body"], json.dumps(response))
         argv = self.host.submissions[0]
-        self.assertEqual(argv[argv.index(str(self.maco)) + 1:][:3], ["supervise", "run", "--from-goal"])
+        self.assertEqual(argv[argv.index(str(self.mars)) + 1:][:3], ["supervise", "run", "--from-goal"])
         for forbidden in ("--runtime", "--force-live-run", "--allow-primary-worktree", "--skip-review"):
             self.assertNotIn(forbidden, argv)
         self.assertFalse(any("gh" == command[0] for command in self.host.calls))
@@ -398,10 +398,10 @@ class IssueStartTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("WORKBENCH_TEST_PUBLIC_ISSUE") == "1", "opt-in public read-only network check")
 class PublicIssueTests(unittest.TestCase):
     def test_repository_issue_43_read_only_without_dispatch(self):
-        snapshot = ISSUES.lookup("Meta-Develop/Multi-Agent_Coding_Orchestrator", 43)
+        snapshot = ISSUES.lookup("Meta-Develop/Multi-Agent_Runtime_System", 43)
         self.assertEqual(snapshot["number"], 43)
-        self.assertEqual(snapshot["repository"], "meta-develop/multi-agent_coding_orchestrator")
-        self.assertEqual(snapshot["url"], "https://github.com/meta-develop/multi-agent_coding_orchestrator/issues/43")
+        self.assertEqual(snapshot["repository"], "meta-develop/multi-agent_runtime_system")
+        self.assertEqual(snapshot["url"], "https://github.com/meta-develop/multi-agent_runtime_system/issues/43")
         self.assertTrue(snapshot["title"])
         self.assertEqual(len(snapshot["sha256"]), 64)
 

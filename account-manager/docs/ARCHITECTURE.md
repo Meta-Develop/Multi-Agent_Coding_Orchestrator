@@ -1,6 +1,6 @@
 # Architecture
 
-The proposed [MARS integration contract](MACO_INTEGRATION.md) defines a future
+The proposed [MARS integration contract](MARS_INTEGRATION.md) defines a future
 manual account authority shared by headless and desktop entry points. It is not
 an implemented service; the sections below describe current behavior.
 

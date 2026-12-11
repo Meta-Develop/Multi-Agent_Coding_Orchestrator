@@ -180,8 +180,7 @@ impl ArtifactRunWriter {
 
 fn audit_artifact_payload(run: &SafeRoot, external: bool) -> Result<BTreeSet<PathBuf>> {
     if external
-        && (run.direct_child_exists(RUN_LOCK_FILE)?
-            || run.direct_child_exists(FINALIZATION_MARKER)?)
+        && (run.direct_child_exists(RUN_LOCK_FILE)? || finalization_marker_name(run)?.is_some())
     {
         bail!("external artifact payload contains unexpected unmanifested control files");
     }
@@ -195,13 +194,13 @@ fn artifact_marker_exists(
     payload: &SafeRoot,
 ) -> Result<bool> {
     match open_artifact_control(repository, family, run_id, false)? {
-        Some(control) => control.run.direct_child_exists(FINALIZATION_MARKER),
+        Some(control) => Ok(finalization_marker_name(&control.run)?.is_some()),
         None => {
             if external_artifact_selection(repository)? {
                 // A payload marker is never authority in the external domain.
                 return Ok(false);
             }
-            payload.direct_child_exists(FINALIZATION_MARKER)
+            Ok(finalization_marker_name(payload)?.is_some())
         }
     }
 }
@@ -246,7 +245,7 @@ fn retention_finalization_evidence(
     // Payload control names are only presence signals for unfinalized retention.
     Ok(RetentionFinalizationEvidence {
         marker_present: artifact_marker_exists(repository, family, run_id, payload)?,
-        payload_marker_present: external && payload.direct_child_exists(FINALIZATION_MARKER)?,
+        payload_marker_present: external && finalization_marker_name(payload)?.is_some(),
         payload_lock_present: external && payload.direct_child_exists(RUN_LOCK_FILE)?,
     })
 }
@@ -272,20 +271,44 @@ fn read_retention_intent(family: &SafeRoot) -> Result<Option<ArtifactRetentionIn
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn verify_marker_scan_retention_intent(
-    intent: &ArtifactRetentionIntent,
-    payload_root: Option<&SafeRoot>,
-    control_runs: Option<&SafeRoot>,
-) -> Result<()> {
-    if RunId::new(&intent.run_id)?.as_str() != intent.run_id
-        || retention_item_quarantine_name(&intent.run_id, &intent.payload)?
+fn validate_retention_intent_coordinate(intent: &ArtifactRetentionIntent) -> Result<RunId> {
+    let run_id = RunId::new(&intent.run_id)?;
+    let prefix = if intent.quarantine.starts_with(".maco-retention-") {
+        ".maco-retention-"
+    } else {
+        ".mars-retention-"
+    };
+    if run_id.as_str() != intent.run_id
+        || intent.payload.file == 0
+        || intent.control_run.file == 0
+        || retention_item_quarantine_name_with_prefix(&intent.run_id, &intent.payload, prefix)?
             != OsStr::new(&intent.quarantine)
-        || payload_root.is_none_or(|root| intent.payload_root != *root.identity())
-        || control_runs.is_none_or(|root| intent.control_runs != *root.identity())
     {
-        bail!("artifact retention intent placement changed during marker scan");
+        bail!("artifact retention intent has a noncanonical run or quarantine coordinate");
     }
-    Ok(())
+    Ok(run_id)
+}
+
+fn bound_retention_payload_root<'a>(
+    intent: &ArtifactRetentionIntent,
+    payload_roots: &'a [SafeRoot],
+    control_runs: Option<&SafeRoot>,
+) -> Result<&'a SafeRoot> {
+    validate_retention_intent_coordinate(intent)?;
+    if control_runs.is_none_or(|root| intent.control_runs != *root.identity()) {
+        bail!("artifact retention intent control runs identity changed");
+    }
+    let mut matching = payload_roots
+        .iter()
+        .filter(|root| intent.payload_root == *root.identity());
+    let root = matching
+        .next()
+        .context("artifact retention intent has no bound payload root")?;
+    if matching.next().is_some() {
+        bail!("artifact retention intent has ambiguous payload roots");
+    }
+    root.verify()?;
+    Ok(root)
 }
 
 fn finish_retention_intent(
@@ -299,19 +322,8 @@ fn finish_retention_intent(
     {
         bail!("artifact retention intent directory identities changed");
     }
-    let run_id = RunId::new(&intent.run_id)?;
-    if run_id.as_str() != intent.run_id {
-        bail!("noncanonical retention intent run id");
-    }
+    let run_id = validate_retention_intent_coordinate(intent)?;
     let quarantine_name = OsStr::new(&intent.quarantine);
-    if Path::new(quarantine_name).components().count() != 1
-        || !matches!(
-            Path::new(quarantine_name).components().next(),
-            Some(Component::Normal(_))
-        )
-    {
-        bail!("invalid retention quarantine name");
-    }
     if payload_root.direct_child_exists(run_id.as_str())? {
         rename_bound_directory(
             payload_root,
@@ -356,7 +368,6 @@ fn write_retention_intent(
 fn recover_external_artifact_retention(
     repository: &ArtifactRepository,
     family: ArtifactRetentionFamily,
-    payload_root: &SafeRoot,
     control_family: &SafeRoot,
     family_lock: &BoundArtifactLock,
 ) -> Result<()> {
@@ -367,14 +378,17 @@ fn recover_external_artifact_retention(
     };
     let runs = descend_artifact_control(control_family.clone(), &["runs"], false)?
         .context("retention control runs disappeared")?;
+    let roots = artifact_payload_roots(repository, family)?;
+    let payload_root = bound_retention_payload_root(&intent, &roots, Some(&runs))?;
     // A source that still exists may have a live holder. Never infer quiescence
     // from the Windows payload's absence alone.
     let held = if runs.direct_child_exists(&intent.run_id)? {
         let binding = runs.bind_existing_direct_child_directory(&intent.run_id)?;
-        if binding.identity() != &intent.control_run {
+        let run = SafeRoot::open_existing(binding.path())?;
+        binding.verify(&runs)?;
+        if run.identity() != &intent.control_run {
             bail!("retention control run identity changed");
         }
-        let run = SafeRoot::open_existing(binding.path())?;
         let name = if family.authenticated().is_some() {
             RUN_LOCK_FILE
         } else {

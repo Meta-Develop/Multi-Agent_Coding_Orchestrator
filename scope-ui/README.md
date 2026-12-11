@@ -1,6 +1,6 @@
-# MACO Scope UI
+# MARS Scope UI
 
-Loopback web client for `maco scope serve`. This is a client, never an
+Loopback web client for `mars scope serve`. This is a client, never an
 authority: every view either reads the existing Scope HTTP API or re-scores a
 file the operator supplies. There are no write endpoints and no telemetry.
 
@@ -46,7 +46,7 @@ is shown as `Unknown`; a missing `resolved_model` is never replaced by
 is never added again. The Run outcome grouping uses `collection.run_outcomes`
 from collected artifacts, joined by `optimization_run_id`; invocations without
 a recorded outcome, including every directly imported live-evidence artifact,
-show as `Unknown outcome`. `Accepted run` means MACO's native final result, not
+show as `Unknown outcome`. `Accepted run` means MARS's native final result, not
 later human or root acceptance.
 
 Token mass counts only records where both `input_tokens` and `output_tokens`
@@ -88,11 +88,11 @@ requested model, run outcome and role category by requested model; it can be
 combined with `--out` and `--summary`.
 Both `--summary` and `--svg` also show the cached fraction of input per role
 category and per requested model wherever the input and cached counters are
-known, and show it as unknown everywhere else. MACO native rows usually have
+known, and show it as unknown everywhere else. MARS native rows usually have
 no cached counter, so their cached share is unknown.
 
 A manifest entry may set `optimization_run_id` to attribute an outer CLI
-session to the MACO run it supervised, so its tokens join that run in the
+session to the MARS run it supervised, so its tokens join that run in the
 outcome grouping, the `By Worker model per run:` summary and the SVG export.
 Without that field its invocations use `external:` + label and stay outside
 run totals.
@@ -103,7 +103,7 @@ and `run_outcome_conflicts`, joining invocations to outcomes by
 `optimization_run_id`. The `--summary` output adds a `By run outcome:`
 section and a `Known tokens per accepted run:` line that divides all known
 measured tokens — accepted, not accepted and unknown invocations together —
-by the number of accepted runs. Accepted here means MACO's own native final
+by the number of accepted runs. Accepted here means MARS's own native final
 result, not any later human or root acceptance.
 A `By Worker model per run:` section follows it, grouping only runs with
 a native outcome by the sorted, de-duplicated `requested_model` values of
@@ -129,7 +129,7 @@ comes from the recorded `resolved_model` (or `requested_model` when that
 grouping is selected); a requested name is never presented as a provider
 identity. No economic, pricing, quota or model-credit claims are made.
 
-`node scope-ui/scripts/collect-decisions.mjs [--threshold BP]... [--out FILE] [--summary] ROOT...` replays the decision-model calibration evidence retained by MACO runs. It reads the shadow decision records written under `decision-proposals/` (#970) together with each run's native final result, and reports the recorded threshold, the adoption rate, the would-adopt rate per threshold, accepted runs when the proposal agrees or disagrees with the deterministic choice with 95% Wilson intervals and their difference, and a calibration status that keeps the threshold until at least 30 consulted decisions have a known outcome; shadow records cannot show outcomes of disagreeing proposals.
+`node scope-ui/scripts/collect-decisions.mjs [--threshold BP]... [--out FILE] [--summary] ROOT...` replays the decision-model calibration evidence retained by MARS runs. It reads the shadow decision records written under `decision-proposals/` (#970) together with each run's native final result, and reports the recorded threshold, the adoption rate, the would-adopt rate per threshold, accepted runs when the proposal agrees or disagrees with the deterministic choice with 95% Wilson intervals and their difference, and a calibration status that keeps the threshold until at least 30 consulted decisions have a known outcome; shadow records cannot show outcomes of disagreeing proposals.
 
 ## Commands
 

@@ -1,5 +1,5 @@
 {
-  "schema": "maco.optimizer.seed-evidence.v0",
+  "schema": "mars.optimizer.seed-evidence.v0",
   "note": "Measured observations to seed optimizer priors. Data, not policy. Every entry is an observation with a source; the evaluation function decides what to do with it.",
   "observations": [
     {

@@ -6,8 +6,8 @@
 //! detector, never a positive-evidence source. An open observation window is
 //! censored; absence of a signal is not learned as acceptance.
 //!
-//! Detection is provenance-by-elimination: MACO knows which hunks it produced.
-//! A later change to those hunks that MACO did not produce is human. Commit
+//! Detection is provenance-by-elimination: MARS knows which hunks it produced.
+//! A later change to those hunks that MARS did not produce is human. Commit
 //! authorship is never consulted.
 //!
 //! The first slice attributes one dense implicit outcome row to the originating
@@ -277,8 +277,8 @@ fn is_non_model_failure(label: TrajectoryLabel) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathChange {
     pub path: String,
-    /// `true` when MACO itself produced this later change.
-    pub produced_by_maco: bool,
+    /// `true` when MARS itself produced this later change.
+    pub produced_by_mars: bool,
 }
 
 /// Local-only observation taken after a policy execution ends.
@@ -315,11 +315,11 @@ pub struct OperatorObservation {
 }
 
 impl OperatorObservation {
-    /// Human fixup: a later change to a MACO-produced path that MACO did not
+    /// Human fixup: a later change to a MARS-produced path that MARS did not
     /// produce. Authorship is never inspected.
     pub fn human_fixup_by_elimination(&self, produced_paths: &[String]) -> bool {
         self.later_changes.iter().any(|change| {
-            !change.produced_by_maco && produced_paths.iter().any(|path| path == &change.path)
+            !change.produced_by_mars && produced_paths.iter().any(|path| path == &change.path)
         })
     }
 }
@@ -900,7 +900,7 @@ mod tests {
             attention_observed: true,
             later_changes: vec![PathChange {
                 path: "src/optimizer/online_router.rs".to_string(),
-                produced_by_maco: false,
+                produced_by_mars: false,
             }],
             ..OperatorObservation::default()
         };
@@ -936,7 +936,7 @@ mod tests {
                 attention_observed: true,
                 later_changes: vec![PathChange {
                     path: "src/optimizer/online_router.rs".to_string(),
-                    produced_by_maco: false,
+                    produced_by_mars: false,
                 }],
                 ..OperatorObservation::default()
             },
@@ -992,7 +992,7 @@ mod tests {
                 attention_observed: true,
                 later_changes: vec![PathChange {
                     path: "src/optimizer/online_router.rs".to_string(),
-                    produced_by_maco: false,
+                    produced_by_mars: false,
                 }],
                 operator_kill: true,
                 ..OperatorObservation::default()
@@ -1027,7 +1027,7 @@ mod tests {
                 attention_observed: true,
                 later_changes: vec![PathChange {
                     path: "src/optimizer/online_router.rs".to_string(),
-                    produced_by_maco: false,
+                    produced_by_mars: false,
                 }],
                 ..OperatorObservation::default()
             },
@@ -1056,7 +1056,7 @@ mod tests {
                 attention_observed: false,
                 later_changes: vec![PathChange {
                     path: "src/optimizer/online_router.rs".to_string(),
-                    produced_by_maco: false,
+                    produced_by_mars: false,
                 }],
                 follow_up_issue: true,
                 manual_redispatch: true,
@@ -1077,8 +1077,8 @@ mod tests {
     }
 
     #[test]
-    fn maco_produced_later_change_is_not_a_human_fixup() {
-        let exec = execution("maco-edit", true, 1_000);
+    fn mars_produced_later_change_is_not_a_human_fixup() {
+        let exec = execution("mars-edit", true, 1_000);
         let now = TimestampMillis::from_millis(2_000);
         let labels = derive_labels(
             &exec,
@@ -1086,7 +1086,7 @@ mod tests {
                 attention_observed: true,
                 later_changes: vec![PathChange {
                     path: "src/optimizer/online_router.rs".to_string(),
-                    produced_by_maco: true,
+                    produced_by_mars: true,
                 }],
                 ..OperatorObservation::default()
             },
@@ -1125,7 +1125,7 @@ mod tests {
             attention_observed: true,
             later_changes: vec![PathChange {
                 path: "src/optimizer/online_router.rs".to_string(),
-                produced_by_maco: false,
+                produced_by_mars: false,
             }],
             ..OperatorObservation::default()
         }

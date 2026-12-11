@@ -19,7 +19,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub const ORCHESTRATION_EVENT_PATH: &str = "events/orchestration.jsonl";
-const EXTERNAL_EVENT_RUN_ROOT: &str = ".maco/o2-autopilot/runs";
+const EXTERNAL_EVENT_RUN_ROOT: &str = ".mars/o2-autopilot/runs";
 const EXTERNAL_EVENT_DIRECTORY: &str = "events";
 const EXTERNAL_EVENT_JOURNAL: &str = "orchestration.jsonl";
 const EXTERNAL_EVENT_LOCK: &str = "orchestration.lock";
@@ -1438,7 +1438,7 @@ mod tests {
         let tree_id = index.write_tree().expect("write tree");
         let tree = repo.find_tree(tree_id).expect("find tree");
         let signature =
-            Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+            Signature::now("mars test", "mars-test@example.invalid").expect("signature");
         repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
             .expect("commit repository");
         drop(tree);

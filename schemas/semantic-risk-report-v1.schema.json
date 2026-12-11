@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/semantic-risk-report-v1.schema.json",
-  "title": "MACO Semantic Risk Report v1",
-  "description": "Contract for `maco repo query risk --json`, including authenticated megafile hotspots.",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/semantic-risk-report-v1.schema.json",
+  "title": "MARS Semantic Risk Report v1",
+  "description": "Contract for `mars repo query risk --json`, including authenticated megafile hotspots.",
   "type": "object",
   "additionalProperties": false,
   "required": [

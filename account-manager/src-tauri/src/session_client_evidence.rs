@@ -206,12 +206,12 @@ pub(super) fn valid_run(run: &SessionRun) -> bool {
                 && (!c.assignments.iter().any(|a| a.eligible)
                     || (matches!(run.state, super::RunState::Running)
                         && !run.terminal
-                        && run.maco.available
-                        && matches!(run.maco.lifecycle, Some(super::Lifecycle::Active))))
+                        && run.mars.available
+                        && matches!(run.mars.lifecycle, Some(super::Lifecycle::Active))))
         }
         _ => false,
     };
-    let m = &run.maco;
+    let m = &run.mars;
     let expected_next = m
         .resume_gate_denial
         .as_ref()

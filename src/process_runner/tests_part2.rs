@@ -120,11 +120,11 @@
     fn stdin_and_environment_modes_are_explicit() {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut environment = BTreeMap::new();
-        environment.insert("MACO_PROCESS_TEST".to_string(), "present".to_string());
+        environment.insert("MARS_PROCESS_TEST".to_string(), "present".to_string());
         let spec = ProcessSpec::shell(
             "stdin/env command",
             Shell::UnixSh,
-            "read value; printf '%s:%s:%s' \"$MACO_PROCESS_TEST\" \"$value\" \"${HOME-unset}\"",
+            "read value; printf '%s:%s:%s' \"$MARS_PROCESS_TEST\" \"$value\" \"${HOME-unset}\"",
             temp.path(),
             1024,
         )
@@ -197,9 +197,9 @@
     #[cfg(unix)]
     #[test]
     fn new_tee_preflight_error_removes_only_created_inode() {
-        const CHILD_ENV: &str = "MACO_TEST_NEW_TEE_PREFLIGHT_CHILD";
+        const CHILD_ENV: &str = "MARS_TEST_NEW_TEE_PREFLIGHT_CHILD";
         if env::var_os(CHILD_ENV).is_some() {
-            let root = PathBuf::from(env::var_os("MACO_TEST_TEE_ROOT").expect("tee root"));
+            let root = PathBuf::from(env::var_os("MARS_TEST_TEE_ROOT").expect("tee root"));
             let tee = root.join("new-tee.log");
             let marker = root.join("target-ran");
             let error = run_process(
@@ -226,8 +226,8 @@
                 "process_runner::tests::new_tee_preflight_error_removes_only_created_inode",
             ])
             .env(CHILD_ENV, "1")
-            .env("MACO_TEST_TEE_ROOT", temp.path())
-            .env("MACO_TEST_FAIL_NEW_TEE_PREFLIGHT", "1")
+            .env("MARS_TEST_TEE_ROOT", temp.path())
+            .env("MARS_TEST_FAIL_NEW_TEE_PREFLIGHT", "1")
             .status()
             .expect("run isolated new tee preflight failure");
         assert!(status.success());
@@ -331,9 +331,9 @@
     #[cfg(unix)]
     #[test]
     fn tee_transaction_rolls_back_single_and_second_helper_start_failures() {
-        const CHILD_ENV: &str = "MACO_TEST_TEE_TRANSACTION_CHILD";
+        const CHILD_ENV: &str = "MARS_TEST_TEE_TRANSACTION_CHILD";
         if let Some(case) = env::var_os(CHILD_ENV) {
-            let root = PathBuf::from(env::var_os("MACO_TEST_TEE_ROOT").expect("tee root"));
+            let root = PathBuf::from(env::var_os("MARS_TEST_TEE_ROOT").expect("tee root"));
             let stdout_path = root.join("stdout.log");
             let stderr_path = root.join("stderr.log");
             let marker = root.join("target-ran");
@@ -404,7 +404,7 @@
                 fs::read_dir(&root)
                     .expect("tee root entries")
                     .filter_map(Result::ok)
-                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(".maco-tee"))
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(".mars-tee"))
                     .count(),
                 0
             );
@@ -412,14 +412,14 @@
         }
 
         for (case, failpoint, failed_stream) in [
-            ("single", "MACO_TEST_FAIL_TEE_HELPER_STREAM", "stdout"),
-            ("second", "MACO_TEST_FAIL_TEE_HELPER_STREAM", "stderr"),
+            ("single", "MARS_TEST_FAIL_TEE_HELPER_STREAM", "stdout"),
+            ("second", "MARS_TEST_FAIL_TEE_HELPER_STREAM", "stderr"),
             (
                 "second-truncate",
-                "MACO_TEST_FAIL_TEE_TRUNCATE_STREAM",
+                "MARS_TEST_FAIL_TEE_TRUNCATE_STREAM",
                 "stderr",
             ),
-            ("new-second", "MACO_TEST_FAIL_TEE_HELPER_STREAM", "stderr"),
+            ("new-second", "MARS_TEST_FAIL_TEE_HELPER_STREAM", "stderr"),
         ] {
             let temp = tempfile::tempdir().expect("tempdir");
             let mut command =
@@ -430,10 +430,10 @@
                     "process_runner::tests::tee_transaction_rolls_back_single_and_second_helper_start_failures",
                 ])
                 .env(CHILD_ENV, case)
-                .env("MACO_TEST_TEE_ROOT", temp.path())
+                .env("MARS_TEST_TEE_ROOT", temp.path())
                 .env(failpoint, failed_stream);
             if case == "second" {
-                command.env("MACO_TEST_FAIL_TEE_RESTORE", "1");
+                command.env("MARS_TEST_FAIL_TEE_RESTORE", "1");
             }
             let status = command.status().expect("run isolated tee transaction case");
             assert!(status.success(), "tee transaction child {case} failed");
@@ -443,9 +443,9 @@
     #[cfg(target_os = "linux")]
     #[test]
     fn tee_transaction_rolls_back_spawn_and_pre_release_io_failures() {
-        const CHILD_ENV: &str = "MACO_TEST_TEE_SETUP_ROLLBACK_CHILD";
+        const CHILD_ENV: &str = "MARS_TEST_TEE_SETUP_ROLLBACK_CHILD";
         if let Some(case) = env::var_os(CHILD_ENV) {
-            let root = PathBuf::from(env::var_os("MACO_TEST_TEE_ROOT").expect("tee root"));
+            let root = PathBuf::from(env::var_os("MARS_TEST_TEE_ROOT").expect("tee root"));
             let stdout_path = root.join("stdout.log");
             let stderr_path = root.join("stderr.log");
             let helper_pids = root.join("helper-pids");
@@ -490,7 +490,7 @@
                 fs::read_dir(&root)
                     .unwrap()
                     .filter_map(Result::ok)
-                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(".maco-tee"))
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(".mars-tee"))
                     .count(),
                 0
             );
@@ -498,8 +498,8 @@
         }
 
         for (case, failpoint) in [
-            ("spawn", "MACO_TEST_FAIL_BEFORE_CHILD_SPAWN"),
-            ("io", "MACO_TEST_FAIL_PRE_RELEASE_IO_SETUP"),
+            ("spawn", "MARS_TEST_FAIL_BEFORE_CHILD_SPAWN"),
+            ("io", "MARS_TEST_FAIL_PRE_RELEASE_IO_SETUP"),
         ] {
             let temp = tempfile::tempdir().expect("tempdir");
             let status = Command::new(std::env::current_exe().expect("current test executable"))
@@ -508,9 +508,9 @@
                     "process_runner::tests::tee_transaction_rolls_back_spawn_and_pre_release_io_failures",
                 ])
                 .env(CHILD_ENV, case)
-                .env("MACO_TEST_TEE_ROOT", temp.path())
+                .env("MARS_TEST_TEE_ROOT", temp.path())
                 .env(
-                    "MACO_TEST_TEE_HELPER_PID_FILE",
+                    "MARS_TEST_TEE_HELPER_PID_FILE",
                     temp.path().join("helper-pids"),
                 )
                 .env(failpoint, "1")
@@ -593,7 +593,7 @@
             fs::read_dir(temp.path())
                 .unwrap()
                 .filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".maco-tee"))
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".mars-tee"))
                 .count(),
             0
         );
@@ -643,7 +643,7 @@
             fs::read_dir(temp.path())
                 .unwrap()
                 .filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".maco-tee"))
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".mars-tee"))
                 .count(),
             0
         );
@@ -950,11 +950,11 @@
             panic!("expected clear-and-set environment");
         };
         assert_eq!(
-            environment.get(MACO_RUN_ID_ENV).map(String::as_str),
+            environment.get(MARS_RUN_ID_ENV).map(String::as_str),
             Some("runner-run")
         );
         assert_eq!(
-            environment.get(MACO_TASK_ID_ENV).map(String::as_str),
+            environment.get(MARS_TASK_ID_ENV).map(String::as_str),
             Some("runner-task")
         );
 
@@ -1084,7 +1084,7 @@
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires a root-owned installed maco helper and trusted user-systemd runtime"]
+    #[ignore = "requires a root-owned installed mars helper and trusted user-systemd runtime"]
     fn pinned_direct_strict_runtime_executes_only_after_helper_bootstrap() {
         let program = trusted_system_executable(
             "true",
@@ -1336,7 +1336,7 @@
                 "nested usage cli child",
                 Shell::UnixSh,
                 format!(
-                    "test \"${{{MACO_PARENT_SPAN_ID_ENV}}}\" = '{parent}' && cat '{}' >> \"${{{MACO_NESTED_USAGE_JOURNAL_ENV}}}\"",
+                    "test \"${{{MARS_PARENT_SPAN_ID_ENV}}}\" = '{parent}' && cat '{}' >> \"${{{MARS_NESTED_USAGE_JOURNAL_ENV}}}\"",
                     payload_path.display()
                 ),
                 temp.path(),
@@ -1388,7 +1388,7 @@
                 "nested usage env probe",
                 Shell::UnixSh,
                 format!(
-                    "printf '%s\\n%s\\n' \"${{{MACO_NESTED_USAGE_JOURNAL_ENV}}}\" \"${{{MACO_PARENT_SPAN_ID_ENV}}}\""
+                    "printf '%s\\n%s\\n' \"${{{MARS_NESTED_USAGE_JOURNAL_ENV}}}\" \"${{{MARS_PARENT_SPAN_ID_ENV}}}\""
                 ),
                 temp.path(),
                 1024,

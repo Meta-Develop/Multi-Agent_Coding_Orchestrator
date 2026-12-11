@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Assemble the single-file Scope client served by `maco scope serve`.
+// Assemble the single-file Scope client served by `mars scope serve`.
 // The live observer IIFE is copied verbatim so existing HTML contract tests keep matching.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -117,8 +117,8 @@ function wrapModule(source, globalName, names) {
   const assigns = names.map((name) => `    ${name}: ${name}`).join(",\n");
   return `(function (global) {
 ${stripped}
-  global.MacoScope = global.MacoScope || {};
-  global.MacoScope.${globalName} = {
+  global.MarsScope = global.MarsScope || {};
+  global.MarsScope.${globalName} = {
 ${assigns}
   };
 })(globalThis);`;
@@ -149,21 +149,21 @@ const documentHtml = `<!doctype html>
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>MACO Scope</title>
+    <title>MARS Scope</title>
     <style>
 ${liveStyle}
 ${read("src/views/app.css")}
     </style>
   </head>
-  <body data-maco-scope-ui="client-v1">
-    <!-- Stable marker: MACO_SCOPE_LIVE_MULTIPROJECT_UI -->
+  <body data-mars-scope-ui="client-v1">
+    <!-- Stable marker: MARS_SCOPE_LIVE_MULTIPROJECT_UI -->
     <main class="shell">
       <header class="masthead">
-        <h1 class="brand"><span>MACO</span> Scope</h1>
+        <h1 class="brand"><span>MARS</span> Scope</h1>
         <div id="connection" class="connection" data-state="loading" role="status" aria-live="polite">DISCOVERING</div>
       </header>
 ${nav}
-      <div id="liveView" data-maco-scope-ui="live-multiproject-v2">
+      <div id="liveView" data-mars-scope-ui="live-multiproject-v2">
 ${stripLegacyChrome(liveMarkup)}
       </div>
 ${read("src/views/catalog.html")}

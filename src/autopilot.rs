@@ -56,9 +56,10 @@ use git2::Oid;
 use git2::Repository;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
+use std::fs;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -77,7 +78,7 @@ const DEFAULT_CHILD_TIMEOUT_SECONDS: u64 = 600;
 const VALIDATION_OUTPUT_LIMIT: usize = 8 * 1024;
 const VALIDATION_CAPTURE_LIMIT_BYTES: usize = VALIDATION_OUTPUT_LIMIT * 4;
 const AUTOPILOT_MESSAGE_LIMIT_CHARS: usize = 8 * 1024;
-const ARTIFACT_FINAL_MARKER: &str = ".maco-artifact-final.json";
+const ARTIFACT_FINAL_MARKER: &str = ".mars-artifact-final.json";
 const AUTOPILOT_PLAN_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const AUTOPILOT_TASK_MAX_BYTES: usize = 256 * 1024;
 const AUTOPILOT_MAX_PATHS: usize = 4096;
@@ -942,7 +943,7 @@ fn apply_autopilot_input_shape_gate(
     }
     let denial = GateDenial::from_approval_review(
         run_id.as_str(),
-        "maco-autopilot",
+        "mars-autopilot",
         ApprovalReviewDenial::PermissionExpansion,
         assigned_paths,
     )?;
@@ -1774,7 +1775,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     if authority_plan.refusal_reason.is_some() {
         let denial = GateDenial::from_approval_review(
             options.run_id.as_str(),
-            "maco-autopilot",
+            "mars-autopilot",
             ApprovalReviewDenial::PermissionExpansion,
             &plan.assigned_paths,
         )?;
@@ -1916,7 +1917,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
                 follow_up_profile_refusal = Some(binding);
                 let denial = GateDenial::from_approval_review(
                     options.run_id.as_str(),
-                    "maco-autopilot",
+                    "mars-autopilot",
                     ApprovalReviewDenial::InconsistentRequest,
                     effective_paths,
                 )?;
@@ -1930,7 +1931,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
                         denial: BudgetAdmissionDenial::NewDispatchStopped,
                     },
                     VerifiedGateContext::new(
-                        "maco-autopilot",
+                        "mars-autopilot",
                         GateCheckSource::BudgetAdmission,
                         effective_paths,
                     )?,
@@ -2652,20 +2653,26 @@ fn run_autopilot_plan_file_disabled_legacy(
 
 pub fn autopilot_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<AutopilotStatusReport> {
     let repo = discover_repo_root(repo.as_ref())?;
-    let (artifacts, final_report) = match autopilot_artifact_run_state(&repo, &run_id)? {
-        ArtifactRunState::Missing => (empty_artifact_status(), None),
-        ArtifactRunState::Active(artifacts) => (artifacts, None),
-        ArtifactRunState::Finalized(reader) => {
-            let final_report = Some(read_artifact_json(&reader, "final-report.json")?);
-            (artifact_status(&reader), final_report)
-        }
-    };
-    let absolute_run_dir = repo
-        .join(RunArtifactFamily::Autopilot.run_root())
-        .join(run_id.as_str());
+    let (absolute_run_dir, artifacts, final_report) =
+        match autopilot_artifact_run_state(&repo, &run_id)? {
+            ArtifactRunState::Missing => (
+                repo.join(public_run_dir()).join(run_id.as_str()),
+                empty_artifact_status(),
+                None,
+            ),
+            ArtifactRunState::Active(artifacts, path) => (path, artifacts, None),
+            ArtifactRunState::Finalized(reader) => {
+                let final_report = Some(read_artifact_json(&reader, "final-report.json")?);
+                (
+                    reader.run_path().to_path_buf(),
+                    artifact_status(&reader),
+                    final_report,
+                )
+            }
+        };
     let heartbeats = crate::run_ops::read_heartbeat_ledger(&absolute_run_dir).unwrap_or_default();
     Ok(AutopilotStatusReport {
-        run_dir: public_run_dir().join(run_id.as_str()),
+        run_dir: absolute_run_dir.strip_prefix(&repo)?.to_path_buf(),
         run_id,
         artifacts,
         last_heartbeat: heartbeats.last().cloned(),
@@ -2683,9 +2690,9 @@ pub fn collect_autopilot_run(repo: impl AsRef<Path>, run_id: RunId) -> Result<Va
             "run_id": run_id,
             "status": "missing",
             "success": false,
-            "next_action": "rerun maco autopilot run for this run id"
+            "next_action": "rerun mars autopilot run for this run id"
         })),
-        ArtifactRunState::Active(_) => bail!(
+        ArtifactRunState::Active(..) => bail!(
             "autopilot run '{}' is active or unfinalized; collect requires a verified finalization marker",
             run_id.as_str()
         ),
@@ -2875,7 +2882,7 @@ fn safety_report(
         if !dirty_paths.is_empty() {
             gate_denials.push(GateDenial::from_apply_blocker(
                 run_id.as_str(),
-                "maco-autopilot",
+                "mars-autopilot",
                 GateCheckSource::PrimaryDrift,
                 ApplyBlocker::DirtyPrimary,
                 dirty_paths,
@@ -2893,7 +2900,7 @@ fn safety_report(
     if !sync_paths.is_empty() {
         gate_denials.push(GateDenial::from_claim_conflict(
             run_id.as_str(),
-            "maco-autopilot",
+            "mars-autopilot",
             sorted_paths(sync_paths),
         )?);
     }
@@ -2916,7 +2923,7 @@ fn safety_report(
     if !semantic_paths.is_empty() {
         gate_denials.push(GateDenial::from_claim_conflict(
             run_id.as_str(),
-            "maco-autopilot",
+            "mars-autopilot",
             sorted_paths(semantic_paths),
         )?);
     }
@@ -2931,7 +2938,7 @@ fn safety_report(
     if !live_paths.is_empty() {
         gate_denials.push(GateDenial::from_claim_conflict(
             run_id.as_str(),
-            "maco-autopilot",
+            "mars-autopilot",
             sorted_paths(live_paths),
         )?);
     }

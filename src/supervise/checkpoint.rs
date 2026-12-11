@@ -1744,7 +1744,7 @@ mod auditor_failure_probes {
         checkpoint.scheduler_closed(writer.resume_binding()?, budget.clone())?;
         let report: SupervisorFinalReport = serde_json::from_value(json!({
             "version": 1, "run_id": run_id, "role": "supervisor", "repo": ".",
-            "plan_file": "plan.json", "run_dir": ".maco/runs/fixture", "runtime": "fake",
+            "plan_file": "plan.json", "run_dir": ".mars/runs/fixture", "runtime": "fake",
             "publishable": false, "success": false, "accepted": false, "rejected": true,
             "status": "failed", "remaining_risk": "private", "next_safe_action": "private",
             "run_budget": budget,

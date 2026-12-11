@@ -256,7 +256,7 @@ fn qualification_mode(
         machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
             config: temp.path().join("unused-retention.json"),
             root_id: "runtime".into(),
-            owner: "maco-supervise".into(),
+            owner: "mars-supervise".into(),
             correction_correlation_id: run_id.as_str().into(),
         }),
     };
@@ -391,7 +391,7 @@ fn qualification_mode(
         run.codex_permissions = Some(crate::external_agent::CodexPermissionEvidence {
             codex_version: "0.162.0".into(),
             minimum_version: "0.138.0".into(),
-            permission_profile: "maco_external_codex".into(),
+            permission_profile: "mars_external_codex".into(),
             workspace_access: command.workspace_access,
             network_enabled: false,
             argv_digest: "fixture".into(),
@@ -481,7 +481,7 @@ fn qualification_mode(
                 incoming: VecDeque::from([
                     json!({"id":1,"result":{}}),
                     json!({"id":2,"result":{"thread":{"id":"thread"},"model":"gpt-6.1-sol","reasoningEffort":"high",
-                    "approvalPolicy":"never","approvalsReviewer":"user","activePermissionProfile":{"id":"maco_external_codex"},"cwd":command.cwd}}),
+                    "approvalPolicy":"never","approvalsReviewer":"user","activePermissionProfile":{"id":"mars_external_codex"},"cwd":command.cwd}}),
                     json!({"id":3,"result":{"turn":{"id":"turn","status":"inProgress"}}}),
                     json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn","status":"inProgress"}}}),
                     usage(limit / 2),
@@ -494,7 +494,7 @@ fn qualification_mode(
             };
             let turn = codex_app_server::AppServerTurn {
                 cwd: command.cwd.to_string_lossy().into_owned(),
-                permission_profile: "maco_external_codex".into(),
+                permission_profile: "mars_external_codex".into(),
                 approval_policy: codex_app_server::AppServerApprovalPolicy::OnRequest,
                 prompt: fs::read_to_string(&command.prompt).unwrap(),
                 model: command.model.clone(),

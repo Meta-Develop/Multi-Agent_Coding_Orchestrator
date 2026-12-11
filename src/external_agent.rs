@@ -4,7 +4,7 @@ use crate::account_authority::{
     ManagedCursorAccountSelectionEvidence, ManagedGeminiAccountSelectionEvidence,
     ManagedGrokAccountSelectionEvidence,
 };
-use crate::agent_lifecycle::{AgentLaunchMetadata, MACO_RUN_ID_ENV, MACO_TASK_ID_ENV};
+use crate::agent_lifecycle::{AgentLaunchMetadata, MARS_RUN_ID_ENV, MARS_TASK_ID_ENV};
 use crate::artifacts::state_auth::sha256_hex;
 use crate::gate_denial::{ExternalSideEffectState, GateDenial};
 use crate::llm::provider::Usage;
@@ -150,8 +150,8 @@ const CREDENTIAL_REDACTION: &[u8] = b"[REDACTED]";
 const CODEX_MINIMUM_VERSION: (u64, u64, u64) = (0, 138, 0);
 const CODEX_DUPLEX_AUDITED_VERSIONS: &[(u64, u64, u64)] = &[(0, 144, 4), (0, 162, 0), (0, 169, 1)];
 const TRUSTED_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
-const OUTER_SYSTEMD_POLICY_ID: &str = "maco_external_codex_outer_systemd_v1";
-const INNER_CODEX_POLICY_ID: &str = "maco_external_codex_inner_v1";
+const OUTER_SYSTEMD_POLICY_ID: &str = "mars_external_codex_outer_systemd_v1";
+const INNER_CODEX_POLICY_ID: &str = "mars_external_codex_inner_v1";
 #[cfg(target_os = "linux")]
 // Codex 0.162.0 adds .aws to the metadata masks beneath every writable root.
 // The journal carrier is read-only in the outer sandbox: every inner mount
@@ -159,7 +159,9 @@ const INNER_CODEX_POLICY_ID: &str = "maco_external_codex_inner_v1";
 pub(crate) const CODEX_WRITABLE_ROOT_PROTECTED_MOUNT_TARGETS: &[&str] =
     &[".git", ".agents", ".codex", ".aws"];
 const WORKTREE_DECLARED_ROOT_ID: &str = "worktree";
-const PERMANENT_CONTROL_ROOTS: &[&str] = &[".maco", ".maco-cache", ".codex"];
+const PERMANENT_CONTROL_ROOTS: &[&str] = &[".mars", ".mars-cache", ".codex"];
+// Upgraded workspaces can still contain these permanently protected controls.
+const RETAINED_PERMANENT_CONTROL_ROOTS: &[&str] = &[".maco", ".maco-cache"];
 const POLICY_CONTROL_ROOTS: &[&str] = &[".agents"];
 const POLICY_CONTROL_FILES: &[&str] = &[
     ".gitignore",
@@ -358,14 +360,14 @@ pub struct ExternalAgentCommand {
     /// Optional reasoning effort for the primary Codex process.
     pub reasoning_effort: Option<String>,
     /// Optional lifecycle identity for the long-running provider process. `registry_repo` is the
-    /// supervisor repository whose `.maco/agents` state operators inspect, which can differ from
+    /// supervisor repository whose `.mars/agents` state operators inspect, which can differ from
     /// `cwd` when the provider runs inside a linked assignment worktree.
     pub agent_lifecycle: Option<ExternalAgentLifecycleIdentity>,
     /// Exact normalized workspace-relative exceptions to the default read-only policy controls.
-    /// Linked-worktree Git metadata and MACO/Codex runtime roots are never writable exceptions.
+    /// Linked-worktree Git metadata and MARS/Codex runtime roots are never writable exceptions.
     pub worktree_control_exceptions: Vec<PathBuf>,
     /// Bounded, typed environment capabilities that must be verified before the target is
-    /// released. Every executable variant maps to a MACO-owned fixed version probe; assignments
+    /// released. Every executable variant maps to a MARS-owned fixed version probe; assignments
     /// cannot provide commands or arguments.
     pub environment_requirements: Vec<EnvironmentRequirement>,
     /// Explicit binding for recoverable cleanup of the private machine-global output staging
@@ -375,7 +377,7 @@ pub struct ExternalAgentCommand {
     /// Isolated child worktree vs primary checkout. Default constructors use a
     /// managed child worktree; primary-target launch stays fail-closed.
     pub writable_launch_target: WritableLaunchTarget,
-    /// Opaque supervisor-selected launch identity. Only the MACO assignment binder can create
+    /// Opaque supervisor-selected launch identity. Only the MARS assignment binder can create
     /// this evidence; writable Grok admission rechecks it against the live command so a later
     /// model, effort, executable, cwd, invocation, or adapter-config change fails closed.
     writable_runtime_selection: Option<WritableRuntimeSelectionEvidence>,
@@ -384,7 +386,7 @@ pub struct ExternalAgentCommand {
     /// Parent-private reservation identity and exact Claude launch snapshot. This exists even
     /// when the ledger has no hard-token ceiling and therefore issues no live token grant.
     claude_reservation_binding: Option<BoundClaudeReservationBinding>,
-    /// Opaque MACO-owned proof that the selected command, held claims, disposable worktree, and
+    /// Opaque MARS-owned proof that the selected command, held claims, disposable worktree, and
     /// verified native confinement were authenticated together immediately before launch.
     worktree_writable_confinement: Option<WorktreeWritableConfinementProof>,
     /// Assignment-child / parent-auditor / Inbox-independent-auditor / consult /
@@ -401,7 +403,7 @@ pub struct ExternalAgentCommand {
     /// Ephemeral assignment messaging IPC capability for this launch only. Never serialized into
     /// task artifacts or argv.
     assignment_messaging_launch: Option<AssignmentMessagingLaunch>,
-    /// Pinned headless CAM authority socket for nested MACO supervise/agent launches only.
+    /// Pinned headless CAM authority socket for nested MARS supervise/agent launches only.
     cam_authority_socket_pin: Option<String>,
     /// Explicit initialized Codex selection, including a missing-selection refusal.
     codex_run_account_binding: Option<CodexRunAccountBinding>,
@@ -657,7 +659,7 @@ impl std::fmt::Debug for SelectedMergeCompletionBinding {
 enum CodexManagedReadonlyRoute {
     #[default]
     Off,
-    /// Initial parent: dynamic `maco_worker_request` tool forwarded to the sealed inbox.
+    /// Initial parent: dynamic `mars_worker_request` tool forwarded to the sealed inbox.
     InitialWorkerRequests,
     /// Continuation: same read-only app-server, no dynamic tool and no fresh inbox.
     Continuation,
@@ -791,7 +793,7 @@ impl BoundWorkerJournalAppend {
             || external_program_identity(&self.helper_path)? != self.helper_identity
             || worker_journal_appender_sha256(&self.helper_file)? != self.helper_sha256
         {
-            bail!("current MACO journal appender executable bytes or identity changed");
+            bail!("current MARS journal appender executable bytes or identity changed");
         }
         let held = exact_writable_artifact_identity(&self.journal.held_file.metadata()?)?;
         let path = exact_writable_artifact_identity(&fs::symlink_metadata(&self.journal.path)?)?;
@@ -1054,7 +1056,7 @@ mod grok_worker_journal_binding_tests {
         let journal = &controls.exact_writable_artifact_files[0];
         Ok(Some(SideEffectConfinementProfile::ExternalGrok(
             ExternalGrokProfile::read_write(&spec.cwd)
-                .with_hidden_root(spec.cwd.join(".maco"))
+                .with_hidden_root(spec.cwd.join(".mars"))
                 .with_visible_read_only_file(&spec.prompt)
                 .with_visible_read_only_file(spec.output_schema.as_ref().unwrap())
                 .with_visible_read_only_root(journal.path.parent().unwrap())
@@ -1081,7 +1083,7 @@ mod grok_worker_journal_binding_tests {
             1,
             "parent",
             &spec.cwd,
-            "maco/parent",
+            "mars/parent",
             "parent",
             41,
             &[PathBuf::from("src")],
@@ -1499,17 +1501,17 @@ mod grok_worker_journal_binding_tests {
 #[cfg(target_os = "linux")]
 fn worker_journal_appender_sha256(file: &fs::File) -> Result<String> {
     use std::os::unix::fs::FileExt;
-    // The only production input is the kernel-selected running MACO image,
+    // The only production input is the kernel-selected running MARS image,
     // never a caller-selected file. This one-shot read uses temporary memory
     // proportional to its exact bytes; it is not a streaming digest.
     let length = file.metadata()?.len();
     if length == 0 {
-        bail!("current MACO journal appender image is empty");
+        bail!("current MARS journal appender image is empty");
     }
     let mut bytes = vec![0_u8; usize::try_from(length)?];
     file.read_exact_at(&mut bytes, 0)?;
     if !bytes.starts_with(b"\x7fELF") {
-        bail!("current MACO journal appender must be the running native executable");
+        bail!("current MARS journal appender must be the running native executable");
     }
     Ok(sha256_hex(&bytes))
 }
@@ -1622,8 +1624,8 @@ fn bind_worker_journal_append_operation(
         }
         None
     };
-    let helper_path = env::current_exe().context("current MACO executable is unavailable")?;
-    let helper_path = normalized_absolute_path(&helper_path, "current MACO journal appender")?;
+    let helper_path = env::current_exe().context("current MARS executable is unavailable")?;
+    let helper_path = normalized_absolute_path(&helper_path, "current MARS journal appender")?;
     // Read only the kernel-selected running image, never a caller-supplied program.
     let helper_file = fs::File::open("/proc/self/exe")?;
     let helper_identity = external_program_identity(&helper_path)?;
@@ -1679,12 +1681,12 @@ fn bind_worker_journal_append_operation(
         ""
     };
     let appendix = format!(
-        "\n\nParent-bound Worker journal append operation:\n- Exact argv prefix (JSON array, not a shell command): {prefix}\n- Current MACO executable SHA-256: {}\n{examples}- Start EVERY attempt, including a correction/relaunch, with the copyable observation call BEFORE inspection, editing, or validation. Observe any pending prior-attempt delta without reapplying edits; use this attempt's bound prefix.\n- Invoke this exact executable/prefix; append --cwd <assigned-worktree> --auto-timestamps, then -- and original shell argv. The wrapper records real UTC start/end timestamps itself; do not invent timestamps or run date. This wrapper EXECUTES shell argv once and observes content changes; do not execute argv separately. --changed-path is optional: omit it and let the wrapper derive changed paths. Read-only validation must omit --changed-path; files already dirty from an earlier edit are not changes made by this command.\n- Native apply_patch/Edit workflow: invoke the prefix with --cwd <assigned-worktree> --auto-timestamps --observe-changes -- true BEFORE the first edit to establish a baseline; invoke the native tool; immediately invoke that observation command again; the wrapper records observation time. Do not run another action between the edit and its observation. Alternatively record the full native argv/payload after -- in observation mode; it is never executed.\n{observation_recovery}- Use argument passing, never hand-escaped JSON/printf/echo. No PATH, identity discovery, replacement, truncation, or alternative appender. {failure_rule} Do not recursively journal this wrapper. Its arguments confer no launch, claim, or evidence authority.\n",
+        "\n\nParent-bound Worker journal append operation:\n- Exact argv prefix (JSON array, not a shell command): {prefix}\n- Current MARS executable SHA-256: {}\n{examples}- Start EVERY attempt, including a correction/relaunch, with the copyable observation call BEFORE inspection, editing, or validation. Observe any pending prior-attempt delta without reapplying edits; use this attempt's bound prefix.\n- Invoke this exact executable/prefix; append --cwd <assigned-worktree> --auto-timestamps, then -- and original shell argv. The wrapper records real UTC start/end timestamps itself; do not invent timestamps or run date. This wrapper EXECUTES shell argv once and observes content changes; do not execute argv separately. --changed-path is optional: omit it and let the wrapper derive changed paths. Read-only validation must omit --changed-path; files already dirty from an earlier edit are not changes made by this command.\n- Native apply_patch/Edit workflow: invoke the prefix with --cwd <assigned-worktree> --auto-timestamps --observe-changes -- true BEFORE the first edit to establish a baseline; invoke the native tool; immediately invoke that observation command again; the wrapper records observation time. Do not run another action between the edit and its observation. Alternatively record the full native argv/payload after -- in observation mode; it is never executed.\n{observation_recovery}- Use argument passing, never hand-escaped JSON/printf/echo. No PATH, identity discovery, replacement, truncation, or alternative appender. {failure_rule} Do not recursively journal this wrapper. Its arguments confer no launch, claim, or evidence authority.\n",
         binding.helper_sha256,
     );
     let appendix = if vibe {
         format!(
-            "\n\nParent-bound automatic Vibe Worker journal:\n- Bash is automatically executed once through the held MACO appender (SHA-256 {}). Use plain bash, never manually invoke journal-append or native write/edit. read_file may be used for reads.\n- The configured shell binds the exact existing journal device/inode and canonical assigned cwd; commands_run must preserve the journal's exact inner argv and cwd. The inner shell is /bin/bash -c with the complete original script as one argument.\n- Run bash calls serially and retain failed commands and exact observed stdout/stderr. Journal errors are visible failures: stop without repair, reconstruction, or retry. Never replace the precreated journal or change control files.\n",
+            "\n\nParent-bound automatic Vibe Worker journal:\n- Bash is automatically executed once through the held MARS appender (SHA-256 {}). Use plain bash, never manually invoke journal-append or native write/edit. read_file may be used for reads.\n- The configured shell binds the exact existing journal device/inode and canonical assigned cwd; commands_run must preserve the journal's exact inner argv and cwd. The inner shell is /bin/bash -c with the complete original script as one argument.\n- Run bash calls serially and retain failed commands and exact observed stdout/stderr. Journal errors are visible failures: stop without repair, reconstruction, or retry. Never replace the precreated journal or change control files.\n",
             binding.helper_sha256,
         )
     } else {
@@ -1728,7 +1730,7 @@ fn bind_worker_journal_append_operation(
             )
         }
         Some(SideEffectConfinementProfile::ExternalGrok(grok_profile)) if grok => {
-            // Required MACO outer containment stays unchanged. Only this exact
+            // Required MARS outer containment stays unchanged. Only this exact
             // running image is exposed; no sibling executable or directory grant.
             SideEffectConfinementProfile::ExternalGrok(
                 grok_profile
@@ -2196,7 +2198,7 @@ mod worker_journal_append_binding_tests {
     pub(super) fn profile(spec: &ExternalAgentCommand) -> Option<SideEffectConfinementProfile> {
         Some(SideEffectConfinementProfile::ExternalCodex(
             ExternalCodexProfile::read_write(&spec.cwd)
-                .with_hidden_root(spec.cwd.join(".maco"))
+                .with_hidden_root(spec.cwd.join(".mars"))
                 .with_visible_read_only_file(spec.cwd.join(".gitignore")),
         ))
     }
@@ -2518,7 +2520,7 @@ mod worker_journal_append_binding_tests {
             .iter()
             .position(|argument| argument == &permissions)
             .unwrap();
-        argv[rule] = OsString::from("permissions.maco_external_codex.filesystem={}");
+        argv[rule] = OsString::from("permissions.mars_external_codex.filesystem={}");
         assert!(bind_worker_journal_append_operation(
             &spec,
             &controls,
@@ -2668,18 +2670,18 @@ const ASSIGNMENT_MESSAGING_PROTOCOL_PROMPT_APPENDIX: &str = r#"
 
 ## Assignment messaging (loopback IPC)
 
-This launch exposes private environment variables MACO_MESSAGE_ENDPOINT and MACO_MESSAGE_TOKEN.
-Connect to MACO_MESSAGE_ENDPOINT on loopback only. Send exactly one NDJSON request line per TCP
+This launch exposes private environment variables MARS_MESSAGE_ENDPOINT and MARS_MESSAGE_TOKEN.
+Connect to MARS_MESSAGE_ENDPOINT on loopback only. Send exactly one NDJSON request line per TCP
 connection, then read exactly one NDJSON response line.
 
 Request shape:
-{"bearer":"<value from MACO_MESSAGE_TOKEN>","request":{"operation":"<name>", ...}}
+{"bearer":"<value from MARS_MESSAGE_TOKEN>","request":{"operation":"<name>", ...}}
 
 Response shape:
 {"ok":true,"result":<value>} or {"ok":false,"error":"<message>"}
 
 The inner `request` object must not include run_id, task_id, artifact paths, sender identity, or
-any attempt to override MACO_MESSAGE_TOKEN or MACO_MESSAGE_ENDPOINT. Supported operations:
+any attempt to override MARS_MESSAGE_TOKEN or MARS_MESSAGE_ENDPOINT. Supported operations:
 send_direct (recipient_id, payload), create_channel (channel_id, members, publishers),
 publish_channel (channel_id, payload), receive_next, receive_next_from_channel (channel_id),
 acknowledge (message_id). Delivery is at-least-once until acknowledge succeeds; duplicates may
@@ -2712,7 +2714,7 @@ const MANAGED_WORKER_REQUEST_TOOL_APPENDIX: &str = r#"
 
 ## Managed worker requests (parent dynamic tool)
 
-Verifier acceptance for this appendix is only the exact managed initial parent mode: Codex supervisor, read-only workspace, managed child worktree, native delegation disabled, verified execution, lifecycle role child_orchestrator, and the sealed parent inbox endpoint held by the supervisor. Invoke the dynamic tool named maco_worker_request. Yield only requests that this tool acknowledges. Do not use a shell, socket, or network connection.
+Verifier acceptance for this appendix is only the exact managed initial parent mode: Codex supervisor, read-only workspace, managed child worktree, native delegation disabled, verified execution, lifecycle role child_orchestrator, and the sealed parent inbox endpoint held by the supervisor. Invoke the dynamic tool named mars_worker_request. Yield only requests that this tool acknowledges. Do not use a shell, socket, or network connection.
 
 Tool arguments contain operation and the fields for that operation. Do not include run_id, task_id, a bearer token, an endpoint, or any path.
 - operation submit_worker_request requires request_id and worker_id
@@ -3735,6 +3737,7 @@ fn validate_sandbox_denial_path(
     if path == Path::new(".git")
         || PERMANENT_CONTROL_ROOTS
             .iter()
+            .chain(RETAINED_PERMANENT_CONTROL_ROOTS)
             .any(|root| path.starts_with(root))
     {
         return Ok(SandboxDenialRetryability::NotRetryable);
@@ -4402,7 +4405,7 @@ impl ExternalAgentCommand {
         })
     }
 
-    /// Concrete capabilities used by the supervisor while creating MACO-owned confinement
+    /// Concrete capabilities used by the supervisor while creating MARS-owned confinement
     /// evidence. Static capabilities remain authoritative for every other runtime.
     pub(crate) fn selected_writable_capabilities(
         &self,
@@ -4529,7 +4532,7 @@ impl ExternalAgentCommand {
     }
 
     /// Concrete capabilities used at the external process boundary. Writable Grok must carry the
-    /// exact MACO-owned proof produced after worktree and claim reauthentication.
+    /// exact MARS-owned proof produced after worktree and claim reauthentication.
     fn verified_writable_capabilities(
         &self,
         runtime: RuntimeId,
@@ -4563,13 +4566,13 @@ impl ExternalAgentCommand {
         })?;
         let proof = self.worktree_writable_confinement.as_ref().with_context(|| {
             if runtime == RuntimeId::ClaudeCode {
-                format!("{WRITABLE_CLAUDE_CONFINEMENT_PROOF_MISSING}: writable Claude has no MACO-owned managed-worktree confinement proof")
+                format!("{WRITABLE_CLAUDE_CONFINEMENT_PROOF_MISSING}: writable Claude has no MARS-owned managed-worktree confinement proof")
             } else if gemini {
-                format!("{WRITABLE_GEMINI_CONFINEMENT_PROOF_MISSING}: writable Gemini has no MACO-owned managed-worktree confinement proof")
+                format!("{WRITABLE_GEMINI_CONFINEMENT_PROOF_MISSING}: writable Gemini has no MARS-owned managed-worktree confinement proof")
             } else if vibe {
-                format!("{WRITABLE_VIBE_CONFINEMENT_PROOF_MISSING}: writable Vibe has no MACO-owned managed-worktree confinement proof")
+                format!("{WRITABLE_VIBE_CONFINEMENT_PROOF_MISSING}: writable Vibe has no MARS-owned managed-worktree confinement proof")
             } else {
-                format!("{WRITABLE_GROK_CONFINEMENT_PROOF_MISSING}: writable Grok has no MACO-owned managed-worktree confinement proof")
+                format!("{WRITABLE_GROK_CONFINEMENT_PROOF_MISSING}: writable Grok has no MARS-owned managed-worktree confinement proof")
             }
         })?;
         let bind_assignment_process_launch = matches!(
@@ -6183,7 +6186,7 @@ struct ExternalAgentRunMetadata {
     environment_preflight_quiescence_verified: bool,
     sandbox_denials: Vec<SandboxDenialEvidence>,
     gate_denials: Vec<GateDenial>,
-    /// Operator-appended trusted tool directories applied to PATH (MACO_WORKER_PATH_APPEND, #989).
+    /// Operator-appended trusted tool directories applied to PATH (MARS_WORKER_PATH_APPEND, #989).
     worker_path_append: Vec<String>,
     machine_global_bypasses: Vec<MachineGlobalBypassAttribution>,
     machine_global_retention_operation_id: Option<RetentionOperationId>,
@@ -6575,7 +6578,7 @@ mod grok_native_custody_tests {
             3,
             owner,
             workspace,
-            "maco/parent",
+            "mars/parent",
             owner,
             41,
             &[PathBuf::from("src")],
@@ -7083,7 +7086,7 @@ mod grok_native_custody_tests {
                 }
                 "socket" => {
                     changed = changed
-                        .with_cam_authority_socket_pin(Some("/tmp/maco-authority.sock".into()))
+                        .with_cam_authority_socket_pin(Some("/tmp/mars-authority.sock".into()))
                 }
                 "prompt" => changed.prompt = "/private/other-prompt.md".into(),
                 "output" => changed.output_last_message = "/private/other-report.json".into(),
@@ -7127,7 +7130,7 @@ mod grok_native_custody_tests {
                     1,
                     owner,
                     Path::new("/managed/parent"),
-                    "maco/parent",
+                    "mars/parent",
                     owner,
                     1,
                     &[PathBuf::from("src")],
@@ -8797,7 +8800,7 @@ fn run_external_agent_runtime_inner(
     #[cfg(target_os = "linux")]
     let claude_relay_directory = if claude_session.is_some() {
         match tempfile::Builder::new()
-            .prefix("maco-claude-parent-relay-")
+            .prefix("mars-claude-parent-relay-")
             .tempdir()
         {
             Ok(directory) => Some(directory),
@@ -9117,7 +9120,7 @@ fn run_external_agent_runtime_inner(
                 &mut report,
                 EnvironmentFailureCategory::ProbeFailed,
                 None,
-                format!("MACO_WORKER_PATH_APPEND refused: {error:#}"),
+                format!("MARS_WORKER_PATH_APPEND refused: {error:#}"),
             );
             return report;
         }
@@ -9211,7 +9214,7 @@ fn run_external_agent_runtime_inner(
             .as_ref()
             .expect("Cursor install bound before account projection");
         external_environment.insert(
-            "MACO_CURSOR_PINNED_ROOT".to_string(),
+            "MARS_CURSOR_PINNED_ROOT".to_string(),
             install.root().to_string_lossy().into_owned(),
         );
         let deadline =
@@ -9229,13 +9232,13 @@ fn run_external_agent_runtime_inner(
                 }
             };
         external_environment.insert(
-            "MACO_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS".to_string(),
+            "MARS_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS".to_string(),
             deadline.to_string(),
         );
     }
     if let Some(metadata) = &agent_lifecycle {
-        external_environment.insert(MACO_RUN_ID_ENV.to_string(), metadata.run_id().to_string());
-        external_environment.insert(MACO_TASK_ID_ENV.to_string(), metadata.task_id().to_string());
+        external_environment.insert(MARS_RUN_ID_ENV.to_string(), metadata.run_id().to_string());
+        external_environment.insert(MARS_TASK_ID_ENV.to_string(), metadata.task_id().to_string());
     }
     if let Some(git) = &target_controls.managed_git {
         let git_environment = match managed_git_environment_for_controls(git, &target_controls) {
@@ -10187,7 +10190,7 @@ fn run_external_agent_runtime_inner(
         tracing::info!(
             inner_sandbox = grok_progress::launch_policy_evidence(&target_spec),
             worker = ?target_spec.agent_lifecycle.as_ref().map(|identity| &identity.task_id),
-            "Grok launch uses required MACO outer containment"
+            "Grok launch uses required MARS outer containment"
         );
     }
     let grok_headless_schema = match grok_output::bind_schema(&target_spec, &argv) {
@@ -10882,7 +10885,7 @@ fn run_external_agent_runtime_inner(
                     tracing::info!(
                         inner_sandbox = grok_progress::launch_policy_evidence(&target_spec),
                         worker = ?target_spec.agent_lifecycle.as_ref().map(|identity| &identity.task_id),
-                        "Grok launch uses required MACO outer containment"
+                        "Grok launch uses required MARS outer containment"
                     );
                 }
                 report.stdout.target_launch_attempted = true;
@@ -11866,7 +11869,7 @@ fn run_read_only_terminal_app_server_process_with_auth(
 ) -> Result<InteractiveProcessOutput<codex_app_server::AppServerOutcome>, ProcessRunError> {
     let turn = codex_app_server::AppServerTurn {
         cwd: spec.cwd.to_string_lossy().into_owned(),
-        permission_profile: "maco_external_codex".to_string(),
+        permission_profile: "mars_external_codex".to_string(),
         approval_policy: codex_app_server::AppServerApprovalPolicy::OnRequest,
         prompt,
         model: spec.model.clone(),
@@ -11977,7 +11980,7 @@ fn run_managed_worker_app_server_process_with_auth(
 ) -> Result<InteractiveProcessOutput<codex_app_server::AppServerOutcome>, ProcessRunError> {
     let turn = codex_app_server::AppServerTurn {
         cwd: spec.cwd.to_string_lossy().into_owned(),
-        permission_profile: "maco_external_codex".to_string(),
+        permission_profile: "mars_external_codex".to_string(),
         approval_policy: codex_app_server::AppServerApprovalPolicy::Never,
         prompt,
         model: spec.model.clone(),
@@ -12077,7 +12080,7 @@ fn run_duplex_app_server_process_with_auth(
     };
     let turn = codex_app_server::AppServerTurn {
         cwd: spec.cwd.to_string_lossy().into_owned(),
-        permission_profile: "maco_external_codex".to_string(),
+        permission_profile: "mars_external_codex".to_string(),
         approval_policy: codex_app_server::AppServerApprovalPolicy::OnRequest,
         prompt,
         model: spec.model.clone(),
@@ -13403,7 +13406,7 @@ impl ExternalOutputStaging {
         let root_reservation = store
             .reserve_random_direct_child_directory(
                 &binding.root_id,
-                OsStr::new("maco-external-output-"),
+                OsStr::new("mars-external-output-"),
             )
             .context("failed to reserve output staging under the reviewed machine-global root")?;
         let root_path = root_reservation.path().to_path_buf();
@@ -13461,7 +13464,7 @@ impl ExternalOutputStaging {
         for _ in 0..16 {
             let sequence = OUTPUT_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let candidate = runtime_root.join(format!(
-                ".maco-external-output-{}-{sequence}",
+                ".mars-external-output-{}-{sequence}",
                 std::process::id()
             ));
             let mut builder = fs::DirBuilder::new();
@@ -13507,7 +13510,7 @@ impl ExternalOutputStaging {
             }),
             Err(error) => {
                 tracing::warn!(
-                    actor = "maco-external-agent",
+                    actor = "mars-external-agent",
                     operation = "delete_empty_output_staging_setup_rollback",
                     process_attribution = "not_process_observable",
                     reason = "output reservation creation failed before staging accepted data",
@@ -13705,7 +13708,7 @@ impl ExternalOutputStaging {
         self.root.verify_path_identity()?;
         let Some(binding) = self.machine_global_retention.as_ref() else {
             let attribution = MachineGlobalBypassAttribution {
-                actor: "maco-external-agent".to_string(),
+                actor: "mars-external-agent".to_string(),
                 operation: "delete_private_output_staging".to_string(),
                 process_attribution: "not_process_observable".to_string(),
                 reason: "no explicit machine-global config/root binding was supplied".to_string(),
@@ -13797,7 +13800,7 @@ impl Drop for ExternalOutputStaging {
         if self.machine_global_retention.is_some() {
             if self.reservation.is_some() {
                 tracing::warn!(
-                    actor = "maco-external-agent",
+                    actor = "mars-external-agent",
                     operation = "preserve_private_output_staging",
                     process_attribution = "not_process_observable",
                     denied_or_incomplete = true,
@@ -13807,7 +13810,7 @@ impl Drop for ExternalOutputStaging {
             return;
         }
         tracing::warn!(
-            actor = "maco-external-agent",
+            actor = "mars-external-agent",
             operation = "delete_private_output_staging",
             process_attribution = "not_process_observable",
             "machine-global cleanup bypass in unbound output-staging Drop"

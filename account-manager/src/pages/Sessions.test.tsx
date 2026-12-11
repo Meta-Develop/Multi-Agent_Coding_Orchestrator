@@ -31,7 +31,7 @@ const run: SessionRun = {
   state: 'running',
   terminal: false,
   submission_exit_code: 0,
-  maco: { available: false, command_exit_code: 1 },
+  mars: { available: false, command_exit_code: 1 },
 }
 const capabilities = {
   start: true,
@@ -56,7 +56,7 @@ function mount() {
 const ROUTE = { handle: 'fixture-ssh-route' }
 const discovery = {
   routes: [
-    { route: ROUTE, label: 'Remote SSH · maco-workbench' },
+    { route: ROUTE, label: 'Remote SSH · mars-workbench' },
     { route: { handle: 'fixture-wsl-route' }, label: 'Local WSL · Test Guest' },
   ],
   selected: null,
@@ -88,7 +88,7 @@ function mockTransport(
 async function ready() {
   if (!screen.queryByText('Operator task or scoped issue')) {
     const user = userEvent.setup()
-    await screen.findByRole('option', { name: 'Remote SSH · maco-workbench' })
+    await screen.findByRole('option', { name: 'Remote SSH · mars-workbench' })
     await user.selectOptions(
       screen.getByRole('combobox', { name: 'Session route' }),
       ROUTE.handle,
@@ -122,7 +122,7 @@ describe('Sessions operator workflow', () => {
     )
     expect(requests()).toEqual([])
     expect(
-      localStorage.getItem('maco.workbench.v1.template-preference'),
+      localStorage.getItem('mars.workbench.v1.template-preference'),
     ).not.toMatch(/task|route|account|path/)
     await ready()
     expect(requests().some((request) => request.command === 'start')).toBe(
@@ -187,7 +187,7 @@ describe('Sessions operator workflow', () => {
       issue: { owner: 'Example', repo: 'Project', number: 42 },
     })
     expect(screen.getByText(/Pinned logical run:/)).toHaveTextContent(ID)
-    expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(ID)
+    expect(localStorage.getItem('mars.sessions.v1.selected')).toBe(ID)
     expect(screen.getByLabelText('Reusable template')).toBeDisabled()
     await user.click(
       screen.getByRole('button', { name: 'Reconnect pending start' }),
@@ -200,13 +200,13 @@ describe('Sessions operator workflow', () => {
   })
 
   it('opens the exact offered run instead of a different remembered run, and waits for connection', async () => {
-    localStorage.setItem('maco.sessions.v1.selected', OTHER)
+    localStorage.setItem('mars.sessions.v1.selected', OTHER)
     render(
       <MemoryRouter initialEntries={[`/sessions?run=${ID}`]}>
         <Sessions />
       </MemoryRouter>,
     )
-    await screen.findByRole('option', { name: 'Remote SSH · maco-workbench' })
+    await screen.findByRole('option', { name: 'Remote SSH · mars-workbench' })
     expect(screen.getByText(/Pinned logical run:/)).toHaveTextContent(ID)
     expect(requests()).toEqual([])
     const user = userEvent.setup()
@@ -239,7 +239,7 @@ describe('Sessions operator workflow', () => {
       ],
     ])
     expect(requests()).not.toContainEqual({ command: 'status', run_id: OTHER })
-    expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(ID)
+    expect(localStorage.getItem('mars.sessions.v1.selected')).toBe(ID)
   })
 
   it('only discovers on mount, including a remembered WSL route, and sends only its handle after explicit connection', async () => {
@@ -357,7 +357,7 @@ describe('Sessions operator workflow', () => {
   })
 
   it('keeps a verified route usable when a saved run belongs to another state domain', async () => {
-    localStorage.setItem('maco.sessions.v1.selected', ID)
+    localStorage.setItem('mars.sessions.v1.selected', ID)
     mockTransport(async (_name, args) => {
       const request = (args as { request: SessionRequest }).request
       if (request.command === 'status')
@@ -390,7 +390,7 @@ describe('Sessions operator workflow', () => {
       return reply([run])
     })
     mount()
-    await screen.findByRole('option', { name: 'Remote SSH · maco-workbench' })
+    await screen.findByRole('option', { name: 'Remote SSH · mars-workbench' })
     await user.selectOptions(
       screen.getByRole('combobox', { name: 'Session route' }),
       ROUTE.handle,
@@ -517,10 +517,10 @@ describe('Sessions operator workflow', () => {
     )
     await user.click(screen.getByRole('button', { name: 'Start session' }))
     await screen.findByRole('alert')
-    const saved = localStorage.getItem('maco.sessions.v1.pending')
+    const saved = localStorage.getItem('mars.sessions.v1.pending')
     expect(JSON.parse(saved!).binding).toEqual(BINDING)
     expect(screen.getByText(/Original route:/)).toHaveTextContent(
-      'Remote SSH · maco-workbench',
+      'Remote SSH · mars-workbench',
     )
     await user.selectOptions(
       screen.getByRole('combobox', { name: 'Session route' }),
@@ -552,7 +552,7 @@ describe('Sessions operator workflow', () => {
       screen.getByText(/This connection does not match the pending request/),
     ).toBeVisible()
     expect(requests().filter((r) => r.command === 'start')).toHaveLength(1)
-    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(saved)
+    expect(localStorage.getItem('mars.sessions.v1.pending')).toBe(saved)
   })
 
   it('fails closed for a legacy unbound pending start without replacing its saved payload', async () => {
@@ -561,7 +561,7 @@ describe('Sessions operator workflow', () => {
       request_id: 'legacy',
       task: 'May already exist',
     })
-    localStorage.setItem('maco.sessions.v1.pending', legacy)
+    localStorage.setItem('mars.sessions.v1.pending', legacy)
     mount()
     await ready()
     expect(screen.getByRole('alert')).toHaveTextContent(
@@ -571,7 +571,7 @@ describe('Sessions operator workflow', () => {
     expect(
       screen.queryByRole('button', { name: 'Reconnect pending start' }),
     ).not.toBeInTheDocument()
-    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(legacy)
+    expect(localStorage.getItem('mars.sessions.v1.pending')).toBe(legacy)
     expect(requests().some((r) => r.command === 'start')).toBe(false)
   })
 
@@ -585,7 +585,7 @@ describe('Sessions operator workflow', () => {
     'invalidates cancellation confirmation on a %s refresh',
     async (change) => {
       const user = userEvent.setup()
-      localStorage.setItem('maco.sessions.v1.selected', ID)
+      localStorage.setItem('mars.sessions.v1.selected', ID)
       let refresh = false
       mockTransport(async () => {
         if (refresh && change === 'connection')
@@ -794,7 +794,7 @@ describe('Sessions operator workflow', () => {
 
   it('reopens the saved run, refreshes status, and confirms cancellation before IPC', async () => {
     const user = userEvent.setup()
-    localStorage.setItem('maco.sessions.v1.selected', ID)
+    localStorage.setItem('mars.sessions.v1.selected', ID)
     mockTransport(async (_name, args) => {
       const request = (args as { request: SessionRequest }).request
       return reply([
@@ -854,7 +854,7 @@ describe('Sessions operator workflow', () => {
   })
 
   it('shows actual failed service facts even when the source report says success', async () => {
-    localStorage.setItem('maco.sessions.v1.selected', ID)
+    localStorage.setItem('mars.sessions.v1.selected', ID)
     mockTransport(async () =>
       reply([
         {
@@ -865,7 +865,7 @@ describe('Sessions operator workflow', () => {
           exec_main_code: '1',
           exec_main_status: '2',
           started_at: '2026-11-30T01:00:00Z',
-          maco: {
+          mars: {
             available: true,
             lifecycle: 'finalized',
             source_report_success: true,
@@ -919,7 +919,7 @@ describe('Sessions operator workflow', () => {
       return reply()
     })
     mount()
-    await screen.findByRole('option', { name: 'Remote SSH · maco-workbench' })
+    await screen.findByRole('option', { name: 'Remote SSH · mars-workbench' })
     await user.selectOptions(
       screen.getByRole('combobox', { name: 'Session route' }),
       ROUTE.handle,
@@ -960,7 +960,7 @@ describe('Sessions operator workflow', () => {
   })
 
   it('refuses new starts if saved recovery data is corrupted', async () => {
-    localStorage.setItem('maco.sessions.v1.pending', '{broken')
+    localStorage.setItem('mars.sessions.v1.pending', '{broken')
     mount()
     await ready()
     expect(screen.getByRole('alert')).toHaveTextContent(
@@ -998,7 +998,7 @@ describe('session boundary and outcomes', () => {
       runOutcome({
         ...run,
         state: 'unknown',
-        maco: { available: true, source_report_success: true },
+        mars: { available: true, source_report_success: true },
       }),
     ).toMatch(/^Outcome unknown/)
     expect(

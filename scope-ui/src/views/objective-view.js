@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  var objective = globalThis.MacoScope && globalThis.MacoScope.objective;
+  var objective = globalThis.MarsScope && globalThis.MarsScope.objective;
   if (!objective) return;
 
   var root = document.getElementById("objectiveView");
@@ -292,7 +292,7 @@
   writeProfile(state.profile);
   renderPreview();
 
-  globalThis.MacoScope.objectiveView = {
+  globalThis.MarsScope.objectiveView = {
     adoptDocument: adoptDocument,
     renderPreview: renderPreview,
     demoDocument: demoDocument,

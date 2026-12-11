@@ -57,7 +57,7 @@ impl Execution {
     }
     fn label(&self) -> String {
         match &self.identity {
-            Identity::Ssh => "Remote SSH · maco-workbench".into(),
+            Identity::Ssh => "Remote SSH · mars-workbench".into(),
             Identity::Wsl { distribution } => format!("Local WSL · {distribution}"),
         }
     }
@@ -405,7 +405,7 @@ else:
     assert r['request_id']==r['observation_id']== 'ci-'+'1'*64
     with open({dispatches:?}, 'a') as f: f.write(r['request_id']+'\n')
     body['result']={{'project_path':r['project_path'],'observation_id':r['observation_id'],'state':'submitted_unconfirmed',
-        'run':{{'run_id':'wb-'+'2'*32,'kind':'task','attempt':1,'state':'running','terminal':False,'maco':{{'available':False}}}}}}
+        'run':{{'run_id':'wb-'+'2'*32,'kind':'task','attempt':1,'state':'running','terminal':False,'mars':{{'available':False}}}}}}
 print(json.dumps(body))
 "#, marker = marker, identity = identity, dispatches = dispatches)).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -514,7 +514,7 @@ print(json.dumps(body))
         let service = format!("s-{}", "a".repeat(64));
         let body = serde_json::json!({"version":1,"ok":true,"service_id":service,"capabilities":{},
             "result":{"run_id":id,"kind":"task","attempt":1,"state":"running","terminal":false,
-                "maco":{"available":false}, "persistence":{"saved":false,"stage":"enrichment","error":"disk_full","execution_saved":true}}});
+                "mars":{"available":false}, "persistence":{"saved":false,"stage":"enrichment","error":"disk_full","execution_saved":true}}});
         std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys\nr=json.load(sys.stdin)\nopen({:?},'a').write(json.dumps(r)+'\\n')\nbody=json.loads({:?})\nif r['command']=='list': body['result']={{'runs':[],'next_after':None}}\nelse: assert r['expected_service_id']==body['service_id']\nprint(json.dumps(body))\n", marker.to_str().unwrap(), body.to_string())).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let discovery = Arc::new(FakeDiscovery(Mutex::new(vec![
@@ -590,9 +590,9 @@ print(json.dumps(body))
         let home = temp.path().join("home");
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let maco = bin.join("maco");
-        std::fs::write(&maco, b"#!/bin/sh\nexit 91\n").unwrap();
-        std::fs::set_permissions(&maco, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mars = bin.join("mars");
+        std::fs::write(&mars, b"#!/bin/sh\nexit 91\n").unwrap();
+        std::fs::set_permissions(&mars, std::fs::Permissions::from_mode(0o700)).unwrap();
         for args in [
             vec!["init", "--quiet"],
             vec![
@@ -635,17 +635,17 @@ print(json.dumps(body))
             repo: repo.to_str().unwrap().into(),
             github_repo: "Example/Project".into(),
             confirm: None,
-            maco: Some(maco.to_str().unwrap().into()),
+            mars: Some(mars.to_str().unwrap().into()),
             validation_policy: Some(policy.to_str().unwrap().into()),
             apply_branch: Some("workbench/integration".into()),
             inbox_project_root: Some(r"C:\Projects\Project".into()),
         };
         let preview = setup(request.clone(), route.clone(), &state).unwrap();
-        assert_eq!(preview.maco, request.maco.clone().unwrap());
+        assert_eq!(preview.mars, request.mars.clone().unwrap());
         assert_eq!(preview.validation_policy, request.validation_policy);
         assert_eq!(preview.apply_branch, request.apply_branch);
         assert_eq!(preview.inbox_project_root, request.inbox_project_root);
-        let prepared_root = home.join(".local/share/maco/workbench");
+        let prepared_root = home.join(".local/share/mars/workbench");
         assert!(!prepared_root.exists(), "preview must not install");
         assert!(
             !temp.path().join("route.json").exists(),

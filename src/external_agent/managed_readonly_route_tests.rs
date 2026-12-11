@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::messaging::transport::{
-    AssignmentMessagingServer, MACO_MESSAGE_ENDPOINT_ENV, MACO_MESSAGE_TOKEN_ENV,
+    AssignmentMessagingServer, MARS_MESSAGE_ENDPOINT_ENV, MARS_MESSAGE_TOKEN_ENV,
 };
 
 fn managed_shape(
@@ -146,8 +146,8 @@ fn managed_routes_do_not_export_message_credentials() -> Result<()> {
     for command in [&initial, &continuation] {
         let mut environment = BTreeMap::new();
         extend_common_runtime_environment_with_assignment_messaging(command, &mut environment)?;
-        assert!(!environment.contains_key(MACO_MESSAGE_ENDPOINT_ENV));
-        assert!(!environment.contains_key(MACO_MESSAGE_TOKEN_ENV));
+        assert!(!environment.contains_key(MARS_MESSAGE_ENDPOINT_ENV));
+        assert!(!environment.contains_key(MARS_MESSAGE_TOKEN_ENV));
         let overlay = assignment_messaging_launch_environment_overlay(command)?;
         assert!(overlay.is_empty());
     }
@@ -163,8 +163,8 @@ fn managed_routes_do_not_export_message_credentials() -> Result<()> {
     .with_assignment_messaging(launch);
     let mut environment = BTreeMap::new();
     extend_common_runtime_environment_with_assignment_messaging(&worker, &mut environment)?;
-    assert!(environment.contains_key(MACO_MESSAGE_ENDPOINT_ENV));
-    assert!(environment.contains_key(MACO_MESSAGE_TOKEN_ENV));
+    assert!(environment.contains_key(MARS_MESSAGE_ENDPOINT_ENV));
+    assert!(environment.contains_key(MARS_MESSAGE_TOKEN_ENV));
     Ok(())
 }
 

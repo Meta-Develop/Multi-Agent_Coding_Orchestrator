@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  var router = globalThis.MacoScope && globalThis.MacoScope.router;
+  var router = globalThis.MarsScope && globalThis.MarsScope.router;
   if (!router) return;
 
   var nav = document.getElementById("appNav");
@@ -26,9 +26,9 @@
         link.classList.toggle("is-active", active);
       });
     }
-    document.body.dataset.macoPage = page;
+    document.body.dataset.marsPage = page;
     document.dispatchEvent(
-      new CustomEvent("maco-scope-page", { detail: { page: page } }),
+      new CustomEvent("mars-scope-page", { detail: { page: page } }),
     );
   }
 

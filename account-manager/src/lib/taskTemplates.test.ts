@@ -7,11 +7,11 @@ import {
   templateTask,
 } from './taskTemplates'
 
-const KEY = 'maco.workbench.v1.template-preference'
+const KEY = 'mars.workbench.v1.template-preference'
 beforeEach(() => localStorage.clear())
 
 it('stores only a bounded shipped template ID, and forgets only that preference', () => {
-  localStorage.setItem('maco.sessions.v1.selected', 'fixture-run')
+  localStorage.setItem('mars.sessions.v1.selected', 'fixture-run')
   for (const template of taskTemplates) {
     rememberTemplate(template.id)
     expect(templatePreference()).toBe(template.id)
@@ -23,7 +23,7 @@ it('stores only a bounded shipped template ID, and forgets only that preference'
   }
   rememberTemplate(null)
   expect(templatePreference()).toBeNull()
-  expect(localStorage.getItem('maco.sessions.v1.selected')).toBe('fixture-run')
+  expect(localStorage.getItem('mars.sessions.v1.selected')).toBe('fixture-run')
 })
 
 it.each([

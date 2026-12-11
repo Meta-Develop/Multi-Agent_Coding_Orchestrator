@@ -2081,7 +2081,7 @@ fn held_out_explicit_source_run_refuses_gitlink_before_artifact_reservation() {
         error.to_string().contains("git submodule link"),
         "unexpected error: {error}"
     );
-    let runs = artifact_repo.join(".maco/o2/runs");
+    let runs = artifact_repo.join(".mars/o2/runs");
     assert!(!runs.exists() || fs::read_dir(runs).expect("runs").next().is_none());
 }
 
@@ -2310,7 +2310,7 @@ fn held_out_explicit_source_run_refuses_checkout_expansion_before_artifact_reser
         error.to_string().contains("checkout expansion"),
         "unexpected error: {error}"
     );
-    let runs = artifact_repo.join(".maco/o2/runs");
+    let runs = artifact_repo.join(".mars/o2/runs");
     assert!(!runs.exists() || fs::read_dir(runs).expect("runs").next().is_none());
 }
 
@@ -2387,9 +2387,9 @@ fn write_caller_plan(
 
 fn dummy_retention() -> crate::machine_global::MachineGlobalRetentionBinding {
     crate::machine_global::MachineGlobalRetentionBinding {
-        config: std::path::PathBuf::from("/tmp/maco-evaluation-machine-global.json"),
+        config: std::path::PathBuf::from("/tmp/mars-evaluation-machine-global.json"),
         root_id: "runtime".to_string(),
-        owner: "maco-evaluation-experiment".to_string(),
+        owner: "mars-evaluation-experiment".to_string(),
         correction_correlation_id: "test".to_string(),
     }
 }
@@ -2435,7 +2435,7 @@ fn artifact_owner() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 fn no_reserved_runs(artifact_repo: &std::path::Path) {
-    let runs = artifact_repo.join(".maco/o2/runs");
+    let runs = artifact_repo.join(".mars/o2/runs");
     assert!(
         !runs.exists() || fs::read_dir(&runs).expect("runs").next().is_none(),
         "opt-in refusal reserved artifacts at {}",

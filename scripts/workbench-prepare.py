@@ -1,4 +1,4 @@
-"""Packaged user entry for an installed MACO and existing Linux user manager.
+"""Packaged user entry for an installed MARS and existing Linux user manager.
 
 No arguments: serve one Sessions JSON request. `prepare`: inspect and preview;
 only `prepare --confirm <preview_id>` writes a new binding. No project code is
@@ -20,7 +20,8 @@ import zipfile
 
 import workbench_session as service
 
-RELATIVE_ROOT = ".local/share/maco/workbench"
+RELATIVE_ROOT = ".local/share/mars/workbench"
+RETAINED_ROOT = ".local/share/maco/workbench"
 ENTRY = "entry.pyz"
 SETTINGS = "prepared.json"
 require = service.require
@@ -99,6 +100,14 @@ def optional_private(path):
         return None
 
 
+def refuse_retained_workbench(user_home):
+    # The retained domain can contain reservations, retries, claims, and
+    # unpublished attempt files. Its presence requires explicit reconciliation,
+    # including if an old registry is missing or appears terminal.
+    require(check_directory(user_home / RETAINED_ROOT, private=True, missing=True) is None,
+            "cutover_required", "Retained MACO Workbench data requires explicit operator reconciliation.")
+
+
 def package_bytes(path=None):
     path = service.safe_path(sys.argv[0] if path is None else path)
     service.identity(path)
@@ -160,6 +169,16 @@ def command(argv):
     return text.rstrip("\n")
 
 
+def refuse_unowned_units(prepared):
+    patterns = ["maco-workbench-*"]
+    if not prepared:
+        patterns.append("mars-workbench-*")
+    units = command([service.SYSTEMCTL, "--user", "list-units", "--all", "--plain",
+                     "--no-legend", "--no-pager", "--full", "--", *patterns])
+    require(not units.strip(), "cutover_required",
+            "Workbench units require explicit operator reconciliation before setup.")
+
+
 def git(repo, *args):
     return command([service.GIT, "--no-optional-locks", "-c", "core.fsmonitor=false",
                     "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args])
@@ -186,17 +205,17 @@ def verify_repository(repo, scope):
     return service.repository_facts(str(repo), scope, gitdir)
 
 
-def prerequisites(maco):
+def prerequisites(mars):
     tools = {path: fixed_tool(path) for path in (
         "/usr/bin/python3", service.GIT, service.SYSTEMCTL, service.SYSTEMD_RUN, service.LOGINCTL)}
-    # Only documented help is executed on the installed, pinned MACO. Never
+    # Only documented help is executed on the installed, pinned MARS. Never
     # issue a goal or an unknown command to older literal-intake versions.
-    help_text = command([str(maco), "--help"])
+    help_text = command([str(mars), "--help"])
     require({"supervise", "machine-global"} <= set(re.findall(r"^  ([a-z][a-z-]+)\s", help_text, re.M)),
-            "native_unsupported", "Installed MACO does not advertise Sessions prerequisites.")
-    run_help = command([str(maco), "supervise", "run", "--help"])
+            "native_unsupported", "Installed MARS does not advertise Sessions prerequisites.")
+    run_help = command([str(mars), "supervise", "run", "--help"])
     require(all(flag in run_help for flag in ("--machine-global-config", "--machine-global-runtime-root-id", "--run-id")),
-            "native_unsupported", "Installed MACO lacks the required supervised service contract.")
+            "native_unsupported", "Installed MARS lacks the required supervised service contract.")
     check_directory(Path("/run/user/%d" % os.getuid()), private=True)
     require(command([service.LOGINCTL, "show-user", str(os.getuid()), "--property=Linger", "--value"]) == "yes",
             "persistence_unavailable", "Existing Linger=yes is required; preparation does not enable it.")
@@ -212,9 +231,9 @@ def config_selection(args, root, repo):
     require(bool(args.machine_global_config) == bool(args.machine_global_runtime_root_id),
             "invalid_config", "Supply an existing config and its runtime root ID together.")
     if not args.machine_global_config:
-        candidates = [home() / ".config/maco/machine-global.json"]
+        candidates = [home() / ".config/mars/machine-global.json"]
         if os.environ.get("XDG_CONFIG_HOME"):
-            candidates.append(service.safe_path(os.environ["XDG_CONFIG_HOME"]) / "maco/machine-global.json")
+            candidates.append(service.safe_path(os.environ["XDG_CONFIG_HOME"]) / "mars/machine-global.json")
         require(not any(os.path.lexists(p) for p in candidates), "existing_config_requires_selection",
                 "An installed default config exists. Explicitly select that reviewed config and runtime root ID.")
         value = {"version": 1, "state_root": str(root / "claims"), "roots": [{
@@ -315,26 +334,29 @@ def inspect(args, package=None):
     scope = service.validate_scope(args.github_repo).casefold()
     repo = service.safe_path(args.repo)
     require(str(repo) == args.repo, "repository_root_required", "Use the exact physical repository root spelling.")
-    root = separate_directory(home() / RELATIVE_ROOT, repo)
-    maco = outside(args.maco, repo)
+    user_home = home()
+    refuse_retained_workbench(user_home)
+    root = separate_directory(user_home / RELATIVE_ROOT, repo)
+    mars = outside(args.mars, repo)
     package, raw, provenance = package if package is not None else package_bytes()
     outside(package, repo)
-    maco_pin = service.identity(maco, executable=True)
+    mars_pin = service.identity(mars, executable=True)
     repository = verify_repository(repo, scope)
-    tools = prerequisites(maco)
+    tools = prerequisites(mars)
     selection = config_selection(args, root, repo)
     for path in (root, root / "state", root / "claims", root / "runtime"):
         check_directory(path, private=True, missing=True)
     desired = {"version": 1, "uid": os.getuid(), "repository": repository,
-               "maco": maco_pin, "config": selection, "root": str(root),
+               "mars": mars_pin, "config": selection, "root": str(root),
                "package_sha256": hashlib.sha256(raw).hexdigest(), "provenance": provenance}
     desired.update(optional_selection(args, repo))
     # The token binds verification results, including actual installed tool IDs.
     # It deliberately excludes whether our own files already exist, so repeating
     # the exact successful confirmation is idempotent.
     preview_id = "prepare-" + service.digest({"binding": desired, "tools": tools})
+    current = optional_private(root / SETTINGS)
+    refuse_unowned_units(prepared=current is not None)
     if root.exists():
-        current = optional_private(root / SETTINGS)
         if current is not None:
             saved = service.decode(current)
             verify_policy(saved["binding"], "stale_identity")
@@ -410,7 +432,7 @@ def verify_prepared(root, saved):
                 "stale_identity", "Prepared directory identity changed.")
     repo = binding["repository"]
     require(service.repository_facts(repo["path"], repo["github_repo"], repo["gitdir"]) == repo
-            and service.identity(binding["maco"]["path"], executable=True) == binding["maco"]
+            and service.identity(binding["mars"]["path"], executable=True) == binding["mars"]
             and service.identity(binding["config"]["path"]) == saved["config_identity"],
             "stale_identity", "Prepared repository, executable or config identity changed.")
     require(hashlib.sha256(read_private(root / ENTRY)).hexdigest() == binding["package_sha256"],
@@ -441,11 +463,13 @@ def confirm(binding, raw):
     repo = binding["repository"]
     verify_policy(binding, "stale_preview")
     require(service.repository_facts(repo["path"], repo["github_repo"], repo["gitdir"]) == repo
-            and service.identity(binding["maco"]["path"], executable=True) == binding["maco"],
-            "stale_preview", "Selected repository or installed MACO changed before confirmation.")
+            and service.identity(binding["mars"]["path"], executable=True) == binding["mars"],
+            "stale_preview", "Selected repository or installed MARS changed before confirmation.")
     if "identity" in binding["config"]:
         require(service.identity(binding["config"]["path"]) == binding["config"]["identity"],
                 "stale_preview", "Selected configuration changed before confirmation.")
+    refuse_retained_workbench(home())
+    refuse_unowned_units(prepared=optional_private(root / SETTINGS) is not None)
     mkdirs(root)
     check_directory(root, private=True)
     # A no-follow private lock serializes first publication. No subprocess or
@@ -489,7 +513,7 @@ def confirm(binding, raw):
 def service_args(saved):
     binding = saved["binding"]
     argv = ["--repo", binding["repository"]["path"],
-            "--github-repo", binding["repository"]["github_repo"], "--maco", binding["maco"]["path"],
+            "--github-repo", binding["repository"]["github_repo"], "--mars", binding["mars"]["path"],
             "--state-dir", str(Path(binding["root"]) / "state"),
             "--machine-global-config", binding["config"]["path"],
             "--machine-global-runtime-root-id", binding["config"]["root_id"]]
@@ -503,7 +527,9 @@ def service_args(saved):
 
 def serve(stdin, stdout):
     operator()
-    root = home() / RELATIVE_ROOT
+    user_home = home()
+    refuse_retained_workbench(user_home)
+    root = user_home / RELATIVE_ROOT
     check_directory(root, private=True)
     saved = service.decode(read_private(root / SETTINGS))
     verify_prepared(root, saved)
@@ -524,12 +550,14 @@ def gui_main(request, raw, provenance, stdout=None):
     stdout = stdout or sys.stdout
     try:
         operator()
-        choices = ("maco", "validation_policy", "apply_branch", "inbox_project_root")
+        choices = ("mars", "validation_policy", "apply_branch", "inbox_project_root")
         require(set(request) <= {"repo", "github_repo", "confirm", *choices}
                 and all(isinstance(request.get(k), str) for k in ("repo", "github_repo"))
                 and all(request.get(k) is None or isinstance(request[k], str) for k in choices),
                 "invalid_setup", "Select an existing project, exact GitHub scope and optional explicit installed inputs.")
-        root = home() / RELATIVE_ROOT
+        user_home = home()
+        refuse_retained_workbench(user_home)
+        root = user_home / RELATIVE_ROOT
         prior = optional_private(root / SETTINGS)
         argv = ["prepare", "--repo", request["repo"], "--github-repo", request["github_repo"]]
         if prior is not None:
@@ -539,29 +567,28 @@ def gui_main(request, raw, provenance, stdout=None):
             # Reconnect a previously published package without upgrading or
             # replacing it with this application's newly embedded entry bytes.
             _, raw, provenance = package_bytes(root / ENTRY)
-            maco = request.get("maco") if request.get("maco") is not None else binding["maco"]["path"]
+            mars = request.get("mars") if request.get("mars") is not None else binding["mars"]["path"]
             selection = binding["config"]
             if "generated" not in selection:
                 argv += ["--machine-global-config", selection["path"],
                          "--machine-global-runtime-root-id", selection["root_id"]]
         else:
             binding = {}
-            maco = request.get("maco")
-            if maco is None:
-                candidates = [home() / ".local/bin/mars", Path("/usr/local/bin/mars"), Path("/usr/bin/mars"),
-                              home() / ".local/bin/maco", Path("/usr/local/bin/maco"), Path("/usr/bin/maco")]
+            mars = request.get("mars")
+            if mars is None:
+                candidates = [home() / ".local/bin/mars", Path("/usr/local/bin/mars"), Path("/usr/bin/mars")]
                 installed = [p for p in candidates if os.path.lexists(p)]
-                require(bool(installed), "installed_maco_required",
-                        "Select an existing absolute physical executable named mars or maco, such as /nix/store/.../bin/mars. Setup does not install, relink or search PATH.")
-                maco = str(installed[0])
-            config = home() / ".config/maco/machine-global.json"
+                require(bool(installed), "installed_mars_required",
+                        "Select an existing absolute physical executable named mars, such as /nix/store/.../bin/mars. Setup does not install, relink or search PATH.")
+                mars = str(installed[0])
+            config = home() / ".config/mars/machine-global.json"
             if os.path.lexists(config):
                 value = service.decode(read_private(config))
                 require(isinstance(value.get("roots"), list) and len(value["roots"]) == 1,
                         "existing_config_requires_selection", "Existing configuration has no unambiguous runtime root.")
                 argv += ["--machine-global-config", str(config),
                          "--machine-global-runtime-root-id", value["roots"][0]["id"]]
-        argv += ["--maco", maco]
+        argv += ["--mars", mars]
         for name in choices[1:]:
             value = request.get(name)
             if value is None and name in binding:
@@ -589,7 +616,7 @@ def main(argv=None, stdin=None, stdout=None, package=None):
         parser = argparse.ArgumentParser(description=__doc__)
         sub = parser.add_subparsers(dest="command", required=True)
         prepare = sub.add_parser("prepare", help="Read-only verification and preview unless explicitly confirmed")
-        for name in ("repo", "github-repo", "maco"):
+        for name in ("repo", "github-repo", "mars"):
             prepare.add_argument("--" + name, required=True)
         prepare.add_argument("--machine-global-config")
         prepare.add_argument("--machine-global-runtime-root-id")
@@ -600,7 +627,7 @@ def main(argv=None, stdin=None, stdout=None, package=None):
         args = parser.parse_args(argv)
         binding, token, raw = inspect(args, package)
         result = {"preview_id": token, "repo": binding["repository"]["path"],
-                  "github_repo": binding["repository"]["github_repo"], "maco": binding["maco"]["path"],
+                  "github_repo": binding["repository"]["github_repo"], "mars": binding["mars"]["path"],
                   "user_entry": str(Path(binding["root"]) / ENTRY),
                   "config": binding["config"]["path"], "data": binding["root"],
                   "runtime": binding["config"]["runtime"],

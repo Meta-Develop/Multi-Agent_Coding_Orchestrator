@@ -9,7 +9,7 @@ use crate::hierarchy_ledger::{observe_hierarchy, ObservedHierarchyNode};
 
 pub const SUPERVISOR_COLLECT_ARTIFACT_KIND: &str = "supervisor_collect_report";
 pub const SUPERVISOR_COLLECT_SCHEMA_VERSION: u32 = 1;
-pub const SUPERVISOR_COLLECT_SCHEMA_ID: &str = "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/supervisor-collect-report-v1.schema.json";
+pub const SUPERVISOR_COLLECT_SCHEMA_ID: &str = "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/supervisor-collect-report-v1.schema.json";
 pub(super) const SUPERVISOR_COLLECT_UNFINALIZED_PLAN_FILE: &str = "<unavailable-until-finalized>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -829,7 +829,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
                 licensed_breakage: None,
                 notes: generated_preclaim_notes.clone().or_else(|| {
                     Some(
-                        "MACO-visible read-only planning root; its execution child is parent-gated"
+                        "MARS-visible read-only planning root; its execution child is parent-gated"
                             .to_string(),
                     )
                 }),
@@ -1572,7 +1572,7 @@ mod task_routing_lowering_tests {
                 assert!(format!("{error:#}").contains(expected_error), "{error:#}");
                 assert_eq!(gate_calls.get(), expected_gate_calls);
                 assert!(!source_dispatch_started.load(Ordering::SeqCst));
-                assert!(!repo.join(".maco").exists());
+                assert!(!repo.join(".mars").exists());
             }
         }
     }
@@ -1605,7 +1605,7 @@ mod task_routing_lowering_tests {
             )),
             "{error:#}"
         );
-        assert!(!repo.join(".maco").exists());
+        assert!(!repo.join(".mars").exists());
 
         let mut explicitly_reserved = parsed.clone();
         explicitly_reserved.plan_metadata.run_budget = conservative_generated_role_budget();
@@ -1619,7 +1619,7 @@ mod task_routing_lowering_tests {
     #[test]
     fn readme_goal_lowering_carries_replayable_assessment_through_the_file_entry() {
         let (_owner, repo) = super::super::tests::injected_repository();
-        let goal = "Update `README.md`: append one final line that reads exactly `Hello from MACO`. Do not change any other file.";
+        let goal = "Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.";
         let documented_goal = format!("{goal} {}", planning::LITERAL_FILE_EDIT_EXECUTION_WORKFLOW);
         for goal in [goal, documented_goal.as_str()] {
             let session = planning::task_planning_session_with_test_inventory(
@@ -2949,7 +2949,7 @@ mod task_routing_lowering_tests {
 
 const AUTHORITATIVE_NEW_FILE_DIAGNOSTIC: &str =
     "an explicit safe new-file creation directive bounded the task before semantic inference";
-const GENERATED_PRECLAIM_DIRECTIVE_PREFIX: &str = "maco-preclaim-v1:";
+const GENERATED_PRECLAIM_DIRECTIVE_PREFIX: &str = "mars-preclaim-v1:";
 
 fn authoritative_new_file_workstream_id(
     proposal: &planning::TaskDecompositionProposal,
@@ -4220,22 +4220,12 @@ pub fn task_execution_feedback_from_authenticated_supervisor_run(
     }
 
     let repo = discover_repo_root(repo.as_ref())?;
-    let run_dir = run_dir(&repo, &binding.run_id);
-    let report =
-        read_finalized_supervisor_report(&repo, &binding.run_id, &run_dir)?.with_context(|| {
-            format!(
-                "provider supervisor run '{}' is not an authenticated finalized artifact",
-                binding.run_id.as_str()
-            )
-        })?;
-    if report.run_id != binding.run_id {
-        bail!(
-            "authenticated supervisor report run id '{}' does not match bound run '{}'",
-            report.run_id.as_str(),
+    let report = read_finalized_supervisor_report(&repo, &binding.run_id)?.with_context(|| {
+        format!(
+            "provider supervisor run '{}' is not an authenticated finalized artifact",
             binding.run_id.as_str()
-        );
-    }
-
+        )
+    })?;
     let reader = ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &binding.run_id)
         .context("failed to reopen authenticated provider supervisor run")?;
     let plan_bytes = reader
@@ -6059,7 +6049,7 @@ impl FrozenHeldOutRuntimeAllowlist {
 }
 
 /// Canonicalize and verify every declared runtime executable against current
-/// operator program selection. Does not mutate `MACO_*_BIN` or process
+/// operator program selection. Does not mutate `MARS_*_BIN` or process
 /// environment.
 pub(crate) fn freeze_held_out_runtime_allowlist(
     primary_runtime: SupervisorRuntime,
@@ -7403,8 +7393,9 @@ pub fn resume_supervisor_run(
     run_id: RunId,
 ) -> Result<SupervisorResumeReport> {
     let repo = discover_repo_root(repo.as_ref())?;
-    let run_dir = run_dir(&repo, &run_id);
-    if let Some(report) = read_finalized_supervisor_report(&repo, &run_id, &run_dir)? {
+    // Without Unix safe-root handles, let checkpoint opening produce the typed refusal.
+    #[cfg(unix)]
+    if let Some(report) = read_finalized_supervisor_report(&repo, &run_id)? {
         return Ok(SupervisorResumeReport {
             run_id,
             repo: PathBuf::from("."),
@@ -7610,7 +7601,7 @@ pub fn resume_supervisor_run(
     }
     artifact_writer.finalize(&report_path, plan.publish_requested)?;
     checkpoint.finalized(&plan.report, &plan.report_bytes)?;
-    let report = read_finalized_supervisor_report(&repo, &run_id, &run_dir)?
+    let report = read_finalized_supervisor_report(&repo, &run_id)?
         .context("resumed supervise finalization did not publish a verified final report")?;
     if report != plan.report {
         bail!("resumed finalized report differs from its authenticated checkpoint plan");
@@ -7765,19 +7756,30 @@ mod resume_refusal_tests {
 
 pub fn supervisor_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<SupervisorStatusReport> {
     let repo = discover_repo_root(repo.as_ref())?;
-    let run_dir = run_dir(&repo, &run_id);
-    let final_report_path = supervisor_final_report_path(&run_dir);
-    let final_report = read_finalized_supervisor_report(&repo, &run_id, &run_dir)?;
-    if final_report
-        .as_ref()
-        .is_some_and(|report| report.run_id != run_id)
-    {
-        bail!("authenticated status final report has a foreign run identity");
+    let run = resolve_supervisor_run(&repo, &run_id)?;
+    let mut final_report = None;
+    if let Some(run) = &run {
+        if crate::artifacts::finalization_marker_present(
+            &repo,
+            RunArtifactFamily::Supervise,
+            &run_id,
+        )? {
+            final_report = Some(read_marked_supervisor_report(&repo, &run_id, run)?);
+        }
     }
+    supervisor_status_snapshot(&repo, run_id, run.as_ref(), final_report)
+}
+
+fn supervisor_status_snapshot(
+    repo: &Path,
+    run_id: RunId,
+    run: Option<&SafeRoot>,
+    final_report: Option<SupervisorFinalReport>,
+) -> Result<SupervisorStatusReport> {
     // The read-only authenticated checkpoint is also the sole source of
     // unfinished progress. Active/integrity-refused journals expose no rows.
     let checkpoint = if final_report.is_none() {
-        Some(read_supervisor_checkpoint(&repo, &run_id))
+        Some(read_supervisor_checkpoint(repo, &run_id))
     } else {
         None
     };
@@ -7838,12 +7840,26 @@ pub fn supervisor_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<Superv
             }
         }
     };
-    let heartbeats = crate::run_ops::read_heartbeat_ledger(&run_dir).unwrap_or_default();
+    let run_dir = run
+        .map(|run| run.path().to_path_buf())
+        .unwrap_or_else(|| run_dir(repo, &run_id));
+    let final_report_path = supervisor_final_report_path(&run_dir);
+    let (heartbeats, operator_summary_exists) = if let Some(run) = run {
+        run.verify()?;
+        let heartbeats = crate::run_ops::read_heartbeat_ledger(run.path()).unwrap_or_default();
+        let summary_exists =
+            fs::symlink_metadata(run.path().join(crate::run_ops::OPERATOR_SUMMARY_RELATIVE))
+                .is_ok_and(|metadata| metadata.is_file());
+        run.verify()?;
+        (heartbeats, summary_exists)
+    } else {
+        (Vec::new(), false)
+    };
     Ok(SupervisorStatusReport {
         run_id,
         repo: PathBuf::from("."),
         run_dir: run_dir
-            .strip_prefix(&repo)
+            .strip_prefix(repo)
             .map(Path::to_path_buf)
             .unwrap_or_else(|_| RunArtifactFamily::Supervise.run_root()),
         final_report_exists: final_report.is_some(),
@@ -7852,9 +7868,9 @@ pub fn supervisor_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<Superv
         operator_evidence,
         last_heartbeat: heartbeats.last().cloned(),
         heartbeat_count: heartbeats.len(),
-        operator_summary_exists: crate::run_ops::operator_summary_exists(&run_dir),
+        operator_summary_exists,
         final_report_path: final_report_path
-            .strip_prefix(&repo)
+            .strip_prefix(repo)
             .map(Path::to_path_buf)
             .unwrap_or_else(|_| RunArtifactFamily::Supervise.final_report_relative_path()),
         final_report,
@@ -7866,38 +7882,26 @@ pub fn collect_supervisor_run(
     run_id: RunId,
 ) -> Result<SupervisorCollectReport> {
     let repo = discover_repo_root(repo.as_ref())?;
-    let run_dir = run_dir(&repo, &run_id);
+    let run = resolve_supervisor_run(&repo, &run_id)?;
+    let run_dir = run
+        .as_ref()
+        .map(|run| run.path().to_path_buf())
+        .unwrap_or_else(|| run_dir(&repo, &run_id));
     let final_report_path = supervisor_final_report_path(&run_dir);
     let finalization_marker_present = crate::artifacts::finalization_marker_present(
         &repo,
         RunArtifactFamily::Supervise,
         &run_id,
     )?;
-    match read_finalized_supervisor_report(&repo, &run_id, &run_dir) {
-        Ok(Some(report)) => {
+    if let Some(run) = run.as_ref().filter(|_| finalization_marker_present) {
+        if let Ok(report) = read_marked_supervisor_report(&repo, &run_id, run) {
             if supervisor_final_report_is_current_contract(&report) {
                 return Ok(SupervisorCollectReport::finalized(report));
             }
-            return supervisor_inconsistent_collect_report(
-                &repo,
-                &run_dir,
-                &final_report_path,
-                run_id,
-            );
         }
-        Ok(None) => {}
-        Err(error) if finalization_marker_present => {
-            let _ = error;
-            return supervisor_inconsistent_collect_report(
-                &repo,
-                &run_dir,
-                &final_report_path,
-                run_id,
-            );
-        }
-        Err(error) => return Err(error),
+        return supervisor_inconsistent_collect_report(&repo, &run_dir, &final_report_path, run_id);
     }
-    let status = supervisor_status(&repo, run_id.clone())?;
+    let status = supervisor_status_snapshot(&repo, run_id.clone(), run.as_ref(), None)?;
     let lifecycle = status.lifecycle;
     let gate_denials = status.resume_gate_denial.into_iter().collect::<Vec<_>>();
     let (remaining_risk, next_safe_action) = match lifecycle {
@@ -7908,7 +7912,7 @@ pub fn collect_supervisor_run(
         ),
         SupervisorRunLifecycle::Resumable => (
             "the authenticated checkpoint can safely resume artifact finalization only".to_string(),
-            format!("run `maco supervise resume {}`", run_id.as_str()),
+            format!("run `mars supervise resume {}`", run_id.as_str()),
         ),
         SupervisorRunLifecycle::Uncertain => (
             "an authenticated dispatch start lacks durable completion; repeating it could duplicate side effects".to_string(),
@@ -8112,16 +8116,8 @@ pub fn verified_megafile_decomposition_evidence(
     if normalized_candidate_paths.is_empty() {
         bail!("candidate has no changed paths");
     }
-    let run_dir = run_dir(&repo, &run_id);
-    let report = read_finalized_supervisor_report(&repo, &run_id, &run_dir)?
+    let report = read_finalized_supervisor_report(&repo, &run_id)?
         .with_context(|| format!("supervisor run '{}' is not finalized", run_id.as_str()))?;
-    if report.run_id != run_id {
-        bail!(
-            "finalized supervisor report run id '{}' does not match requested run '{}'",
-            report.run_id.as_str(),
-            run_id.as_str()
-        );
-    }
     if report.runtime != SupervisorRuntime::Codex
         || !report.publishable
         || !report.success
@@ -8564,7 +8560,7 @@ mod diagnostics_emission_tests {
         index.write().expect("write index");
         let tree_id = index.write_tree().expect("tree");
         let tree = repo.find_tree(tree_id).expect("find tree");
-        let signature = Signature::now("maco test", "maco-test@example.invalid").expect("sig");
+        let signature = Signature::now("mars test", "mars-test@example.invalid").expect("sig");
         let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
         let parents = parent.iter().collect::<Vec<_>>();
         repo.commit(

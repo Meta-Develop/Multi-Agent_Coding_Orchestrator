@@ -4,7 +4,7 @@
   "role": "supervisor",
   "repo": ".",
   "plan_file": "",
-  "run_dir": ".maco/o2/runs/schema-fixture",
+  "run_dir": ".mars/o2/runs/schema-fixture",
   "runtime": "fake",
   "publishable": false,
   "success": false,
@@ -68,7 +68,7 @@
   "remaining_risk": "the supervisor run is still active",
   "next_safe_action": "wait for finalization or inspect status",
   "artifact_kind": "supervisor_collect_report",
-  "schema": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/supervisor-collect-report-v1.schema.json",
+  "schema": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/supervisor-collect-report-v1.schema.json",
   "schema_version": 1,
   "collection_state": "active",
   "final_report_available": false

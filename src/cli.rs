@@ -125,12 +125,12 @@ const MAX_EVALUATION_PLAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EXTERNAL_EVENT_PAYLOAD_CLI_BYTES: usize = 4 * 1024;
 const PR_INTAKE_PLACEHOLDER_RUN_ID: &str = "pr-intake-producer-placeholder";
 const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
-    "autopilot plan/run is retired; use literal instruction routing: maco <instruction>";
+    "autopilot plan/run is retired; use literal instruction routing: mars <instruction>";
 
 #[derive(Debug, Parser)]
 #[command(about = "Multi-Agent Runtime System")]
 #[command(
-    after_help = "Literal instructions: maco <instruction>\nUse maco -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: maco -- review the parser\nLiteral routing starts a live supervised run with normal account, model, and admission requirements."
+    after_help = "Literal instructions: mars <instruction>\nUse mars -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: mars -- review the parser\nLiteral routing starts a live supervised run with normal account, model, and admission requirements."
 )]
 #[command(version = crate::build_identity::LONG_VERSION)]
 #[command(long_version = crate::build_identity::LONG_VERSION)]
@@ -288,7 +288,7 @@ fn is_explicit_cli_subcommand(argument: &OsStr) -> bool {
         })
 }
 
-/// Pins `MACO_CAM_AUTHORITY_SOCKET` on this process when supervise run/resume supplies a
+/// Pins `MARS_CAM_AUTHORITY_SOCKET` on this process when supervise run/resume supplies a
 /// non-empty socket path via `--cam-authority-socket` or the same-named environment variable.
 fn pin_cam_authority_socket(value: Option<&str>) -> Result<()> {
     let Some(raw) = value else {
@@ -789,7 +789,7 @@ mod repository_state_admission_tests {
             return Ok(());
         };
         let runtime = tempfile::Builder::new()
-            .prefix("maco-cli-state-test-")
+            .prefix("mars-cli-state-test-")
             .tempdir_in(trusted)?;
         fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))?;
         let base = fs::canonicalize(temp.path())?;
@@ -833,7 +833,7 @@ mod repository_state_admission_tests {
             base.join("missing-goal.txt").into_os_string(),
         ];
         let invoke = |runtime_id: &str, operand: &[OsString], run_id: Option<&str>| -> Result<()> {
-            let mut argv = vec![OsString::from("maco"), "supervise".into(), "run".into()];
+            let mut argv = vec![OsString::from("mars"), "supervise".into(), "run".into()];
             argv.extend_from_slice(operand);
             argv.extend([
                 "--repo".into(),
@@ -1292,7 +1292,7 @@ mod repository_state_admission_tests {
             ],
         ];
         for case in cases {
-            let mut argv = vec![OsString::from("maco")];
+            let mut argv = vec![OsString::from("mars")];
             argv.extend(case.iter().map(|arg| match *arg {
                 "workspace.json" => workspace_config.clone().into_os_string(),
                 "manifest.json" => manifest_path.clone().into_os_string(),
@@ -1329,14 +1329,14 @@ mod repository_state_admission_tests {
                 "{case:?}: {error:#}"
             );
             assert!(!state.exists());
-            assert!(!repository.join(".maco").exists());
+            assert!(!repository.join(".mars").exists());
         }
         Ok(())
     }
 
     #[test]
     fn doctor_admission_does_not_load_configuration_or_open_state() -> Result<()> {
-        let cli = Cli::try_parse_from(["maco", "doctor", "--state-dir", "/not-opened"])?;
+        let cli = Cli::try_parse_from(["mars", "doctor", "--state-dir", "/not-opened"])?;
         gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref())
     }
 
@@ -1345,7 +1345,7 @@ mod repository_state_admission_tests {
         let temp = tempfile::TempDir::new()?;
         let base = fs::canonicalize(temp.path())?;
         let cli = Cli::try_parse_from([
-            OsString::from("maco"),
+            OsString::from("mars"),
             OsString::from("supervise"),
             OsString::from("run"),
             OsString::from("--literal-goal"),
@@ -1369,7 +1369,7 @@ mod repository_state_admission_tests {
         let temp = tempfile::TempDir::new()?;
         let base = fs::canonicalize(temp.path())?;
         let cli = Cli::try_parse_from([
-            OsString::from("maco"),
+            OsString::from("mars"),
             OsString::from("worktree"),
             OsString::from("sweep"),
             OsString::from("--workspace"),
@@ -1434,7 +1434,7 @@ enum Command {
     Review(ReviewCommand),
     /// Run a provider-backed agent in an isolated worktree.
     Agent(AgentCommand),
-    /// Inspect and stop live MACO-launched agent processes.
+    /// Inspect and stop live MARS-launched agent processes.
     Agents(AgentsCommand),
     /// Inspect local LLM adapter boundaries without network calls.
     Llm(LlmCommand),
@@ -2069,7 +2069,7 @@ struct RunOrchestrateArgs {
 
 #[derive(Debug, Args)]
 struct ResumeOrchestrateArgs {
-    /// Checkpoint JSON file written by `maco orchestrate run --checkpoint-dir`.
+    /// Checkpoint JSON file written by `mars orchestrate run --checkpoint-dir`.
     checkpoint_file: PathBuf,
     /// Repository path. Defaults to the repository recorded in the checkpoint.
     #[arg(long)]
@@ -2090,7 +2090,7 @@ struct ResumeOrchestrateArgs {
 
 #[derive(Debug, Args)]
 struct CollectOrchestrateArgs {
-    /// JSON summary emitted by `maco orchestrate run --json`.
+    /// JSON summary emitted by `mars orchestrate run --json`.
     summary_json: PathBuf,
     /// Repository path.
     #[arg(long, default_value = ".")]
@@ -2545,7 +2545,7 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 .grok_interaction_protocol()
                     != crate::runtime_adapter::GrokInteractionProtocol::AcpStdio
                 {
-                    bail!("--qualify-grok47-acp requires MACO_GROK_INTERACTION_PROTOCOL=acp_stdio");
+                    bail!("--qualify-grok47-acp requires MARS_GROK_INTERACTION_PROTOCOL=acp_stdio");
                 }
                 Some(supervise::grok_acp_qualification::bind_operator_run(
                     &resolved_repo,
@@ -2591,7 +2591,7 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 machine_global_retention: Some(MachineGlobalRetentionBinding {
                     config: machine_global_config,
                     root_id: machine_global_runtime_root_id,
-                    owner: "maco-supervise".to_string(),
+                    owner: "mars-supervise".to_string(),
                     correction_correlation_id: resolved_run_id.as_str().to_string(),
                 }),
             };
@@ -2721,7 +2721,7 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                     machine_global_retention: Some(MachineGlobalRetentionBinding {
                         config: args.machine_global_config,
                         root_id: args.machine_global_runtime_root_id,
-                        owner: "maco-supervise-reaudit".to_string(),
+                        owner: "mars-supervise-reaudit".to_string(),
                         correction_correlation_id: resolved.run_id.as_str().to_string(),
                     }),
                 },
@@ -2889,7 +2889,7 @@ struct PlanSuperviseArgs {
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
     /// Reviewed machine-global config for worktree placement preflight, without a runtime root ID.
-    #[arg(long, env = "MACO_MACHINE_GLOBAL_CONFIG", value_name = "FILE")]
+    #[arg(long, env = "MARS_MACHINE_GLOBAL_CONFIG", value_name = "FILE")]
     machine_global_config: Option<PathBuf>,
     /// Existing canonical directory for managed child worktrees.
     #[arg(long, value_name = "DIR")]
@@ -3113,7 +3113,7 @@ fn stamp_role_category_on_assignment(
 }
 
 fn write_stamped_operator_role_category_plan(run_id: &str, plan: &Value) -> Result<PathBuf> {
-    let output = std::env::temp_dir().join(format!("maco-operator-role-category-{run_id}.json"));
+    let output = std::env::temp_dir().join(format!("mars-operator-role-category-{run_id}.json"));
     std::fs::write(
         &output,
         serde_json::to_vec_pretty(plan)
@@ -3236,7 +3236,7 @@ struct RunSuperviseArgs {
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// Stable run id for durable `.maco/o2/runs/<run-id>` artifacts. Omit to generate one.
+    /// Stable run id for durable `.mars/o2/runs/<run-id>` artifacts. Omit to generate one.
     #[arg(long)]
     run_id: Option<String>,
     /// External orchestration node that directly spawned this supervisor run.
@@ -3327,7 +3327,7 @@ struct RunSuperviseArgs {
     /// Exact reviewed config used to gate private runtime output-staging cleanup.
     #[arg(
         long,
-        env = "MACO_MACHINE_GLOBAL_CONFIG",
+        env = "MARS_MACHINE_GLOBAL_CONFIG",
         required_unless_present = "literal_goal",
         requires = "machine_global_runtime_root_id"
     )]
@@ -3335,13 +3335,13 @@ struct RunSuperviseArgs {
     /// Reviewed root id whose canonical root must be inside `/run/user/<uid>`.
     #[arg(
         long,
-        env = "MACO_MACHINE_GLOBAL_RUNTIME_ROOT_ID",
+        env = "MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID",
         required_unless_present = "literal_goal",
         requires = "machine_global_config"
     )]
     machine_global_runtime_root_id: Option<String>,
     /// Unix socket path for the headless CAM authority service.
-    #[arg(long, env = "MACO_CAM_AUTHORITY_SOCKET")]
+    #[arg(long, env = "MARS_CAM_AUTHORITY_SOCKET")]
     cam_authority_socket: Option<String>,
     /// Emit machine-readable JSON.
     #[arg(long)]
@@ -3404,7 +3404,7 @@ struct ResumeSuperviseArgs {
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Unix socket path for the headless CAM authority service.
-    #[arg(long, env = "MACO_CAM_AUTHORITY_SOCKET")]
+    #[arg(long, env = "MARS_CAM_AUTHORITY_SOCKET")]
     cam_authority_socket: Option<String>,
     /// Emit machine-readable JSON.
     #[arg(long)]
@@ -3518,7 +3518,7 @@ struct AskConsultArgs {
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// Stable run id for durable `.maco/consult/runs/<run-id>` artifacts. Omit to generate one.
+    /// Stable run id for durable `.mars/consult/runs/<run-id>` artifacts. Omit to generate one.
     #[arg(long)]
     run_id: Option<String>,
     /// Seconds before a real consultant subprocess is terminated.
@@ -3555,7 +3555,7 @@ mod gemini_consult_input_tests {
 
     fn ask(flags: &[&str]) -> Result<AskConsultArgs> {
         let argv = [
-            vec!["maco", "consult", "ask", "--question", "inspect"],
+            vec!["mars", "consult", "ask", "--question", "inspect"],
             flags.to_vec(),
         ]
         .concat();
@@ -3966,7 +3966,7 @@ struct EmitScopeEventArgs {
     /// Repository whose external root-event stream receives this event.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// External driver run id under `.maco/o2-autopilot/runs`.
+    /// External driver run id under `.mars/o2-autopilot/runs`.
     #[arg(long)]
     run: String,
     /// Canonical id for the external root or directly spawned child.
@@ -4037,7 +4037,7 @@ struct RunWorkspaceInboxArgs {
     /// Workspace inbox JSON config path.
     #[arg(long)]
     config: PathBuf,
-    /// Stable workspace run id for `.maco/inbox-workspace/runs/<run-id>` artifacts.
+    /// Stable workspace run id for `.mars/inbox-workspace/runs/<run-id>` artifacts.
     #[arg(long)]
     run_id: String,
     /// Plan item work and reports without launching autopilot.
@@ -4115,7 +4115,7 @@ struct RunInboxArgs {
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// Stable run id for durable `.maco/inbox/runs/<run-id>` artifacts. Omit to generate one.
+    /// Stable run id for durable `.mars/inbox/runs/<run-id>` artifacts. Omit to generate one.
     #[arg(long)]
     run_id: Option<String>,
     /// Plan item work and reports without launching autopilot.
@@ -4306,10 +4306,10 @@ impl AutopilotCommand {
 
 #[derive(Debug, Subcommand)]
 enum AutopilotSubcommand {
-    /// Retired. Use `maco <instruction>`.
+    /// Retired. Use `mars <instruction>`.
     #[command(hide = true)]
     Plan(RetiredAutopilotArgs),
-    /// Retired. Use `maco <instruction>`.
+    /// Retired. Use `mars <instruction>`.
     #[command(hide = true)]
     Run(RetiredAutopilotArgs),
     /// Report durable autopilot run artifact state.
@@ -4773,7 +4773,7 @@ impl AgentsCommand {
 
 #[derive(Debug, Subcommand)]
 enum AgentsSubcommand {
-    /// List live registered MACO agent processes and garbage-collect stale records.
+    /// List live registered agent processes without pruning their registries.
     List(ListAgentsArgs),
     /// Stop one unambiguous process, or every process in one explicitly selected run.
     Stop(StopAgentsArgs),
@@ -4781,7 +4781,7 @@ enum AgentsSubcommand {
 
 #[derive(Debug, Args)]
 struct ListAgentsArgs {
-    /// Repository whose .maco/agents registry should be inspected.
+    /// Repository whose agent registries should be inspected.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Include only processes belonging to this run id.
@@ -4802,7 +4802,7 @@ struct StopAgentsArgs {
     /// Run id used with --all.
     #[arg(long)]
     run_id: Option<String>,
-    /// Repository whose .maco/agents registry should be inspected.
+    /// Repository whose agent registries should be inspected.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Seconds to wait after SIGTERM before escalating to SIGKILL.
@@ -4893,7 +4893,7 @@ impl WorktreeCommand {
                         Some(MachineGlobalRetentionBinding {
                             config,
                             root_id,
-                            owner: "maco-worktree-gc".to_string(),
+                            owner: "mars-worktree-gc".to_string(),
                             correction_correlation_id,
                         })
                     }
@@ -4947,7 +4947,7 @@ impl WorktreeCommand {
                         Some(MachineGlobalRetentionBinding {
                             config,
                             root_id,
-                            owner: "maco-worktree-lifecycle".to_string(),
+                            owner: "mars-worktree-lifecycle".to_string(),
                             correction_correlation_id,
                         })
                     }
@@ -6436,7 +6436,7 @@ fn resolve_held_out_real_provider_cli(
             machine_global_retention: MachineGlobalRetentionBinding {
                 config: machine_global_config,
                 root_id: machine_global_runtime_root_id,
-                owner: "maco-evaluation-experiment".to_string(),
+                owner: "mars-evaluation-experiment".to_string(),
                 correction_correlation_id: "held-out-real-provider".to_string(),
             },
         },
@@ -6700,7 +6700,7 @@ mod peer_capacity_cli_tests {
 
     #[test]
     fn capacity_routes_without_repository_or_pairing_for_local_probe() -> Result<()> {
-        for binary in ["maco", "mars"] {
+        for binary in ["mars", "multi-agent-runtime-system"] {
             let routed = route_literal_instruction_args([binary, "peer", "capacity", "--json"]);
             let cli = Cli::try_parse_from(routed)?;
             gate_repository_state_selection(&cli.matches, None)?;
@@ -6725,7 +6725,7 @@ mod peer_capacity_cli_tests {
             vec!["--ssh-command", "ssh host"],
         ] {
             assert!(
-                Cli::try_parse_from([vec!["maco", "peer", "capacity"], args].concat()).is_err()
+                Cli::try_parse_from([vec!["mars", "peer", "capacity"], args].concat()).is_err()
             );
         }
     }
@@ -6779,7 +6779,7 @@ mod cli_integration_tests {
         changed_path: &str,
     ) -> Result<()> {
         let args = vec![
-            "maco".to_string(),
+            "mars".to_string(),
             "supervise".to_string(),
             "journal-append".to_string(),
             "--journal".to_string(),
@@ -6874,7 +6874,7 @@ mod cli_integration_tests {
         let inode = identity.file.to_string();
         let cwd = root.join("worktree");
         Cli::try_parse_from([
-            "maco",
+            "mars",
             "supervise",
             "journal-append",
             "--journal",
@@ -6892,7 +6892,7 @@ mod cli_integration_tests {
             "--",
             "/bin/sh",
             "-c",
-            "printf 'Hello from MACO\\n' > hello.txt",
+            "printf 'Hello from MARS\\n' > hello.txt",
         ])
         .unwrap()
         .run()
@@ -6903,7 +6903,7 @@ mod cli_integration_tests {
         assert_eq!(entries[1].changed_paths, vec![PathBuf::from("hello.txt")]);
         assert_eq!(
             fs::read_to_string(cwd.join("hello.txt")).unwrap(),
-            "Hello from MACO\n"
+            "Hello from MARS\n"
         );
     }
 
@@ -6921,7 +6921,7 @@ mod cli_integration_tests {
         let inode = identity.file.to_string();
         let cwd = root.join("worktree");
         let prefix = vec![
-            "maco",
+            "mars",
             "supervise",
             "journal-append",
             "--journal",
@@ -6944,7 +6944,7 @@ mod cli_integration_tests {
             "--",
             "bash",
             "-lc",
-            "printf 'Hello from MACO\\n' >> README.md",
+            "printf 'Hello from MARS\\n' >> README.md",
         ]);
         let error = Cli::try_parse_from(malformed)?.run().unwrap_err();
         assert!(error
@@ -6958,21 +6958,21 @@ mod cli_integration_tests {
             "--",
             "bash",
             "-lc",
-            "printf 'Hello from MACO\\n' >> README.md",
+            "printf 'Hello from MARS\\n' >> README.md",
         ]);
         Cli::try_parse_from(corrected)?.run()?;
         let records = supervise::parse_worker_execution_journal(&fs::read(&path)?, &path)?;
         assert_eq!(records.len(), 3);
         assert_eq!(
             records[1].command,
-            ["bash", "-lc", "printf 'Hello from MACO\\n' >> README.md"]
+            ["bash", "-lc", "printf 'Hello from MARS\\n' >> README.md"]
         );
         assert_eq!(records[1].command, records[2].command);
         assert_eq!(records[2].changed_paths, [PathBuf::from("README.md")]);
         assert_eq!(records[2].cwd, cwd);
         assert_eq!(
             fs::read_to_string(cwd.join("README.md"))?,
-            "Hello from MACO\n"
+            "Hello from MARS\n"
         );
         Ok(())
     }
@@ -6991,7 +6991,7 @@ mod cli_integration_tests {
         let inode = identity.file.to_string();
         let cwd = root.join("worktree");
         let prefix = vec![
-            "maco",
+            "mars",
             "supervise",
             "journal-append",
             "--journal",
@@ -7010,7 +7010,7 @@ mod cli_integration_tests {
             "--",
             "/bin/sh",
             "-c",
-            "printf 'Hello from MACO\\n' > README.md",
+            "printf 'Hello from MARS\\n' > README.md",
         ]);
         Cli::try_parse_from(args)?.run()?;
         let after = crate::orchestration_event::format_rfc3339_utc(std::time::SystemTime::now())?;
@@ -7022,7 +7022,7 @@ mod cli_integration_tests {
         assert!(entries[1].start_timestamp <= entries[1].end_timestamp);
         assert!(entries[1].end_timestamp <= after);
         assert_eq!(entries[1].changed_paths, [PathBuf::from("README.md")]);
-        fs::write(cwd.join("README.md"), "Hello from MACO\nobserved edit\n")?;
+        fs::write(cwd.join("README.md"), "Hello from MARS\nobserved edit\n")?;
         let mut args = prefix.clone();
         args.extend(["--observe-changes", "--", "true"]);
         Cli::try_parse_from(args)?.run()?;
@@ -7062,7 +7062,7 @@ mod cli_integration_tests {
             let _error = error;
             let invoke = |observe: bool, command: &[&str]| -> Result<()> {
                 let mut args = vec![
-                    "maco".to_string(),
+                    "mars".to_string(),
                     "supervise".into(),
                     "journal-append".into(),
                     "--journal".into(),
@@ -7085,7 +7085,7 @@ mod cli_integration_tests {
                 args.extend(command.iter().map(|arg| (*arg).to_string()));
                 Cli::try_parse_from(args)?.run()
             };
-            let command = ["/bin/sh", "-c", "mkdir -p nested; printf 'Hello from MACO\\n' > nested/hello.txt; printf 'edited\\n' >> README.md; chmod +x nested/hello.txt"];
+            let command = ["/bin/sh", "-c", "mkdir -p nested; printf 'Hello from MARS\\n' > nested/hello.txt; printf 'edited\\n' >> README.md; chmod +x nested/hello.txt"];
             invoke(false, &command).unwrap();
             fs::write(cwd.join("README.md"), "native edit\n").unwrap();
             let native = [
@@ -7119,7 +7119,7 @@ mod cli_integration_tests {
             );
             assert_eq!(
                 fs::read_to_string(cwd.join("nested/hello.txt")).unwrap(),
-                "Hello from MACO\n"
+                "Hello from MARS\n"
             );
 
             // Refuse traversal declarations, journal aliases and observed symlinks.
@@ -7228,7 +7228,7 @@ mod cli_integration_tests {
     #[test]
     fn held_out_provider_routing_preserves_legacy_fake_opt_in() {
         let parsed = Cli::try_parse_from([
-            "maco",
+            "mars",
             "evaluation",
             "experiment",
             "manifest.json",
@@ -7295,8 +7295,8 @@ mod cli_integration_tests {
     #[test]
     fn literal_default_runtime_root_selector_accepts_one_descendant() {
         let config = literal_default_config_with_roots(&[
-            ("elsewhere", "/srv/maco/runtime"),
-            ("runtime", "/run/user/1000/maco/runtime"),
+            ("elsewhere", "/srv/mars/runtime"),
+            ("runtime", "/run/user/1000/mars/runtime"),
         ]);
         assert_eq!(
             select_literal_machine_global_runtime_root(&config, Path::new("/run/user/1000"))
@@ -7308,8 +7308,8 @@ mod cli_integration_tests {
     #[test]
     fn literal_default_runtime_root_selector_refuses_outside_sibling_and_broad_ancestor() {
         for root in [
-            "/srv/maco/runtime",
-            "/run/user/1001/maco/runtime",
+            "/srv/mars/runtime",
+            "/run/user/1001/mars/runtime",
             "/run/user",
         ] {
             let config = literal_default_config_with_roots(&[("runtime", root)]);
@@ -7325,12 +7325,12 @@ mod cli_integration_tests {
     fn literal_default_runtime_root_selector_refuses_duplicate_and_overlapping_candidates() {
         for roots in [
             vec![
-                ("runtime-a", "/run/user/1000/maco/runtime"),
-                ("runtime-b", "/run/user/1000/maco/runtime"),
+                ("runtime-a", "/run/user/1000/mars/runtime"),
+                ("runtime-b", "/run/user/1000/mars/runtime"),
             ],
             vec![
-                ("runtime-parent", "/run/user/1000/maco"),
-                ("runtime-child", "/run/user/1000/maco/runtime"),
+                ("runtime-parent", "/run/user/1000/mars"),
+                ("runtime-child", "/run/user/1000/mars/runtime"),
             ],
         ] {
             let config = literal_default_config_with_roots(&roots);
@@ -7356,7 +7356,7 @@ mod cli_integration_tests {
     #[test]
     fn inbox_resume_repair_parses_required_flags() {
         let args = resume_repair_args(&[
-            "maco",
+            "mars",
             "inbox",
             "resume-repair",
             "--run-id",
@@ -7396,7 +7396,7 @@ mod cli_integration_tests {
     #[test]
     fn inbox_run_rolling_quota_maps_default_and_explicit_windows() {
         let default_window = inbox_run_args(&[
-            "maco",
+            "mars",
             "inbox",
             "run",
             "--max-rolling-tokens",
@@ -7414,7 +7414,7 @@ mod cli_integration_tests {
         );
 
         let explicit_window = inbox_run_args(&[
-            "maco",
+            "mars",
             "inbox",
             "run",
             "--max-rolling-cost-usd",
@@ -7432,19 +7432,19 @@ mod cli_integration_tests {
         );
 
         let window_only =
-            inbox_run_args(&["maco", "inbox", "run", "--rolling-window-seconds", "3600"]);
+            inbox_run_args(&["mars", "inbox", "run", "--rolling-window-seconds", "3600"]);
         assert_eq!(window_only.rolling_budget.quota(), None);
     }
 
     #[test]
     fn inbox_run_rolling_quota_rejects_invalid_and_supervise_only_flags() {
         for argv in [
-            vec!["maco", "inbox", "run", "--max-rolling-tokens", "0"],
-            vec!["maco", "inbox", "run", "--max-rolling-cost-usd", "NaN"],
-            vec!["maco", "inbox", "run", "--rolling-window-seconds", "0"],
-            vec!["maco", "inbox", "run", "--max-tokens", "100"],
-            vec!["maco", "inbox", "run", "--max-cost-usd", "1.0"],
-            vec!["maco", "inbox", "run", "--max-duration-seconds", "60"],
+            vec!["mars", "inbox", "run", "--max-rolling-tokens", "0"],
+            vec!["mars", "inbox", "run", "--max-rolling-cost-usd", "NaN"],
+            vec!["mars", "inbox", "run", "--rolling-window-seconds", "0"],
+            vec!["mars", "inbox", "run", "--max-tokens", "100"],
+            vec!["mars", "inbox", "run", "--max-cost-usd", "1.0"],
+            vec!["mars", "inbox", "run", "--max-duration-seconds", "60"],
         ] {
             assert!(
                 Cli::try_parse_from(argv).is_err(),
@@ -7456,7 +7456,7 @@ mod cli_integration_tests {
     #[test]
     fn evaluation_rescore_parses_both_strict_result_families() {
         let evaluation = rescore_args(&[
-            "maco",
+            "mars",
             "evaluation",
             "rescore",
             "manifest.json",
@@ -7478,7 +7478,7 @@ mod cli_integration_tests {
         assert!(evaluation.json);
 
         let experiment = rescore_args(&[
-            "maco",
+            "mars",
             "evaluation",
             "rescore",
             "experiment-manifest.json",
@@ -7519,7 +7519,7 @@ mod cli_integration_tests {
     fn evaluation_rescore_requires_results_family_and_objective_profile() {
         for argv in [
             vec![
-                "maco",
+                "mars",
                 "evaluation",
                 "rescore",
                 "manifest.json",
@@ -7529,7 +7529,7 @@ mod cli_integration_tests {
                 "balanced-v1",
             ],
             vec![
-                "maco",
+                "mars",
                 "evaluation",
                 "rescore",
                 "manifest.json",
@@ -7539,7 +7539,7 @@ mod cli_integration_tests {
                 "balanced-v1",
             ],
             vec![
-                "maco",
+                "mars",
                 "evaluation",
                 "rescore",
                 "manifest.json",
@@ -7549,7 +7549,7 @@ mod cli_integration_tests {
                 "evaluation",
             ],
             vec![
-                "maco",
+                "mars",
                 "evaluation",
                 "rescore",
                 "manifest.json",
@@ -7579,7 +7579,7 @@ mod cli_integration_tests {
 
     const LAUNCH_RETENTION: [&str; 4] = [
         "--machine-global-config",
-        "/tmp/maco-machine-global.json",
+        "/tmp/mars-machine-global.json",
         "--machine-global-runtime-root-id",
         "runtime",
     ];
@@ -7591,7 +7591,7 @@ mod cli_integration_tests {
             vec!["--from-goal", "goal.txt"],
             vec!["--literal-goal", "inspect parser"],
         ] {
-            let mut argv = vec!["maco", "supervise", "run"];
+            let mut argv = vec!["mars", "supervise", "run"];
             argv.extend(source);
             argv.extend(LAUNCH_RETENTION);
             assert!(supervise_run_args(&argv).shared_account_trust.is_none());
@@ -7607,7 +7607,7 @@ mod cli_integration_tests {
 
     #[test]
     fn supervise_shared_account_trust_requires_a_file_argument() {
-        let mut argv = vec!["maco", "supervise", "run", "plan.json"];
+        let mut argv = vec!["mars", "supervise", "run", "plan.json"];
         argv.extend(LAUNCH_RETENTION);
         argv.push("--shared-account-trust");
         assert!(Cli::try_parse_from(argv).is_err());
@@ -7616,7 +7616,7 @@ mod cli_integration_tests {
     #[test]
     fn supervise_grok47_acp_qualification_is_explicit_cli_only() {
         let mut argv = vec![
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
@@ -7637,7 +7637,7 @@ mod cli_integration_tests {
     #[test]
     fn supervise_deepseek_qualification_requires_explicit_top_level_intake() {
         let mut argv = vec![
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
@@ -7676,7 +7676,7 @@ mod cli_integration_tests {
     #[test]
     fn supervise_run_parses_explicit_runtime_overrides_for_literal_and_goal_sources() {
         let literal = supervise_run_args(&[
-            "maco",
+            "mars",
             "supervise",
             "run",
             "--literal-goal",
@@ -7692,7 +7692,7 @@ mod cli_integration_tests {
         assert_eq!(literal.literal_goal.as_deref(), Some("Update README.md"));
 
         let from_goal = supervise_run_args(&[
-            "maco",
+            "mars",
             "supervise",
             "run",
             "--from-goal",
@@ -7711,7 +7711,7 @@ mod cli_integration_tests {
     #[test]
     fn supervise_run_parses_bounded_additional_runtime_bindings() {
         let args = supervise_run_args(&[
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
@@ -7736,7 +7736,7 @@ mod cli_integration_tests {
             PathBuf::from("/opt/grok")
         );
         assert!(Cli::try_parse_from([
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
@@ -7753,7 +7753,7 @@ mod cli_integration_tests {
     #[test]
     fn supervise_role_category_override_defaults_to_automatic() {
         let supervise = supervise_run_args(&[
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
@@ -7768,7 +7768,7 @@ mod cli_integration_tests {
     #[test]
     fn supervise_role_category_override_parses_operator_values() {
         let supervise = supervise_run_args(&[
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
@@ -7788,7 +7788,7 @@ mod cli_integration_tests {
     #[test]
     fn supervise_rejects_unknown_role_category() {
         let argv = [
-            "maco",
+            "mars",
             "supervise",
             "run",
             "plan.json",
@@ -7855,7 +7855,7 @@ mod cli_integration_tests {
     #[test]
     fn sync_coordination_configure_parses_repo_relative_config() {
         let parsed = Cli::try_parse_from([
-            "maco",
+            "mars",
             "sync",
             "coordination",
             "configure",
@@ -7881,7 +7881,7 @@ mod cli_integration_tests {
     #[test]
     fn sync_coordination_observe_parses() {
         let parsed = Cli::try_parse_from([
-            "maco",
+            "mars",
             "sync",
             "coordination",
             "observe",
@@ -7905,7 +7905,7 @@ mod cli_integration_tests {
     #[test]
     fn sync_takeover_remote_parses() {
         let parsed = Cli::try_parse_from([
-            "maco",
+            "mars",
             "sync",
             "takeover-remote",
             "--predecessor-run-identity",
@@ -7941,7 +7941,7 @@ mod cli_integration_tests {
     #[test]
     fn eval_harness_run_v2_subcommand_parses_manifest_and_json_flag() {
         let run = eval_harness_run_args(&[
-            "maco",
+            "mars",
             "eval-harness",
             "run-v2",
             "tests/fixtures/eval_harness/manifest-v2.json",
@@ -7954,7 +7954,7 @@ mod cli_integration_tests {
         assert!(run.json);
 
         let auto = eval_harness_run_args(&[
-            "maco",
+            "mars",
             "eval-harness",
             "run",
             "tests/fixtures/eval_harness/manifest-v2.json",

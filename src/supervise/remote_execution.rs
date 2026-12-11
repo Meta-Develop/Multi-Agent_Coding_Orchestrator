@@ -524,11 +524,11 @@ pub(super) const CANDIDATE_DIRECTORY: &str = "ssh-candidates";
 
 fn candidate_storage_parent(authenticator: &RepositoryAuthenticator) -> Result<SafeRoot> {
     authenticator.verify()?;
-    let maco = authenticator
+    let mars = authenticator
         .common_root()
         .open_or_create_direct_child_directory_pinned("maco")?;
     authenticator.verify()?;
-    Ok(maco)
+    Ok(mars)
 }
 
 /// Strictly verify the canonical candidate store without recovery fallbacks.
@@ -634,9 +634,9 @@ pub(super) fn cleaned_failure_host(
             use crate::safe_state::AtomicStateWriter;
 
             let authenticator = repository_auth_writer(repo)?.into_authenticator()?;
-            let maco = candidate_storage_parent(&authenticator)?;
+            let mars = candidate_storage_parent(&authenticator)?;
             let candidates =
-                maco.open_or_create_direct_child_directory_pinned(CANDIDATE_DIRECTORY)?;
+                mars.open_or_create_direct_child_directory_pinned(CANDIDATE_DIRECTORY)?;
             let candidate = candidates.reserve_direct_child_directory(CLEANED_CANDIDATE_KEY)?;
             let workspace = SafeRoot::open_or_create(candidate.path().join("workspace"))?;
             AtomicStateWriter::write(
@@ -1367,9 +1367,9 @@ fn canonical_candidate_store_absent(authenticator: &RepositoryAuthenticator) -> 
         authenticator.verify()?;
         return Ok(true);
     }
-    let maco = SafeRoot::open_existing(common.path().join("maco"))?;
-    let absent = !maco.direct_child_exists(CANDIDATE_DIRECTORY)?;
-    maco.verify()?;
+    let mars = SafeRoot::open_existing(common.path().join("maco"))?;
+    let absent = !mars.direct_child_exists(CANDIDATE_DIRECTORY)?;
+    mars.verify()?;
     authenticator.verify()?;
     Ok(absent)
 }

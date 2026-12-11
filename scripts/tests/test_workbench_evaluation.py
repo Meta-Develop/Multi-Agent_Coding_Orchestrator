@@ -67,7 +67,7 @@ class WorkbenchTests(unittest.TestCase):
             "limits": {"wall_time_seconds": 60, "max_dispatches": 8,
                        "max_tokens": 1000, "max_cost_usd": None},
             "budget_note": "Synthetic token limits; USD unavailable.",
-            "repetitions": 1, "arm_order": ["maco", "orca"],
+            "repetitions": 1, "arm_order": ["mars", "orca"],
             "tasks": [{"id": "bounded", "prompt": "Synthetic fixture change.", "scope": ["change.py"],
                        "acceptance_tests": [{"id": "check", "command": ["python3", "change.py"]}],
                        "quality_criteria": ["source and scope reviewed"]}],
@@ -89,7 +89,7 @@ class WorkbenchTests(unittest.TestCase):
         self.source = self.save(self.root / "synthetic-source.json", {
             "evidence_kind": "fixture", "notice": "Synthetic assertions, no measured outcomes."})
 
-    def run_document(self, arm="maco", status="completed"):
+    def run_document(self, arm="mars", status="completed"):
         run = WB.draft_run(self.plan, self.plan_path, "bounded", arm, 1)
         run["start"] = WB.reference(self.starts[arm])
         started = WB.timestamp(WB.load(self.starts[arm])["snapshot"]["captured_at"]) + timedelta(
@@ -148,12 +148,12 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(result["evidence_kind"], "fixture")
         self.assertFalse(result["superiority_established"])
         self.assertFalse(result["eligible_for_production_or_default_decisions"])
-        self.assertEqual(result["summaries"]["maco"]["completed_over_attempted"],
+        self.assertEqual(result["summaries"]["mars"]["completed_over_attempted"],
                          {"numerator": 1, "denominator": 1})
-        self.assertIsNone(result["summaries"]["maco"]["total_cost_usd"])
+        self.assertIsNone(result["summaries"]["mars"]["total_cost_usd"])
 
     def test_pair_requires_registered_order_and_serial_execution(self):
-        for order in (["maco", "orca"], ["orca", "maco"]):
+        for order in (["mars", "orca"], ["orca", "mars"]):
             self.plan["arm_order"] = order
             self.save(self.plan_path, self.plan)
             for arm in WB.ARMS:
@@ -209,11 +209,11 @@ class WorkbenchTests(unittest.TestCase):
             records.append(self.save(self.root / f"{arm}-record-2.json", {
                 "schema": "workbench_record_v1", "context": start["context"], "record": WB.reference(path)}))
         result = self.report(*records)
-        summary = result["summaries"]["maco"]
+        summary = result["summaries"]["mars"]
         self.assertEqual(summary["completed_over_attempted"], {"numerator": 1, "denominator": 2})
         self.assertEqual(summary["human_interventions_per_accepted_change"], {"numerator": 2, "denominator": 1})
         self.assertEqual(summary["total_elapsed_seconds"], 20)
-        self.assertEqual(result["pairs"][1]["arms"]["maco"]["status"], "timeout")
+        self.assertEqual(result["pairs"][1]["arms"]["mars"]["status"], "timeout")
 
     def test_missing_arm_stays_visible_and_unknown_is_not_zero(self):
         result = self.report(self.record(self.run_document()))
@@ -230,8 +230,8 @@ class WorkbenchTests(unittest.TestCase):
         run = self.run_document(status="failed")
         run["review"].update(verdict="rejected", reason="synthetic failure")
         result = self.report(self.record(run))
-        self.assertIsNone(result["summaries"]["maco"]["human_interventions_per_accepted_change"])
-        self.assertEqual(result["summaries"]["maco"]["observed_elapsed_seconds"], 10)
+        self.assertIsNone(result["summaries"]["mars"]["human_interventions_per_accepted_change"])
+        self.assertEqual(result["summaries"]["mars"]["observed_elapsed_seconds"], 10)
 
     def test_rejects_model_effort_limits_environment_and_test_mismatches(self):
         mutations = [
@@ -290,19 +290,19 @@ class WorkbenchTests(unittest.TestCase):
                     self.source.write_text("changed")
                 result = self.report(record)
                 self.assertEqual(result["matched_pairs"], 0)
-                self.assertEqual(result["pairs"][0]["arms"]["maco"]["status"], "unverifiable")
+                self.assertEqual(result["pairs"][0]["arms"]["mars"]["status"], "unverifiable")
                 self.assertTrue(result["rejected_records"])
                 self.save(self.source, {"evidence_kind": "fixture"})
 
     def test_duplicate_cells_are_all_rejected(self):
         record = self.record(self.run_document())
         result = self.report(record, record)
-        self.assertEqual(result["pairs"][0]["arms"]["maco"]["status"], "unverifiable")
+        self.assertEqual(result["pairs"][0]["arms"]["mars"]["status"], "unverifiable")
         self.assertIn("duplicate cell", result["rejected_records"][-1]["reason"])
 
     def test_wrong_base_dirty_start_and_reused_checkout_rejected(self):
         run = self.run_document()
-        start = WB.load(self.starts["maco"])
+        start = WB.load(self.starts["mars"])
         for field, value in (("commit", self.candidate), ("status_porcelain", " M change.py\n")):
             wrong = deepcopy(start)
             wrong["snapshot"][field] = value
@@ -319,7 +319,7 @@ class WorkbenchTests(unittest.TestCase):
     def test_snapshot_refuses_wrong_head_untracked_and_ignored_overlays(self):
         with self.assertRaises(ValueError):
             WB.snapshot(self.repo, self.plan)
-        checkout = self.root / "maco"
+        checkout = self.root / "mars"
         (checkout / "overlay.py").write_text("untracked")
         with self.assertRaises(ValueError):
             WB.snapshot(checkout, self.plan)
@@ -375,14 +375,14 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(json.loads(output)["context"]["evidence_kind"], "fixture")
         fixture_report = self.report(fixture_index)
         self.assertEqual(fixture_report["evidence_kind"], "fixture")
-        self.assertTrue(fixture_report["pairs"][0]["arms"]["maco"]["accepted"])
+        self.assertTrue(fixture_report["pairs"][0]["arms"]["mars"]["accepted"])
         # Real/fixture here are classification inputs to synthetic tests only.
         self.plan["evidence_kind"] = "real"
         self.save(self.plan_path, self.plan)
-        start = WB.load(self.starts["maco"])
-        start["context"] = WB.context(self.plan, self.plan_path, "bounded", "maco", 1)
+        start = WB.load(self.starts["mars"])
+        start["context"] = WB.context(self.plan, self.plan_path, "bounded", "mars", 1)
         start["snapshot"]["captured_at"] = "2000-01-01T00:00:00Z"
-        self.save(self.starts["maco"], start)
+        self.save(self.starts["mars"], start)
         run = self.run_document()
         run["sources"]["execution"] = [ref]
         path = self.save(self.root / "notice-run.json", run)
@@ -392,7 +392,7 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("fixture source", errors)
         self.assertFalse(index.exists())
-        cell = self.report(self.record(run))["pairs"][0]["arms"]["maco"]
+        cell = self.report(self.record(run))["pairs"][0]["arms"]["mars"]
         self.assertEqual(cell["status"], "unverifiable")
         self.assertIn("fixture source", cell["failure_reasons"][0])
         ordinary = self.save(self.root / "ordinary.json", {
@@ -407,7 +407,7 @@ class WorkbenchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 WB.load(bad)
         with self.assertRaises(ValueError):
-            self.check(WB.draft_run(self.plan, self.plan_path, "bounded", "maco", 1))
+            self.check(WB.draft_run(self.plan, self.plan_path, "bounded", "mars", 1))
         unknown = deepcopy(self.plan)
         unknown["production_eligible"] = True
         with self.assertRaises(ValueError):
@@ -422,17 +422,17 @@ class WorkbenchTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(WB.main(["record", str(self.plan_path), str(path),
                                       "--repo", str(self.repo), "--output", str(index)]), 0)
-        cell = self.report(index)["pairs"][0]["arms"]["maco"]
+        cell = self.report(index)["pairs"][0]["arms"]["mars"]
         self.assertEqual(cell["status"], "cancelled")
         self.assertFalse(cell["accepted"])
         run["execution"]["failure_reasons"] = ["changed evidence"]
         self.save(path, run)
-        self.assertEqual(self.report(index)["pairs"][0]["arms"]["maco"]["status"], "unverifiable")
+        self.assertEqual(self.report(index)["pairs"][0]["arms"]["mars"]["status"], "unverifiable")
 
     def test_unverifiable_usage_keeps_reported_terminal_failure(self):
         run = self.run_document(status="timeout")
         run["execution"]["tokens"] = None
-        cell = self.report(self.record(run))["pairs"][0]["arms"]["maco"]
+        cell = self.report(self.record(run))["pairs"][0]["arms"]["mars"]
         self.assertEqual(cell["status"], "unverifiable")
         self.assertEqual(cell["reported_status"], "timeout")
         self.assertEqual(cell["reported_failure_reasons"], ["synthetic timeout"])
@@ -457,7 +457,7 @@ class WorkbenchTests(unittest.TestCase):
                     self.assertEqual((status, errors), (1, ""))
                     report = json.loads(output)
                     self.assertEqual(report["matched_pairs"], 0)
-                    cell = report["pairs"][0]["arms"]["maco"]
+                    cell = report["pairs"][0]["arms"]["mars"]
                     self.assertEqual(cell["status"], "unverifiable")
                     self.assertEqual(cell["reported_status"], terminal)
                     self.assertEqual(cell["reported_failure_reasons"], [reason])
@@ -466,7 +466,7 @@ class WorkbenchTests(unittest.TestCase):
                     self.assertFalse(cell["accepted"])
                     for key in unknown:
                         self.assertIsNone(cell[key])
-                    summary = report["summaries"]["maco"]
+                    summary = report["summaries"]["mars"]
                     self.assertEqual(summary["attempted_verified"], 0)
                     self.assertEqual(summary["unverifiable"], 1)
                     self.assertIsNone(summary["total_elapsed_seconds"])
@@ -475,7 +475,7 @@ class WorkbenchTests(unittest.TestCase):
                     # Sealing incomplete telemetry still binds the original bytes.
                     run["execution"]["failure_reasons"] = ["altered"]
                     self.save(path, run)
-                    changed = self.report(index)["pairs"][0]["arms"]["maco"]
+                    changed = self.report(index)["pairs"][0]["arms"]["mars"]
                     self.assertIn("changed evidence", changed["failure_reasons"][0])
                     index.unlink()
 
@@ -503,14 +503,14 @@ class WorkbenchTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "https:ssh:file:fixture",
                                           "GIT_NO_LAZY_FETCH": "0", "GIT_TERMINAL_PROMPT": "1"}):
             with mock.patch.object(WB.subprocess, "run", return_value=mock.Mock(stdout=b"")) as run:
-                WB.git(self.root / "maco", "cat-file", "-p", self.base)
+                WB.git(self.root / "mars", "cat-file", "-p", self.base)
         env = run.call_args.kwargs["env"]
         self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "")
         self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
 
     def test_snapshot_uses_named_checkout_despite_ambient_git_state(self):
-        checkout = self.root / "maco"
+        checkout = self.root / "mars"
         decoy = self.root / "orca"
         _, decoy_git, _, _ = WB.repository_roots(decoy)
         ambient_config = self.root / "ambient-config"
@@ -585,15 +585,15 @@ class WorkbenchTests(unittest.TestCase):
 
         with mock.patch.object(WB.subprocess, "run", side_effect=inspect_command):
             with self.assertRaisesRegex(ValueError, "filter attributes"):
-                WB.snapshot(self.root / "maco", self.plan)
+                WB.snapshot(self.root / "mars", self.plan)
             attributes.unlink()
             reject_before_status = False
-            self.assertEqual(WB.snapshot(self.root / "maco", self.plan)["status_porcelain"], "")
+            self.assertEqual(WB.snapshot(self.root / "mars", self.plan)["status_porcelain"], "")
         self.assertTrue(any("check-attr" in command for command in commands))
         self.assertTrue(any("status" in command for command in commands))
 
     def test_normal_attributes_and_linked_index_are_inspected(self):
-        checkout = self.root / "maco"
+        checkout = self.root / "mars"
         (checkout / ".gitattributes").write_text("*.py text eol=lf\n")
         self.git("-C", str(checkout), "add", ".gitattributes")
         self.git("-C", str(checkout), "commit", "-qm", "fixture attributes")
@@ -705,7 +705,7 @@ class WorkbenchTests(unittest.TestCase):
     def test_explicit_repository_roots_and_unsupported_forms_fail_closed(self):
         plan = {**self.plan, "repository_base_snapshot": self.candidate}
         self.assertEqual(WB.snapshot(self.repo, plan)["checkout"], str(self.repo))
-        nested = self.root / "maco/nested"
+        nested = self.root / "mars/nested"
         nested.mkdir()
         with self.assertRaisesRegex(ValueError, "actual checkout root"):
             WB.snapshot(nested, self.plan)
@@ -719,14 +719,14 @@ class WorkbenchTests(unittest.TestCase):
             WB.snapshot(self.root / "orca", self.plan)
 
     def test_linked_worktree_requires_matching_backlink(self):
-        checkout = self.root / "maco"
+        checkout = self.root / "mars"
         _, gitdir, _, _ = WB.repository_roots(checkout)
         (gitdir / "gitdir").write_text(str(self.root / "orca/.git") + "\n")
         with self.assertRaisesRegex(ValueError, "does not bind --repo"):
             WB.snapshot(checkout, self.plan)
 
     def test_relative_linked_worktree_metadata_is_supported(self):
-        checkout = self.root / "maco"
+        checkout = self.root / "mars"
         _, gitdir, _, _ = WB.repository_roots(checkout)
         (checkout / ".git").write_text("gitdir: " + os.path.relpath(gitdir, checkout) + "\n")
         (gitdir / "gitdir").write_text(os.path.relpath(checkout / ".git", gitdir) + "\n")
@@ -735,14 +735,14 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(WB.snapshot(checkout, self.plan)["commit"], self.base)
 
     def test_linked_worktree_private_head_refs_are_refused(self):
-        checkout = self.root / "maco"
+        checkout = self.root / "mars"
         _, gitdir, _, _ = WB.repository_roots(checkout)
         (gitdir / "HEAD").write_text("ref: refs/worktree/fixture\n")
         with self.assertRaisesRegex(ValueError, "outside shared branch refs"):
             WB.snapshot(checkout, self.plan)
 
     def test_separate_gitdir_is_refused_without_repository_discovery(self):
-        checkout = self.root / "maco"
+        checkout = self.root / "mars"
         (checkout / ".git").write_text("gitdir: " + str(self.repo / ".git") + "\n")
         with self.assertRaisesRegex(ValueError, "separate Git directories"):
             WB.snapshot(checkout, self.plan)
@@ -817,11 +817,11 @@ class WorkbenchTests(unittest.TestCase):
                                         "--repo", self.repo, "--output", index)
                 self.assertEqual(status, 2)
                 self.assertFalse(index.exists())
-                cell = self.report(self.record(run))["pairs"][0]["arms"]["maco"]
+                cell = self.report(self.record(run))["pairs"][0]["arms"]["mars"]
                 self.assertEqual(cell["status"], "unverifiable")
 
     def test_start_refuses_hidden_tracked_changes(self):
-        checkout = self.root / "maco"
+        checkout = self.root / "mars"
         for flag in ("assume-unchanged", "skip-worktree"):
             with self.subTest(flag=flag):
                 self.git("-C", str(checkout), "update-index", "--" + flag, "change.py")
@@ -835,8 +835,8 @@ class WorkbenchTests(unittest.TestCase):
         self.plan_path.write_text(json.dumps(self.plan, indent=2))
         with self.assertRaisesRegex(ValueError, "binding mismatch"):
             self.check(run)
-        for task, arm, repetition in (("unknown", "maco", 1), ("bounded", "other", 1),
-                                      ("bounded", "maco", 2)):
+        for task, arm, repetition in (("unknown", "mars", 1), ("bounded", "other", 1),
+                                      ("bounded", "mars", 2)):
             with self.assertRaises(ValueError):
                 WB.context(self.plan, self.plan_path, task, arm, repetition)
 

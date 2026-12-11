@@ -329,7 +329,7 @@ pub fn commit_relative(worktree: &Path, relative: &str, contents: &str, message:
     index.write().expect("write agent index");
     let tree_id = index.write_tree().expect("write agent tree");
     let tree = repo.find_tree(tree_id).expect("find agent tree");
-    let signature = Signature::now("maco benchmark", "maco-benchmark@example.invalid")
+    let signature = Signature::now("mars benchmark", "mars-benchmark@example.invalid")
         .expect("envelope signature");
     let parent = repo
         .head()
@@ -347,8 +347,8 @@ pub fn commit_relative(worktree: &Path, relative: &str, contents: &str, message:
     .expect("commit envelope worktree change");
 }
 
-pub fn maco_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_maco"))
+pub fn mars_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_mars"))
 }
 
 pub fn write_cli_preview_watermark(
@@ -357,7 +357,7 @@ pub fn write_cli_preview_watermark(
     latencies: &OperationLatencies,
 ) {
     let output = timed(latencies, || {
-        Command::new(maco_bin())
+        Command::new(mars_bin())
             .arg("merge")
             .arg("preview")
             .arg(&lane.agent_id)
@@ -368,11 +368,11 @@ pub fn write_cli_preview_watermark(
             .arg("--json")
             .env("RUST_LOG", "off")
             .output()
-            .expect("spawn maco merge preview")
+            .expect("spawn mars merge preview")
     });
     if !output.status.success() {
         panic!(
-            "maco merge preview failed (status {:?}): stderr={} stdout={}",
+            "mars merge preview failed (status {:?}): stderr={} stdout={}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr),
             String::from_utf8_lossy(&output.stdout)
@@ -387,7 +387,7 @@ pub fn cli_merge_apply(
     latencies: &OperationLatencies,
 ) -> serde_json::Value {
     let output = timed(latencies, || {
-        Command::new(maco_bin())
+        Command::new(mars_bin())
             .arg("merge")
             .arg("apply")
             .arg(&lane.agent_id)
@@ -400,11 +400,11 @@ pub fn cli_merge_apply(
             .arg("--json")
             .env("RUST_LOG", "off")
             .output()
-            .expect("spawn maco merge apply")
+            .expect("spawn mars merge apply")
     });
     if !output.status.success() {
         panic!(
-            "maco merge apply failed (status {:?}): stderr={} stdout={}",
+            "mars merge apply failed (status {:?}): stderr={} stdout={}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr),
             String::from_utf8_lossy(&output.stdout)
@@ -425,16 +425,16 @@ pub fn cli_merge_apply(
     report
 }
 
-pub fn git_maco_state_bytes(repo_path: &Path) -> Option<u64> {
+pub fn git_mars_state_bytes(repo_path: &Path) -> Option<u64> {
     let git_dir = repo_path.join(".git");
     if !git_dir.is_dir() {
         return None;
     }
-    let maco = git_dir.join("maco");
-    if !maco.exists() {
+    let mars = git_dir.join("maco");
+    if !mars.exists() {
         return Some(0);
     }
-    Some(directory_bytes(&maco))
+    Some(directory_bytes(&mars))
 }
 
 fn directory_bytes(path: &Path) -> u64 {

@@ -11,7 +11,7 @@ async fn perform<T: Send + 'static>(
 ) -> Result<T, WorkbenchError> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut service = state.0.lock().map_err(|_| {
-            super::workbench::error("unavailable", "Workbench is unavailable. Restart MACO.")
+            super::workbench::error("unavailable", "Workbench is unavailable. Restart MARS.")
         })?;
         action(&mut service)
     })

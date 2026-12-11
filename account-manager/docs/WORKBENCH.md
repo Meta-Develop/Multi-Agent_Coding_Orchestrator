@@ -94,7 +94,7 @@ or an automatic replacement run.
 
 **Remember template choice** stores only
 `{version:1,template:<shipped ID>}` under
-`maco.workbench.v1.template-preference` in the app's WebView local storage,
+`mars.workbench.v1.template-preference` in the app's WebView local storage,
 outside target repositories. The read limit is 128 characters; unknown IDs,
 versions and extra fields are rejected. **Forget template preference** removes
 only that preference. No custom prompt history, chat/account data, native paths,
@@ -476,7 +476,7 @@ editor, browser or destination panel.
 
 The **Account Manager CI** workflow (`.github/workflows/account-manager.yml`)
 can produce an unsigned Windows x64 preview without compiling on the operator's
-machine. In the first-party `Meta-Develop/Multi-Agent_Coding_Orchestrator`
+machine. In the first-party `Meta-Develop/Multi-Agent_Runtime_System`
 repository, open **Actions → Account Manager CI → Run workflow**, select a
 reviewed branch/ref containing this workflow, enable **windows_preview**, and run.
 The input defaults to **false**. Pushes, PRs, and manual runs without the opt-in
@@ -488,7 +488,7 @@ Alternatively, from PowerShell with an already authenticated GitHub CLI, dispatc
 a reviewed branch (change `main` if needed):
 
 ```powershell
-$repo = 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
+$repo = 'Meta-Develop/Multi-Agent_Runtime_System'
 $ref = 'main'
 gh workflow run account-manager.yml --repo $repo --ref $ref -f windows_preview=true
 if ($LASTEXITCODE -ne 0) { throw 'Dispatch failed' }
@@ -506,7 +506,7 @@ launches the real production GUI only for the bounded first-run smoke below. It
 does not connect to Orca or an account authority.
 
 ```powershell
-$repo = 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
+$repo = 'Meta-Develop/Multi-Agent_Runtime_System'
 $runId = Read-Host 'Run ID from the dispatched workflow URL'
 gh run view $runId --repo $repo --json status,conclusion --jq '{status, conclusion}'
 if ($LASTEXITCODE -ne 0) { throw 'Cannot read workflow status' }

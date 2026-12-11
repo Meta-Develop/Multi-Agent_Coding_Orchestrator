@@ -1,7 +1,7 @@
 # First-run setup
 
 Install the global `mars` CLI using the [packaging guide](PACKAGING.md)
-([CLI packaging #220](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/220)).
+([CLI packaging #220](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/220)).
 Prepare Git, a supported provider CLI and account, an explicitly selected
 repository, and owner-private persistent control state and temporary storage.
 Keep credentials in the provider's supported sign-in storage, never in setup JSON.

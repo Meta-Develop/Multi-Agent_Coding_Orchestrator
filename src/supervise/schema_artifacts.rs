@@ -29,7 +29,7 @@ pub(super) fn write_plan_snapshot(
 pub(super) fn operator_pricing_plan_schema_value() -> serde_json::Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/operator-pricing-plan-v1.schema.json",
+        "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/operator-pricing-plan-v1.schema.json",
         "title": "Optional operator pricing fields for supervisor plans",
         "description": "Contract for the optional pricing-field envelope extracted from a supervisor plan; other plan fields are outside this schema.",
         "type": "object",
@@ -564,11 +564,11 @@ pub(super) fn worktree_writable_admission_schema_value() -> serde_json::Value {
 }
 
 pub(super) fn supervisor_final_report_schema_value() -> serde_json::Value {
-    const SCHEMA_ID: &str = "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/supervisor-final-report-v1.schema.json";
+    const SCHEMA_ID: &str = "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/supervisor-final-report-v1.schema.json";
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": SCHEMA_ID,
-        "title": "MACO Newly Finalized Supervisor Report v1",
+        "title": "MARS Newly Finalized Supervisor Report v1",
         "description": "Contract for newly finalized `supervisor-final.json` reports. Historical top-level version-1 reports that predate finalized economics telemetry are outside this publication contract.",
         "type": "object",
         "additionalProperties": false,
@@ -644,8 +644,8 @@ pub(super) fn supervisor_collect_report_schema_value() -> serde_json::Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": SUPERVISOR_COLLECT_SCHEMA_ID,
-        "title": "MACO Supervisor Collect Report v1",
-        "description": "Lifecycle-aware public output from `maco supervise collect`. Finalized reports preserve the historical supervisor-final v1 fields; nonfinal states are explicit incomplete snapshots.",
+        "title": "MARS Supervisor Collect Report v1",
+        "description": "Lifecycle-aware public output from `mars supervise collect`. Finalized reports preserve the historical supervisor-final v1 fields; nonfinal states are explicit incomplete snapshots.",
         "type": "object",
         "additionalProperties": false,
         "required": required,
@@ -3347,7 +3347,7 @@ pub(super) fn codex_response_format_schema(
     Ok(authoritative)
 }
 
-const CODEX_SERDE_OPTION_PROJECTION: &str = "x-maco-serde-option";
+const CODEX_SERDE_OPTION_PROJECTION: &str = "x-mars-serde-option";
 
 fn remove_parent_process_usage_from_child_schema(schema: &mut serde_json::Value) {
     match schema {
@@ -4941,61 +4941,35 @@ pub(super) fn read_supervisor_final_report(
 pub(super) fn read_finalized_supervisor_report(
     repo: &Path,
     run_id: &RunId,
-    run_dir: &Path,
 ) -> Result<Option<SupervisorFinalReport>> {
-    let run_metadata = match fs::symlink_metadata(run_dir) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to inspect supervisor run directory {}",
-                    run_dir.display()
-                )
-            })
-        }
+    let Some(run) = resolve_supervisor_run(repo, run_id)? else {
+        return Ok(None);
     };
-    validate_active_artifact_run_dir(run_dir, &run_metadata)?;
-    if crate::artifacts::finalization_marker_present(repo, RunArtifactFamily::Supervise, run_id)? {
-        let reader = ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, run_id)
-            .with_context(|| {
-                format!(
-                    "supervisor run '{}' is not a verified finalized artifact",
-                    run_id.as_str()
-                )
-            })?;
-        let report = read_supervisor_final_report(&reader)?;
-        super::target_containment::verify_researcher_inputs(&reader, &report)?;
-        Ok(Some(report))
-    } else {
-        Ok(None)
+    if !crate::artifacts::finalization_marker_present(repo, RunArtifactFamily::Supervise, run_id)? {
+        return Ok(None);
     }
+    read_marked_supervisor_report(repo, run_id, &run).map(Some)
 }
 
-fn validate_active_artifact_run_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        bail!(
-            "supervisor run path is not a nofollow directory: {}",
-            path.display()
-        );
+pub(super) fn read_marked_supervisor_report(
+    repo: &Path,
+    run_id: &RunId,
+    run: &SafeRoot,
+) -> Result<SupervisorFinalReport> {
+    let reader =
+        ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, run_id).with_context(|| {
+            format!(
+                "supervisor run '{}' is not a verified finalized artifact",
+                run_id.as_str()
+            )
+        })?;
+    reader.verify_run_directory(run)?;
+    let report = read_supervisor_final_report(&reader)?;
+    if &report.run_id != run_id {
+        bail!("authenticated supervisor final report has a foreign run identity");
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            bail!(
-                "supervisor run directory is not owned by the effective user: {}",
-                path.display()
-            );
-        }
-        if metadata.permissions().mode() & 0o777 != 0o700 {
-            bail!(
-                "supervisor run directory is not owner-private: {}",
-                path.display()
-            );
-        }
-    }
-    Ok(())
+    super::target_containment::verify_researcher_inputs(&reader, &report)?;
+    Ok(report)
 }
 
 pub(super) fn write_artifact_json<T: Serialize>(
@@ -5634,11 +5608,11 @@ mod selection_schema_tests {
             stderr: "version mismatch".to_string(),
             sandbox_denials: vec![SandboxDenialEvidence {
                 boundary: crate::external_agent::SandboxDenialBoundary::InnerCodex,
-                policy_id: "maco_external_codex_inner_v1".to_string(),
+                policy_id: "mars_external_codex_inner_v1".to_string(),
                 operation: crate::external_agent::SandboxDeniedOperation::Write,
                 // Sandbox-denial evidence uses workspace-relative '/' wire paths
                 // on every host; native PathBuf::join would change this on Windows.
-                path: Some(PathBuf::from(".maco/schema-test")),
+                path: Some(PathBuf::from(".mars/schema-test")),
                 retryability: crate::external_agent::SandboxDenialRetryability::NotRetryable,
             }],
             environment_preflight_results: vec![EnvironmentPreflightResult {
@@ -5731,7 +5705,7 @@ mod selection_schema_tests {
         explicit_null_worker["commands_run"][0]["sandbox_denials"][0]["boundary"] =
             json!("outer_systemd");
         explicit_null_worker["commands_run"][0]["sandbox_denials"][0]["policy_id"] =
-            json!("maco_external_codex_outer_systemd_v1");
+            json!("mars_external_codex_outer_systemd_v1");
         explicit_null_worker["commands_run"][0]["sandbox_denials"][0]["operation"] =
             json!("establish_boundary");
         explicit_null_worker["commands_run"][0]["sandbox_denials"][0]["path"] = json!(null);
@@ -6114,7 +6088,7 @@ mod selection_schema_tests {
             requested_model: Some("grok-4.6".to_string()),
             requested_effort: Some("xhigh".to_string()),
             client_resolved_model: GrokAcpParentResolvedField::Known(
-                "maco-fixture-synthetic-4.6".to_string(),
+                "mars-fixture-synthetic-4.6".to_string(),
             ),
             client_resolved_effort: GrokAcpParentResolvedField::Known("xhigh".to_string()),
             resolution_status: "complete".to_string(),
@@ -6464,7 +6438,7 @@ mod selection_schema_tests {
             "target_path": null, "assigned_paths": ["README.md"],
             "semantic_symbols": [], "semantic_modules": [], "files_changed": ["README.md"],
             "commands_run": [{"command": ["git", "diff", "--check"],
-                "cwd": "/private/run/.maco/worktrees/repo/readme-worker",
+                "cwd": "/private/run/.mars/worktrees/repo/readme-worker",
                 "status": "succeeded", "exit_code": 0, "timeout_seconds": 30,
                 "duration_ms": 1, "timed_out": false, "stdout": "", "stderr": "",
                 "environment_preflight_results": [], "environment_failures": []}],
@@ -6523,7 +6497,7 @@ mod selection_schema_tests {
 
     #[test]
     fn generated_complete_contracts_match_tracked_schemas() -> Result<()> {
-        if std::env::var_os("MACO_REGENERATE_REPORT_SCHEMAS").as_deref()
+        if std::env::var_os("MARS_REGENERATE_REPORT_SCHEMAS").as_deref()
             == Some(std::ffi::OsStr::new("1"))
         {
             for (name, schema) in [

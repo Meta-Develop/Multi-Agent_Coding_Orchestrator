@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/merge-apply-report-v2.schema.json",
-  "title": "MACO Merge Apply Report v2",
-  "description": "Current v2 contract for mandatory-reviewed `maco merge apply --json`. Ordinary reports are bound to an exact reviewed candidate, safety result, and review intent; review-evidence failures use a disjoint version-2 structured refusal envelope without a fabricated preview.",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/merge-apply-report-v2.schema.json",
+  "title": "MARS Merge Apply Report v2",
+  "description": "Current v2 contract for mandatory-reviewed `mars merge apply --json`. Ordinary reports are bound to an exact reviewed candidate, safety result, and review intent; review-evidence failures use a disjoint version-2 structured refusal envelope without a fabricated preview.",
   "type": "object",
   "additionalProperties": false,
   "properties": {

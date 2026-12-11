@@ -82,8 +82,8 @@ fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Res
     };
     assert_ne!(fs::metadata(&repo)?.dev(), fs::metadata(fast.path())?.dev());
     let xdg = temp.path().join("config");
-    fs::create_dir_all(xdg.join("maco"))?;
-    let config_path = xdg.join("maco/machine-global.json");
+    fs::create_dir_all(xdg.join("mars"))?;
+    let config_path = xdg.join("mars/machine-global.json");
     let base_config: Value =
         serde_json::from_slice(&fs::read(write_test_machine_global_config(&repo)?)?)?;
     let plan_command = || {
@@ -93,8 +93,8 @@ fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Res
             .arg(&repo)
             .arg(&plan)
             .env("XDG_CONFIG_HOME", &xdg)
-            .env_remove("MACO_MACHINE_GLOBAL_CONFIG")
-            .env_remove("MACO_SUPERVISE_WORKTREE_ROOT");
+            .env_remove("MARS_MACHINE_GLOBAL_CONFIG")
+            .env_remove("MARS_SUPERVISE_WORKTREE_ROOT");
         command
     };
     let legacy = plan_command().output()?;
@@ -112,23 +112,23 @@ fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Res
         assert_eq!(output.stdout, legacy.stdout);
     }
     assert_eq!(fs::read_dir(fast.path())?.count(), 0);
-    assert!(!repo.join(".maco/worktrees").exists());
+    assert!(!repo.join(".mars/worktrees").exists());
     let output = plan_command()
-        .env("MACO_SUPERVISE_WORKTREE_ROOT", fast.path())
+        .env("MARS_SUPERVISE_WORKTREE_ROOT", fast.path())
         .output()?;
     assert_eq!(output.stdout, legacy.stdout);
     assert!(output.status.success(), "{:?}", output);
     let output = plan_command()
-        .env("MACO_SUPERVISE_WORKTREE_ROOT", "")
+        .env("MARS_SUPERVISE_WORKTREE_ROOT", "")
         .output()?;
     assert!(!output.status.success(), "{:?}", output);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("invalid MACO_SUPERVISE_WORKTREE_ROOT")
+        String::from_utf8_lossy(&output.stderr).contains("invalid MARS_SUPERVISE_WORKTREE_ROOT")
     );
     let output = plan_command()
         .arg("--worktree-root")
         .arg(fast.path())
-        .env("MACO_SUPERVISE_WORKTREE_ROOT", "")
+        .env("MARS_SUPERVISE_WORKTREE_ROOT", "")
         .output()?;
     assert!(output.status.success(), "{:?}", output);
     assert_eq!(output.stdout, legacy.stdout);
@@ -159,13 +159,13 @@ fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Res
             .arg("--machine-global-config")
             .arg(&config_path)
             .args(["--machine-global-runtime-root-id", "runtime"])
-            .env_remove("MACO_SUPERVISE_WORKTREE_ROOT")
+            .env_remove("MARS_SUPERVISE_WORKTREE_ROOT")
             .output()?;
         assert!(!output.status.success(), "{:?}", output);
         assert!(String::from_utf8_lossy(&output.stderr).contains("supervisor_worktree_root"));
     }
     assert!(!missing.exists());
-    assert!(!repo.join(".maco/o2/runs/bad-placement").exists());
+    assert!(!repo.join(".mars/o2/runs/bad-placement").exists());
     let config_alias = temp.path().join("config-alias.json");
     symlink(&config_path, &config_alias)?;
     for invalid_config in [config_alias, temp.path().join("absent-config.json")] {
@@ -212,7 +212,7 @@ fn configured_off_volume_worktree_root_supervise_run_and_remove() -> Result<()> 
         .arg("--machine-global-config")
         .arg(config_path)
         .args(["--machine-global-runtime-root-id", "runtime"])
-        .env_remove("MACO_SUPERVISE_WORKTREE_ROOT")
+        .env_remove("MARS_SUPERVISE_WORKTREE_ROOT")
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -229,7 +229,7 @@ fn configured_off_volume_worktree_root_supervise_run_and_remove() -> Result<()> 
         "expected lane build configuration in the configured root: {stdout}"
     );
     assert!(!fast.path().join("placed-child").exists());
-    assert!(!repo.join(".maco/worktrees").exists());
+    assert!(!repo.join(".mars/worktrees").exists());
     assert!(Repository::open(&repo)?.worktrees()?.is_empty());
     Ok(())
 }
@@ -334,7 +334,7 @@ fn explicit_mixed_runtime_binding_errors_never_reserve_or_launch() -> Result<()>
         }
         let stderr = run_failure_stderr(&args)?;
         assert!(stderr.contains(expected), "expected {expected}: {stderr}");
-        assert!(!repo.join(".maco/o2/runs/invalid-mixed-bindings").exists());
+        assert!(!repo.join(".mars/o2/runs/invalid-mixed-bindings").exists());
     }
     Ok(())
 }
@@ -458,7 +458,7 @@ fn selection_only_reports_all_override_failures_without_dispatch() -> Result<()>
         assert!(entry["decision"]["input_digests"]["priors"]["value"].is_string());
     }
     assert!(
-        !repo_path.join(".maco").exists(),
+        !repo_path.join(".mars").exists(),
         "selection-only must not create checkpoints, reservations, or dispatch artifacts"
     );
     assert_eq!(fs::read(repo.path().join("index"))?, index_before);
@@ -505,7 +505,7 @@ fn fake_runtime_never_executes_codex_bin_or_task_text_and_is_never_publishable()
     let head_before = repo.head()?.target().context("HEAD target")?;
     let index_path = repo.path().join("index");
     let index_before = fs::read(&index_path).context("read index")?;
-    let scratch = repo_path.join(".maco/preexisting-runtime.txt");
+    let scratch = repo_path.join(".mars/preexisting-runtime.txt");
     fs::create_dir_all(scratch.parent().context("runtime scratch parent")?)?;
     fs::write(&scratch, "preserve\n").context("write scratch")?;
 
@@ -567,7 +567,7 @@ fn fake_runtime_never_executes_codex_bin_or_task_text_and_is_never_publishable()
     assert_eq!(fs::read(&index_path)?, index_before);
     assert_eq!(repo.head()?.target(), Some(head_before));
     assert!(repo_path
-        .join(".maco/o2/runs/deterministic-fake-invariant")
+        .join(".mars/o2/runs/deterministic-fake-invariant")
         .exists());
     Ok(())
 }
@@ -581,7 +581,7 @@ fn deterministic_fake_cli_emits_stable_shape_artifacts_and_cleans_claims() -> Re
     let temp = TempDir::new().context("tempdir")?;
     let repo_path = create_committed_repo(temp.path())?;
     fs::write(
-        repo_path.join("maco-objective-profiles.json"),
+        repo_path.join("mars-objective-profiles.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": 1,
             "profiles": [
@@ -676,9 +676,9 @@ fn deterministic_fake_cli_emits_stable_shape_artifacts_and_cleans_claims() -> Re
         Some(2)
     );
     let final_report =
-        repo_path.join(".maco/o2/runs/deterministic-shape/reports/supervisor-final.json");
+        repo_path.join(".mars/o2/runs/deterministic-shape/reports/supervisor-final.json");
     assert!(final_report.exists());
-    let run_root = repo_path.join(".maco/o2/runs/deterministic-shape");
+    let run_root = repo_path.join(".mars/o2/runs/deterministic-shape");
     assert!(run_root.exists());
 
     let claims = run_success_json(&["sync", "status", "--repo", path_str(&repo_path)?, "--json"])?;
@@ -729,7 +729,7 @@ fn deterministic_fake_cli_persists_a_direct_worker_report_without_an_orchestrato
     assert_eq!(report["success"], true);
     assert_eq!(report["publishable"], false);
 
-    let run_root = repo_path.join(".maco/o2/runs/direct-worker-fake");
+    let run_root = repo_path.join(".mars/o2/runs/direct-worker-fake");
     let raw_report: Value = serde_json::from_slice(&fs::read(
         run_root.join("evidence/incoming/direct-worker.json"),
     )?)?;
@@ -939,7 +939,7 @@ fn primary_worktree_cli_requires_plan_and_flag_and_rejects_invalid_scope() -> Re
         "unexpected missing-flag refusal: {missing_flag}"
     );
     assert!(!repo_path
-        .join(".maco/o2/runs/primary-cli-missing-flag")
+        .join(".mars/o2/runs/primary-cli-missing-flag")
         .exists());
 
     let ordinary_plan_path = temp.path().join("ordinary.json");
@@ -964,7 +964,7 @@ fn primary_worktree_cli_requires_plan_and_flag_and_rejects_invalid_scope() -> Re
         "unexpected missing-declaration refusal: {missing_declaration}"
     );
     assert!(!repo_path
-        .join(".maco/o2/runs/primary-cli-missing-declaration")
+        .join(".mars/o2/runs/primary-cli-missing-declaration")
         .exists());
 
     for (name, execution_target, expected) in [
@@ -1027,7 +1027,7 @@ fn supervise_plan_literal_new_file_emits_parent_gated_direct_worker_contract() -
     let goal_path = temp.path().join("literal-new-file.md");
     fs::write(
         &goal_path,
-        "Create a new file named LITERAL_E2E.md containing exactly one line: MACO literal routing reached the terminal worker.\n",
+        "Create a new file named LITERAL_E2E.md containing exactly one line: MARS literal routing reached the terminal worker.\n",
     )?;
 
     let plan = run_success_json(&[
@@ -1046,7 +1046,7 @@ fn supervise_plan_literal_new_file_emits_parent_gated_direct_worker_contract() -
     let worker = &assignments[0];
     assert_eq!(worker["id"], "assignment-001");
     assert_eq!(worker["phase"], "execution");
-    assert_eq!(worker["task"], "Create a new file named LITERAL_E2E.md containing exactly one line: MACO literal routing reached the terminal worker.");
+    assert_eq!(worker["task"], "Create a new file named LITERAL_E2E.md containing exactly one line: MARS literal routing reached the terminal worker.");
     assert_eq!(worker["role"], "worker");
     assert_eq!(worker["role_category"], "non_delegating_terminal_worker");
     assert_eq!(
@@ -1072,7 +1072,7 @@ fn supervise_plan_literal_new_file_emits_parent_gated_direct_worker_contract() -
         .as_str()
         .context("literal assignment notes")?;
     let payload = notes
-        .strip_prefix("maco-preclaim-v1:")
+        .strip_prefix("mars-preclaim-v1:")
         .context("typed preclaim directive prefix")?;
     let directive: Value =
         serde_json::from_str(payload).context("typed preclaim directive JSON")?;
@@ -1089,7 +1089,7 @@ fn supervise_plan_literal_new_file_emits_parent_gated_direct_worker_contract() -
     );
     assert_eq!(
         contract["execution_assignment"]["task_sha256"],
-        "4ac87ed5a17996cca85967f242041325e8078cce281b1d9ca0c6719ef7d30541"
+        "3a1d89a69b36541bcd3152c515c45431c45996e6d808b48aefa7d706fe69a16a"
     );
     assert!(!repo_path.join("LITERAL_E2E.md").exists());
     Ok(())
@@ -1147,7 +1147,7 @@ fn supervise_plan_from_goal_emits_parent_gated_traceable_disjoint_workers() -> R
     assert_eq!(rust["task"], "Update the ok function in src/lib.rs.");
     assert_eq!(rust["semantic_symbols"], serde_json::json!(["crate::ok"]));
     assert_eq!(rust["semantic_modules"], serde_json::json!([]));
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
     Ok(())
 }
 
@@ -1243,7 +1243,7 @@ fn supervise_plan_from_goal_emits_scoped_coverage_gaps_and_run_refuses_unassesse
     );
     assert!(plan.get("task_routing_assessment").is_none());
     assert!(plan.get("resolved_routing_policy").is_some());
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
 
     let error = run_failure_stderr(&[
         "supervise",
@@ -1260,7 +1260,7 @@ fn supervise_plan_from_goal_emits_scoped_coverage_gaps_and_run_refuses_unassesse
         error.contains("automatic task assessment is unassessed"),
         "normal from-goal intake must fail closed on unassessed gap documents: {error}"
     );
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
     assert_eq!(Repository::open(&repo_path)?.head()?.target(), head_before);
     assert_eq!(fs::read(repo.path().join("index"))?, index_before);
     assert_eq!(fs::read(repo_path.join("README.md"))?, readme_before);
@@ -1325,7 +1325,7 @@ fn supervise_run_from_goal_executes_the_same_validated_plan_and_preserves_primar
         expected_plan["assignments"].as_array().map(Vec::len)
     );
     let executed_plan: Value = serde_json::from_slice(&fs::read(
-        repo_path.join(".maco/o2/runs/goal-derived-supervise/assignments/supervisor-plan.json"),
+        repo_path.join(".mars/o2/runs/goal-derived-supervise/assignments/supervisor-plan.json"),
     )?)?;
     assert_eq!(executed_plan, expected_plan);
     assert_eq!(Repository::open(&repo_path)?.head()?.target(), head_before);
@@ -1446,7 +1446,7 @@ fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() 
         "CLI token ceiling must not block the first fake-backed dispatch: {report}"
     );
     let executed_plan: Value = serde_json::from_slice(&fs::read(
-        repo_path.join(".maco/o2/runs/goal-plan-max-tokens/assignments/supervisor-plan.json"),
+        repo_path.join(".mars/o2/runs/goal-plan-max-tokens/assignments/supervisor-plan.json"),
     )?)?;
     assert_eq!(
         executed_plan["run_budget"]["role_token_reservations"],
@@ -1481,7 +1481,7 @@ fn supervise_plan_plain_text_without_actionable_workstreams_is_an_error() -> Res
     assert!(error.contains("goal/spec produced no actionable workstreams"));
     assert!(error.contains("repository path, Rust module, or Rust symbol"));
     assert!(error.contains("documentation, policy, and script files are valid scopes"));
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
     Ok(())
 }
 
@@ -1527,7 +1527,7 @@ fn supervise_plan_plain_text_policy_and_script_paths_emit_workstreams() -> Resul
         ],
         [&["fragment-001"], &["fragment-002"]],
     )?;
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
     Ok(())
 }
 
@@ -1596,7 +1596,7 @@ fn supervise_plan_plain_text_gitignored_policy_path_emits_workstream() -> Result
         }])
     );
     assert!(plan.get("coverage_gaps").is_none());
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
     Ok(())
 }
 
@@ -1720,7 +1720,7 @@ fn supervise_plan_treats_nested_repositories_as_opaque_outer_inventory_boundarie
         "human plan must surface sorted bounded nested-boundary notes: {human_stdout}"
     );
     assert!(!human_stdout.contains("Planning inventory diagnostics:"));
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
     Ok(())
 }
 
@@ -1766,7 +1766,7 @@ fn supervise_plan_accepts_real_gitlink_and_root_gitmodules_without_nested_descen
     index.write()?;
     let tree_id = index.write_tree()?;
     let tree = outer.find_tree(tree_id)?;
-    let signature = Signature::now("maco test", "maco-test@example.invalid")?;
+    let signature = Signature::now("mars test", "mars-test@example.invalid")?;
     let parent = outer.head()?.peel_to_commit()?;
     outer.commit(
         Some("HEAD"),
@@ -1823,7 +1823,7 @@ fn supervise_plan_accepts_real_gitlink_and_root_gitmodules_without_nested_descen
     assert!(assigned_paths
         .iter()
         .all(|path| !path.starts_with("vendor/sdk")));
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
     Ok(())
 }
 
@@ -1900,7 +1900,7 @@ fn supervise_plan_inventory_failure_is_strict_in_human_and_json_modes() -> Resul
             "strict default must not silently fall back to prose-named paths: {stderr}"
         );
     }
-    assert!(!repo_path.join(".maco/o2").exists());
+    assert!(!repo_path.join(".mars/o2").exists());
     Ok(())
 }
 
@@ -2086,10 +2086,10 @@ fn run_intake_failure_stderr(args: &[&str], absent_executable: &Path) -> Result<
     // Control optional adapters without installing pins, probing providers, or reading accounts.
     let mut command = command_with_test_machine_global_binding(BIN, args);
     for name in [
-        "MACO_CLAUDE_BIN",
-        "MACO_CURSOR_BIN",
-        "MACO_GROK_BIN",
-        "MACO_GEMINI_BIN",
+        "MARS_CLAUDE_BIN",
+        "MARS_CURSOR_BIN",
+        "MARS_GROK_BIN",
+        "MARS_GEMINI_BIN",
     ] {
         command.env(name, absent_executable);
     }
@@ -2215,7 +2215,7 @@ fn normal_intake_cli_executable_precedence_case(case_index: usize) -> Result<()>
             .contains(path_str(expected_path)?),
         "{stderr}"
     );
-    assert!(!repo.join(".maco/o2/runs").join(run_id).exists());
+    assert!(!repo.join(".mars/o2/runs").join(run_id).exists());
     assert!(
         !marker.exists(),
         "screening refusal must precede executable launch"
@@ -2261,7 +2261,7 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
     );
     assert!(!literal.contains("CAM authority socket path"));
     assert!(!literal.contains("supervise run has no loadable plan at sniff time"));
-    assert!(!repo_path.join(".maco/o2/runs/literal-no-runtime").exists());
+    assert!(!repo_path.join(".mars/o2/runs/literal-no-runtime").exists());
 
     let goal_path = temp.path().join("run-goal.md");
     fs::write(&goal_path, "Update README.md.\n")?;
@@ -2289,7 +2289,7 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
     );
     assert!(!from_goal.contains("CAM authority socket path"));
     assert!(!repo_path
-        .join(".maco/o2/runs/from-goal-no-runtime")
+        .join(".mars/o2/runs/from-goal-no-runtime")
         .exists());
 
     assert!(!from_goal.contains("supervise run has no loadable plan at sniff time"));
@@ -2331,10 +2331,10 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
     assert!(!missing.contains("CAM authority socket path"));
     assert!(!unparsable_error.contains("CAM authority socket path"));
     assert!(!repo_path
-        .join(".maco/o2/runs/missing-plan-no-runtime")
+        .join(".mars/o2/runs/missing-plan-no-runtime")
         .exists());
     assert!(!repo_path
-        .join(".maco/o2/runs/unparsable-plan-no-runtime")
+        .join(".mars/o2/runs/unparsable-plan-no-runtime")
         .exists());
     assert_eq!(
         fs::symlink_metadata(&absent_parent).unwrap_err().kind(),
@@ -2347,7 +2347,7 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
 fn supervise_help_is_runtime_neutral() -> Result<()> {
     let top = Command::new(BIN).args(["--help"]).output()?;
     assert!(top.status.success());
-    let top_stdout = String::from_utf8(top.stdout).context("UTF-8 maco help")?;
+    let top_stdout = String::from_utf8(top.stdout).context("UTF-8 mars help")?;
     assert!(top_stdout.contains("supervisor-of-orchestrators"));
     assert!(
         !top_stdout.contains("Codex CLI supervisor-of-orchestrators"),
@@ -2392,13 +2392,13 @@ fn supervise_run_rejects_zero_bound_before_reserving_state_and_accepts_one() -> 
         "--json",
     ])?;
     assert!(zero_stderr.contains("--max-concurrent-children must be at least 1"));
-    assert!(!repo_path.join(".maco/o2/runs/bounded-zero").exists());
+    assert!(!repo_path.join(".mars/o2/runs/bounded-zero").exists());
     assert!(!repo_path
-        .join(".maco/worktrees/repo/bounded-child")
+        .join(".mars/worktrees/repo/bounded-child")
         .exists());
     let repo = Repository::open(&repo_path)?;
     assert!(repo
-        .find_branch("maco/bounded-child", git2::BranchType::Local)
+        .find_branch("mars/bounded-child", git2::BranchType::Local)
         .is_err());
     let claims = run_success_json(&["sync", "status", "--repo", path_str(&repo_path)?, "--json"])?;
     assert!(claims.as_array().context("claim status")?.is_empty());
@@ -2419,7 +2419,7 @@ fn supervise_run_rejects_zero_bound_before_reserving_state_and_accepts_one() -> 
     ])?;
     assert_eq!(one["success"], true);
     assert_eq!(one["runtime"], "fake");
-    assert!(repo_path.join(".maco/o2/runs/bounded-one").exists());
+    assert!(repo_path.join(".mars/o2/runs/bounded-one").exists());
     Ok(())
 }
 
@@ -2447,7 +2447,7 @@ fn supervise_run_executes_fake_runtime_with_explicit_and_auto_concurrency() -> R
         "--json",
     ])?;
     assert_eq!(explicit["success"], true);
-    assert!(repo_path.join(".maco/o2/runs/bounded-two").exists());
+    assert!(repo_path.join(".mars/o2/runs/bounded-two").exists());
 
     let auto_plan_path = temp.path().join("auto-run.json");
     write_simple_plan(&auto_plan_path, "auto-child")?;
@@ -2466,7 +2466,7 @@ fn supervise_run_executes_fake_runtime_with_explicit_and_auto_concurrency() -> R
         "--json",
     ])?;
     assert_eq!(automatic["success"], true);
-    assert!(repo_path.join(".maco/o2/runs/bounded-auto").exists());
+    assert!(repo_path.join(".mars/o2/runs/bounded-auto").exists());
     Ok(())
 }
 
@@ -2506,7 +2506,7 @@ fn supervise_run_id_reuse_is_refused_and_artifacts_remain_collectable() -> Resul
     ])?;
     assert_eq!(status["final_report_exists"], true);
     assert_eq!(status["repo"], ".");
-    assert_eq!(status["run_dir"], ".maco/o2/runs/artifact-run");
+    assert_eq!(status["run_dir"], ".mars/o2/runs/artifact-run");
     assert_eq!(status["final_report"]["success"], true);
     Ok(())
 }
@@ -2552,7 +2552,7 @@ fn fake_prompt_keeps_role_assignment_and_consultant_contract_as_data() -> Result
     ])?;
     assert_eq!(report["success"], true);
     let prompt = fs::read_to_string(
-        repo_path.join(".maco/o2/runs/prompt-contract/assignments/prompt-child.prompt.md"),
+        repo_path.join(".mars/o2/runs/prompt-contract/assignments/prompt-child.prompt.md"),
     )?;
     assert!(prompt.contains("child override $(touch must-not-run)"));
     assert!(prompt.contains("terminal worker/researcher"));
@@ -2601,7 +2601,7 @@ fn workerless_planning_cli_prompt_forbids_child_delegation_and_defers_review() -
     assert_eq!(report["success"], true);
 
     let prompt = fs::read_to_string(repo_path.join(
-        ".maco/o2/runs/workerless-planning-prompt/assignments/workerless-planning.prompt.md",
+        ".mars/o2/runs/workerless-planning-prompt/assignments/workerless-planning.prompt.md",
     ))?;
     assert!(prompt.contains("Workerless planning gate:"));
     assert!(prompt.contains("Stay read-only: do not edit files, apply patches"));
@@ -2807,7 +2807,7 @@ fn supervise_run_refuses_clean_stale_reused_child_worktree_before_execution() ->
     );
     assert_eq!(
         child_path,
-        repo_path.join(".maco/worktrees/repo/child-clean")
+        repo_path.join(".mars/worktrees/repo/child-clean")
     );
     assert!(child_path.is_dir());
     fs::write(repo_path.join("README.md"), "# advanced\n")?;
@@ -2828,7 +2828,7 @@ fn supervise_run_refuses_clean_stale_reused_child_worktree_before_execution() ->
     ])?;
     assert!(serde_json::to_string(&report)?.contains("stale-base"));
     assert!(!repo_path
-        .join(".maco/o2/runs/clean-stale/evidence/incoming/child-clean.json")
+        .join(".mars/o2/runs/clean-stale/evidence/incoming/child-clean.json")
         .exists());
     Ok(())
 }
@@ -2958,7 +2958,7 @@ fn security_document_describes_deterministic_fake_and_verified_codex_boundary() 
     assert!(security.contains("Fake supervisor runtime is deterministic"));
     assert!(security.contains("does not execute `--codex-bin`"));
     assert!(security.contains("can never produce publishable acceptance"));
-    assert!(security.contains("maco_external_codex"));
+    assert!(security.contains("mars_external_codex"));
     assert!(security.contains("strict-offline `--version` diagnostic"));
     assert!(security.contains("sibling `trusted/` and `incoming/` roots"));
     assert!(security.contains("Version 1 and version 2 checkpoints are unauthenticated"));
@@ -3138,32 +3138,32 @@ fn write_simple_plan(path: &Path, id: &str) -> Result<()> {
 
 #[cfg(unix)]
 fn copy_cargo_built_cli(root: &Path) -> Result<std::path::PathBuf> {
-    let mut source = fs::File::open(BIN).context("open Cargo-built maco executable")?;
+    let mut source = fs::File::open(BIN).context("open Cargo-built mars executable")?;
     let source_metadata = source
         .metadata()
-        .context("inspect Cargo-built maco executable")?;
-    let private_bin = root.join("maco-private-bin");
+        .context("inspect Cargo-built mars executable")?;
+    let private_bin = root.join("mars-private-bin");
     let mut destination = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&private_bin)
-        .context("create private maco test executable")?;
-    std::io::copy(&mut source, &mut destination).context("copy private maco test executable")?;
+        .context("create private mars test executable")?;
+    std::io::copy(&mut source, &mut destination).context("copy private mars test executable")?;
     destination
         .sync_all()
-        .context("sync private maco test executable")?;
+        .context("sync private mars test executable")?;
     fs::set_permissions(&private_bin, source_metadata.permissions())
-        .context("preserve private maco test executable permissions")?;
+        .context("preserve private mars test executable permissions")?;
     Ok(private_bin)
 }
 
 fn run_success_json(args: &[&str]) -> Result<Value> {
     let output = command_with_test_machine_global_binding(BIN, args)
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: stdout={} stderr={}",
+            "mars command failed: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -3174,9 +3174,9 @@ fn run_success_json(args: &[&str]) -> Result<Value> {
 fn run_failure_stderr(args: &[&str]) -> Result<String> {
     let output = command_with_test_machine_global_binding(BIN, args)
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
     if output.status.success() {
-        anyhow::bail!("maco command unexpectedly succeeded");
+        anyhow::bail!("mars command unexpectedly succeeded");
     }
     Ok(String::from_utf8_lossy(&output.stderr).into_owned())
 }
@@ -3184,9 +3184,9 @@ fn run_failure_stderr(args: &[&str]) -> Result<String> {
 fn run_failure_json(args: &[&str]) -> Result<Value> {
     let output = command_with_test_machine_global_binding(BIN, args)
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
     if output.status.success() {
-        anyhow::bail!("maco command unexpectedly succeeded");
+        anyhow::bail!("mars command unexpectedly succeeded");
     }
     serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
@@ -3261,7 +3261,7 @@ fn create_committed_repo_with_bin(root: &Path, bin: &Path) -> Result<std::path::
         anyhow::bail!("init failed: {}", String::from_utf8_lossy(&output.stderr));
     }
     fs::create_dir_all(repo_path.join("src"))?;
-    fs::write(repo_path.join(".gitignore"), ".maco/\n")?;
+    fs::write(repo_path.join(".gitignore"), ".mars/\n")?;
     fs::write(repo_path.join("README.md"), "# Smoke\n")?;
     fs::write(
         repo_path.join("src/lib.rs"),
@@ -3275,14 +3275,14 @@ fn create_committed_repo_with_bin(root: &Path, bin: &Path) -> Result<std::path::
 fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     // Writable child fixtures need the same local author as their baseline commit.
     let mut local = git2::Config::open(&repo.commondir().join("config"))?;
-    local.set_str("user.name", "maco test")?;
-    local.set_str("user.email", "maco-test@example.invalid")?;
+    local.set_str("user.name", "mars test")?;
+    local.set_str("user.email", "mars-test@example.invalid")?;
     let mut index = repo.index()?;
     index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
     index.write()?;
     let tree_id = index.write_tree()?;
     let tree = repo.find_tree(tree_id)?;
-    let signature = Signature::now("maco test", "maco-test@example.invalid")?;
+    let signature = Signature::now("mars test", "mars-test@example.invalid")?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(

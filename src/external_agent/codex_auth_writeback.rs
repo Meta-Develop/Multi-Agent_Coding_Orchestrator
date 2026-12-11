@@ -229,7 +229,7 @@ pub(super) fn write_back_rotated_codex_auth(
     if current != launch {
         return Ok(CodexAuthWriteBack::SourceChanged);
     }
-    let temp = parent.join(format!(".auth.json.maco-writeback-{}", std::process::id()));
+    let temp = parent.join(format!(".auth.json.mars-writeback-{}", std::process::id()));
     write_temp_and_rename(&temp, source, staged)?;
     directory
         .sync_all()
@@ -266,18 +266,18 @@ fn lock_codex_auth_leases() -> MutexGuard<'static, BTreeMap<PathBuf, CodexAuthLe
 fn log_write_back(outcome: Result<CodexAuthWriteBack>) {
     match outcome {
         Ok(CodexAuthWriteBack::Persisted) => tracing::info!(
-            actor = "maco-external-agent",
+            actor = "mars-external-agent",
             operation = "persist_rotated_codex_auth",
             "persisted rotated codex auth"
         ),
         Ok(CodexAuthWriteBack::SourceChanged) => tracing::warn!(
-            actor = "maco-external-agent",
+            actor = "mars-external-agent",
             operation = "persist_rotated_codex_auth",
             "codex auth source changed since launch"
         ),
         Ok(CodexAuthWriteBack::Unchanged) | Ok(CodexAuthWriteBack::NotApplicable) => {}
         Err(error) => tracing::warn!(
-            actor = "maco-external-agent",
+            actor = "mars-external-agent",
             operation = "persist_rotated_codex_auth",
             error = %format!("{error:#}"),
             "persisting rotated codex auth failed"
@@ -396,7 +396,7 @@ impl CodexAuthLease {
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(
-                actor = "maco-external-agent",
+                actor = "mars-external-agent",
                 operation = "persist_rotated_codex_auth",
                 error = %format!("{error:#}"),
                 "capture of staged codex auth failed"

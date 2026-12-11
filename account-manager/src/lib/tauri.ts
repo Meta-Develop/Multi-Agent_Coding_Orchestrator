@@ -337,13 +337,13 @@ export function ciReason(reason: string): string {
       'Head branch is protected, default, stale or protection is unverified.',
     ci_no_failure: 'No completed failed check at this head.',
     ci_ownership_unavailable:
-      'No unique eligible immutable MACO source assignment.',
+      'No unique eligible immutable MARS source assignment.',
     ci_unknown_observation:
       'Observation is absent or belongs to another workspace.',
     repository_mismatch:
       'Selected project is not the exact service repository root.',
     native_unsupported:
-      'Installed MACO does not support the required Inbox contract.',
+      'Installed MARS does not support the required Inbox contract.',
     stale_project: 'Project registration changed. Refresh Workbench.',
     stale_identity:
       'Service repository, root mapping or trusted configuration changed. Operator setup must be reconciled.',
@@ -367,7 +367,7 @@ export function ciReason(reason: string): string {
 }
 
 function journalKey(observation: InboxObservation): string {
-  return `maco.inbox.revision.v1:${observation.repository}:${observation.project_path}`
+  return `mars.inbox.revision.v1:${observation.repository}:${observation.project_path}`
 }
 export interface PendingInboxRevision {
   observation_id: string

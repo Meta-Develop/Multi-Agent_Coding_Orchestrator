@@ -1,4 +1,4 @@
-//! User-requested vendor UI handoff. Never pipe sign-in input or output to MACO.
+//! User-requested vendor UI handoff. Never pipe sign-in input or output to MARS.
 use super::{Provider, Result};
 use crate::workbench;
 use serde::Serialize;
@@ -240,7 +240,7 @@ mod windows {
         let mut info: ProcessInfo = unsafe { std::mem::zeroed() };
         // Crucially no STARTF_USESTDHANDLES or inherited handles: Windows gives
         // the console child its own CONIN$/CONOUT$. Stdio::null()/pipes would
-        // break device-code prompts or bring sign-in output into MACO.
+        // break device-code prompts or bring sign-in output into MARS.
         let flags = 0x00000400
             | if matches!(action, Action::Console(_)) {
                 0x00000010

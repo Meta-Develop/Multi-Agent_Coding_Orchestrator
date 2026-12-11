@@ -166,15 +166,15 @@ fn nested_command_environment_failures_are_recursively_sanitized_and_terminal() 
             plan: &plan,
             assignment: &assignment,
             assignment_metadata: &AssignmentMetadata::new(),
-            run_dir: Path::new("/tmp/maco-nested-environment-failure"),
-            worktree_path: Path::new("/tmp/maco-nested-environment-failure/worktree"),
+            run_dir: Path::new("/tmp/mars-nested-environment-failure"),
+            worktree_path: Path::new("/tmp/mars-nested-environment-failure/worktree"),
             child_report_path: Path::new(
-                "/tmp/maco-nested-environment-failure/reports/child-a.json",
+                "/tmp/mars-nested-environment-failure/reports/child-a.json",
             ),
             auditor_report_path: Path::new(
-                "/tmp/maco-nested-environment-failure/incoming/auditor.json",
+                "/tmp/mars-nested-environment-failure/incoming/auditor.json",
             ),
-            schema_path: Path::new("/tmp/maco-nested-environment-failure/schemas/auditor.json"),
+            schema_path: Path::new("/tmp/mars-nested-environment-failure/schemas/auditor.json"),
             child_report: &report,
         },
         &SupervisorFieldGuidePrompt::empty().expect("empty field guide"),
@@ -507,10 +507,42 @@ fn issue32_child_command_exceptions_are_exactly_assignment_derived_policy_paths(
 }
 
 #[test]
+fn dirty_primary_status_ignores_untracked_legacy_runtime_roots() {
+    let (_temp, path) = injected_repository();
+    let repo = crate::git_repository::open(&path).expect("open injected repository");
+    let excludes = repo.path().join("info/exclude");
+    fs::write(&excludes, "").expect("clear fixture Git excludes");
+    repo.config()
+        .expect("open fixture Git config")
+        .set_str(
+            "core.excludesFile",
+            excludes.to_str().expect("Git excludes path"),
+        )
+        .expect("use fixture Git excludes");
+    for root in [".maco", ".maco-cache"] {
+        fs::create_dir(path.join(root)).expect("create retained runtime root");
+        fs::write(path.join(root).join("state"), "retained\n")
+            .expect("write retained runtime file");
+    }
+
+    assert!(repository_dirty_paths(&repo, "inspect primary status")
+        .expect("read legacy-only primary status")
+        .is_empty());
+
+    fs::write(path.join("untracked.txt"), "ordinary\n").expect("write ordinary untracked file");
+    assert_eq!(
+        repository_dirty_paths(&repo, "inspect primary status").expect("read dirty primary status"),
+        vec![PathBuf::from("untracked.txt")]
+    );
+}
+
+#[test]
 fn issue32_permanent_controls_and_policy_root_are_never_write_exceptions() {
     for forbidden in [
         ".git",
         ".git/config",
+        ".mars/state.json",
+        ".mars-cache/index",
         ".maco/state.json",
         ".maco-cache/index",
         ".codex/config.toml",
@@ -551,7 +583,7 @@ fn issue32_auditor_is_read_only_while_incoming_report_remains_writable() {
         .collect::<Vec<_>>();
     let filesystem = argv
         .iter()
-        .find(|argument| argument.starts_with("permissions.maco_external_codex.filesystem="))
+        .find(|argument| argument.starts_with("permissions.mars_external_codex.filesystem="))
         .expect("filesystem permission config");
     assert!(
         filesystem.contains("\":workspace_roots\"={\".\"=\"read\"}"),
@@ -582,13 +614,13 @@ fn issue32_denials_propagate_deduplicate_round_trip_and_default() {
     let command = control_test_command(&workspace, &artifact_root);
     let outer = denial_fixture(
         SandboxDenialBoundary::OuterSystemd,
-        "maco_external_codex_outer_systemd_v1",
+        "mars_external_codex_outer_systemd_v1",
         None,
         SandboxDenialRetryability::NotRetryable,
     );
     let inner = denial_fixture(
         SandboxDenialBoundary::InnerCodex,
-        "maco_external_codex_inner_v1",
+        "mars_external_codex_inner_v1",
         Some("AGENTS.md"),
         SandboxDenialRetryability::RequiresDeclaredException,
     );
@@ -719,7 +751,7 @@ fn issue32_unsafe_denial_paths_do_not_serialize_absolute_host_paths() {
     let unsafe_path = "/home/operator/private/control";
     let denials = sandbox_denials_for_report(&[denial_fixture(
         SandboxDenialBoundary::InnerCodex,
-        "maco_external_codex_inner_v1",
+        "mars_external_codex_inner_v1",
         Some(unsafe_path),
         SandboxDenialRetryability::RequiresDeclaredException,
     )]);

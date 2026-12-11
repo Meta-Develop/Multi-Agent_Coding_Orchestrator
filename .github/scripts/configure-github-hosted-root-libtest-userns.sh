@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GitHub-hosted Ubuntu only: ADD a unique maco-ci AppArmor userns profile for
+# GitHub-hosted Ubuntu only: ADD a unique mars-ci AppArmor userns profile for
 # the source-built root libtest ELF. Do not run on developer or self-hosted hosts.
 set -euo pipefail
 
@@ -10,7 +10,7 @@ fi
 
 readonly PARSER=/usr/sbin/apparmor_parser
 readonly ABI_FILE=/etc/apparmor.d/abi/4.0
-readonly PROFILE_NAME=maco-ci-github-hosted-root-libtest
+readonly PROFILE_NAME=mars-ci-github-hosted-root-libtest
 readonly PROFILES_FS=/sys/kernel/security/apparmor/profiles
 readonly PYTHON=/usr/bin/python3
 readonly ROOT_PACKAGE_NAME=multi-agent-runtime-system
@@ -77,10 +77,10 @@ root_manifest="${workspace}/Cargo.toml"
 
 cd -- "${workspace}"
 
-metadata_out="$(mktemp "${RUNNER_TEMP}/maco-ci-root-libtest-metadata.XXXXXX")"
-metadata_err="$(mktemp "${RUNNER_TEMP}/maco-ci-root-libtest-metadata-err.XXXXXX")"
-discover_out="$(mktemp "${RUNNER_TEMP}/maco-ci-root-libtest-discover.XXXXXX")"
-discover_err="$(mktemp "${RUNNER_TEMP}/maco-ci-root-libtest-discover-err.XXXXXX")"
+metadata_out="$(mktemp "${RUNNER_TEMP}/mars-ci-root-libtest-metadata.XXXXXX")"
+metadata_err="$(mktemp "${RUNNER_TEMP}/mars-ci-root-libtest-metadata-err.XXXXXX")"
+discover_out="$(mktemp "${RUNNER_TEMP}/mars-ci-root-libtest-discover.XXXXXX")"
+discover_err="$(mktemp "${RUNNER_TEMP}/mars-ci-root-libtest-discover-err.XXXXXX")"
 remove_cargo_temps() {
   rm -f -- "${metadata_out}" "${metadata_err}" "${discover_out}" "${discover_err}"
 }
@@ -238,7 +238,7 @@ fingerprint_before="$(artifact_fingerprint "${canonical}")"
 printf 'root libtest artifact path=%s\n' "${canonical}"
 printf 'root libtest artifact identity before add:\n%s\n' "${fingerprint_before}"
 
-profile_file="$(mktemp "${RUNNER_TEMP}/maco-ci-root-libtest-userns.XXXXXX")"
+profile_file="$(mktemp "${RUNNER_TEMP}/mars-ci-root-libtest-userns.XXXXXX")"
 trap 'rm -f -- "${profile_file}"' EXIT
 [[ "$(stat -c '%u %a' "${profile_file}")" == "$(id -u) 600" ]] || \
   die "refusing: profile tempfile is not exclusively owned"
@@ -246,7 +246,7 @@ trap 'rm -f -- "${profile_file}"' EXIT
 cat >"${profile_file}" <<EOF
 abi <abi/4.0>,
 
-profile maco-ci-github-hosted-root-libtest ${canonical} flags=(default_allow) {
+profile mars-ci-github-hosted-root-libtest ${canonical} flags=(default_allow) {
   userns,
 }
 EOF

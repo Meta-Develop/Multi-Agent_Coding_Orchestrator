@@ -41,7 +41,7 @@ def target_path(value):
             "\\" not in value and not any(ord(c) < 32 for c in value),
             "Targets must be absolute Linux paths without controls or aliases")
     parts = value.split("/")[1:]
-    require(all(p and p not in (".", "..", ".git", ".maco", ".agents") for p in parts),
+    require(all(p and p not in (".", "..", ".git", ".mars", ".agents") for p in parts),
             "Root, traversal, empty components and control directories are refused")
     return value
 

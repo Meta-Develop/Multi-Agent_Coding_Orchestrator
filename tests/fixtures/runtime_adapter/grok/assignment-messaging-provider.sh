@@ -3,7 +3,7 @@
 # the confined external-agent launch, then emits the bounded streaming-json fixture.
 # POSIX sh only: ExternalGrok confinement admits this executable, not ambient interpreters.
 # Probe path and phase/filter live in an embedded manifest under the admitted worktree (verified
-# ExternalGrok clears arbitrary MACO_TEST_* parent env). Parent helper is subprocess-isolated.
+# ExternalGrok clears arbitrary MARS_TEST_* parent env). Parent helper is subprocess-isolated.
 set -eu
 [ "${1:-}" = "--no-auto-update" ] || exit 2
 shift
@@ -74,7 +74,7 @@ while [ "$#" -gt 0 ]; do
         --sandbox)
             [ "$#" -ge 2 ] || exit 1
             [ "$2" = "off" ] || {
-                printf '%s\n' "inner sandbox must be off under MACO containment" >&2
+                printf '%s\n' "inner sandbox must be off under MARS containment" >&2
                 exit 1
             }
             sandbox=$((sandbox + 1))
@@ -125,7 +125,7 @@ do
     }
 done
 
-FIXTURE_MANIFEST=@@MACO_ASSIGNMENT_MESSAGING_FIXTURE_MANIFEST@@
+FIXTURE_MANIFEST=@@MARS_ASSIGNMENT_MESSAGING_FIXTURE_MANIFEST@@
 if [ ! -r "$FIXTURE_MANIFEST" ]; then
     printf '%s\n' "missing assignment messaging fixture manifest" >&2
     exit 1
@@ -136,14 +136,14 @@ binary="${PROBE_BINARY:?missing PROBE_BINARY in fixture manifest}"
 filter="${EXACT_FILTER:?missing EXACT_FILTER in fixture manifest}"
 phase="${PHASE:?missing PHASE in fixture manifest}"
 result_file="${RESULT_FILE:?missing RESULT_FILE in fixture manifest}"
-export MACO_TEST_ASSIGNMENT_MESSAGING_CHILD=1
-export MACO_TEST_MESSAGING_PHASE="$phase"
-export MACO_TEST_RESULT_FILE="$result_file"
+export MARS_TEST_ASSIGNMENT_MESSAGING_CHILD=1
+export MARS_TEST_MESSAGING_PHASE="$phase"
+export MARS_TEST_RESULT_FILE="$result_file"
 if [ -n "${DISPOSABLE_PEER_PID:-}" ]; then
-    export MACO_TEST_DISPOSABLE_PEER_PID="$DISPOSABLE_PEER_PID"
+    export MARS_TEST_DISPOSABLE_PEER_PID="$DISPOSABLE_PEER_PID"
 else
-    unset MACO_TEST_DISPOSABLE_PEER_PID
+    unset MARS_TEST_DISPOSABLE_PEER_PID
 fi
 "$binary" --exact "$filter" --nocapture --quiet >&2
 
-printf '%s' @@MACO_ASSIGNMENT_MESSAGING_FIXTURE_STREAM@@
+printf '%s' @@MARS_ASSIGNMENT_MESSAGING_FIXTURE_STREAM@@

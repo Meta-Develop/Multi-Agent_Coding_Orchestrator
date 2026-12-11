@@ -1,7 +1,7 @@
 # Work-proposal tool restrictions
 
 This note answers one advertisement question for
-[`MACO_INTEGRATION.md`](../MACO_INTEGRATION.md) §6: can any current CAM
+[`MARS_INTEGRATION.md`](../MARS_INTEGRATION.md) §6: can any current CAM
 provider adapter **establish** provider tool restrictions sufficient to
 advertise `work-proposal`?
 
@@ -407,7 +407,7 @@ Conclusion: **stay-unadvertised**.
 ## 8. Risks and constraints
 
 - **Advertise nothing.** No provider on this list can prove the
-  conjunction in [`MACO_INTEGRATION.md`](../MACO_INTEGRATION.md) §6.
+  conjunction in [`MARS_INTEGRATION.md`](../MARS_INTEGRATION.md) §6.
   `work-proposal` stays unadvertised. `operation.prepare` stays decoded
   and `UnsupportedOperation`. `ADVERTISED_OPERATIONS` stays eight
   operations. This note is not authority to implement

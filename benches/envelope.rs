@@ -18,7 +18,7 @@
 //! 5th create while 4 lanes are retained.
 
 use crate::envelope_fixtures::{
-    cli_merge_apply, create_managed, eprint_identity_once, force_remove, git_maco_state_bytes,
+    cli_merge_apply, create_managed, eprint_identity_once, force_remove, git_mars_state_bytes,
     is_managed_worktree_lock_timeout, prepare_merge_lane, preview_merge, report_observed_latencies,
     reset_primary_hard, timed, timed_ok, try_force_remove, write_cli_preview_watermark,
     EnvelopeRepo, MergeLane, OperationLatencies, OutcomeCounters, MEDIUM_CLAIM_PATH,
@@ -115,10 +115,10 @@ pub fn worktree_lifecycle_s(criterion: &mut Criterion) {
             assert_eq!(probe_err, 0, "lifecycle probe must not fail");
             assert_eq!(probe_ok, worker_count as u64);
         }
-        if let Some(bytes) = git_maco_state_bytes(repo.repo_path()) {
+        if let Some(bytes) = git_mars_state_bytes(repo.repo_path()) {
             eprintln!(
                 "coordination_envelope cell=lifecycle_s workers={worker_count} \
-                 post_probe_git_maco_bytes={bytes} (optional authenticated-state growth)"
+                 post_probe_git_mars_bytes={bytes} (optional authenticated-state growth)"
             );
         }
 

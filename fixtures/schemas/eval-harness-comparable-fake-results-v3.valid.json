@@ -13,18 +13,18 @@
     "schema": "eval_harness_fake_execution_fixture_v1",
     "version": 1
   },
-  "manifest_digest": "5f236285376be728540f19175eb60e315890b1c6e246bb007fb937a959791992",
+  "manifest_digest": "ba73e53ec82b21061163093d34e02f4ffeb539b034ae00d1d7695d67408648f0",
   "manifest_schema": "eval_harness_manifest_v2",
   "objective_citation": {
-    "content_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
-    "id": "maco-default-objective-v2",
+    "content_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
+    "id": "mars-default-objective-v2",
     "source": "built_in",
     "version": 2
   },
   "objective_profile": {
     "profile": {
-      "content_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
-      "id": "maco-default-objective-v2",
+      "content_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
+      "id": "mars-default-objective-v2",
       "quality": {
         "anti_shortcut_percent": 25,
         "breadth_percent": 25,
@@ -46,8 +46,8 @@
     "source": "built_in"
   },
   "objective_selection": {
-    "profile_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
-    "profile_id": "maco-default-objective-v2",
+    "profile_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
+    "profile_id": "mars-default-objective-v2",
     "runner_up_profile_id": "quality-mix",
     "runner_up_score": 0.51375,
     "scores": {
@@ -173,18 +173,18 @@
         "deterministic_local_fake": true,
         "fixture_digest": "76d138e74c07dc404150e9b38d7fd6bb60db4e372965fb42acc3176733d62968",
         "fixture_version": 1,
-        "manifest_digest": "5f236285376be728540f19175eb60e315890b1c6e246bb007fb937a959791992",
+        "manifest_digest": "ba73e53ec82b21061163093d34e02f4ffeb539b034ae00d1d7695d67408648f0",
         "manifest_version": 2,
         "mix_digest": "46a08fdfe2c11d4ba8a01fdc2be4ede7648e88e92c6055f86be2089dad5db931",
         "network_access": false,
-        "objective_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
-        "objective_id": "maco-default-objective-v2",
+        "objective_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
+        "objective_id": "mars-default-objective-v2",
         "objective_source": "built_in",
         "provider_id": "local_fake",
         "real_provider_adapter_invoked": false,
         "state_isolation": "equivalent_isolated_in_memory"
       },
-      "record_fingerprint": "51a4210065917fc0efe66b3bb0c35b335da62d7a3c7d4b91d7ec7ba0e8c80c94",
+      "record_fingerprint": "ba37770eec87d934a6f09cfcb3b006edf184a0edba436893bf3695352cb19a14",
       "repetition": 1,
       "roles": [
         {
@@ -342,18 +342,18 @@
         "deterministic_local_fake": true,
         "fixture_digest": "76d138e74c07dc404150e9b38d7fd6bb60db4e372965fb42acc3176733d62968",
         "fixture_version": 1,
-        "manifest_digest": "5f236285376be728540f19175eb60e315890b1c6e246bb007fb937a959791992",
+        "manifest_digest": "ba73e53ec82b21061163093d34e02f4ffeb539b034ae00d1d7695d67408648f0",
         "manifest_version": 2,
         "mix_digest": "46a08fdfe2c11d4ba8a01fdc2be4ede7648e88e92c6055f86be2089dad5db931",
         "network_access": false,
-        "objective_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
-        "objective_id": "maco-default-objective-v2",
+        "objective_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
+        "objective_id": "mars-default-objective-v2",
         "objective_source": "built_in",
         "provider_id": "local_fake",
         "real_provider_adapter_invoked": false,
         "state_isolation": "equivalent_isolated_in_memory"
       },
-      "record_fingerprint": "e27613772155b77d830dda3834d300787910836661b0dde9468bba06d79d79fb",
+      "record_fingerprint": "8cd047af2b18a7904b976b9d4326e91aab12079e43d29c628dd924bf8459efd4",
       "repetition": 2,
       "roles": [
         {
@@ -511,18 +511,18 @@
         "deterministic_local_fake": true,
         "fixture_digest": "76d138e74c07dc404150e9b38d7fd6bb60db4e372965fb42acc3176733d62968",
         "fixture_version": 1,
-        "manifest_digest": "5f236285376be728540f19175eb60e315890b1c6e246bb007fb937a959791992",
+        "manifest_digest": "ba73e53ec82b21061163093d34e02f4ffeb539b034ae00d1d7695d67408648f0",
         "manifest_version": 2,
         "mix_digest": "de6950bc9c905a84c28f9dfac2edd2cb5b251fd33b747587e67be2b35b1a86bc",
         "network_access": false,
-        "objective_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
-        "objective_id": "maco-default-objective-v2",
+        "objective_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
+        "objective_id": "mars-default-objective-v2",
         "objective_source": "built_in",
         "provider_id": "local_fake",
         "real_provider_adapter_invoked": false,
         "state_isolation": "equivalent_isolated_in_memory"
       },
-      "record_fingerprint": "4fba70c248cd80e22c677932274d37c48138330fe06f3de382c6dc45ee47a63f",
+      "record_fingerprint": "c1d1ab0a604fa38c14b63bca9638f5d5e1b879ddf6f3eace55ee304b8d658e5a",
       "repetition": 1,
       "roles": [
         {
@@ -680,18 +680,18 @@
         "deterministic_local_fake": true,
         "fixture_digest": "76d138e74c07dc404150e9b38d7fd6bb60db4e372965fb42acc3176733d62968",
         "fixture_version": 1,
-        "manifest_digest": "5f236285376be728540f19175eb60e315890b1c6e246bb007fb937a959791992",
+        "manifest_digest": "ba73e53ec82b21061163093d34e02f4ffeb539b034ae00d1d7695d67408648f0",
         "manifest_version": 2,
         "mix_digest": "de6950bc9c905a84c28f9dfac2edd2cb5b251fd33b747587e67be2b35b1a86bc",
         "network_access": false,
-        "objective_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
-        "objective_id": "maco-default-objective-v2",
+        "objective_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
+        "objective_id": "mars-default-objective-v2",
         "objective_source": "built_in",
         "provider_id": "local_fake",
         "real_provider_adapter_invoked": false,
         "state_isolation": "equivalent_isolated_in_memory"
       },
-      "record_fingerprint": "6fac9de497a9ca25329e150da2b8fa0ad8f75b7f33a7ce5ca3a348206dea6f11",
+      "record_fingerprint": "92312863764983e70597ba6b70abce8759cdcacfe2a86422e6c41f1f5490bbdf",
       "repetition": 2,
       "roles": [
         {

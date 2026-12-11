@@ -1845,8 +1845,8 @@ fn ssh_executor_selection_json() -> Value {
             "endpoint": "build.example.invalid",
             "user": "runner",
             "port": 22,
-            "helper": "/usr/libexec/maco-helper",
-            "root": "/srv/maco"
+            "helper": "/usr/libexec/mars-helper",
+            "root": "/srv/mars"
         }
     })
 }
@@ -1916,7 +1916,7 @@ fn explicit_ssh_selection_roundtrips_and_never_falls_back() {
         ("endpoint", json!("other.example.invalid")),
         ("user", json!("other-runner")),
         ("port", json!(2222)),
-        ("helper", json!("/opt/maco-helper")),
+        ("helper", json!("/opt/mars-helper")),
         ("root", json!("/srv/other")),
     ] {
         let mut changed = document.clone();
@@ -1952,7 +1952,7 @@ fn explicit_ssh_selection_roundtrips_and_never_falls_back() {
         assert!(diagnostic.contains(expected), "{diagnostic}");
     }
     assert!(
-        !repo.join(".maco").exists(),
+        !repo.join(".mars").exists(),
         "refusal must precede worktree/artifact creation"
     );
 }
@@ -2704,7 +2704,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
 fn literal_existing_file_edit_lowers_to_direct_grok_eligible_worker() {
     skip_without_containment!();
     let (_temp, repo) = injected_repository();
-    let task = "In README.md, replace baseline with exactly: MACO literal routing reached the terminal worker. Verify the result with git diff --check and confirm README.md contains exactly that line.";
+    let task = "In README.md, replace baseline with exactly: MARS literal routing reached the terminal worker. Verify the result with git diff --check and confirm README.md contains exactly that line.";
     let mut plan =
         supervisor_plan_from_goal_spec(&repo, "", task).expect("plan literal existing-file edit");
     let [execution] = plan.assignments.as_slice() else {
@@ -3990,7 +3990,7 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
     let fixture_root = PathBuf::from(r"C:\tmp");
     #[cfg(not(windows))]
     let fixture_root = PathBuf::from("/tmp");
-    let run_dir = fixture_root.join("maco-run");
+    let run_dir = fixture_root.join("mars-run");
     let incoming = run_dir.join("incoming");
     let report_path = incoming.join("execution-child.json");
     let schema_path = run_dir
@@ -4000,8 +4000,8 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
     let auditor_schema_path = run_dir.join("schemas").join("auditor-report.schema.json");
     let worktree = WorktreeRecord {
         name: execution.id.clone(),
-        path: fixture_root.join("maco-nested-execution"),
-        branch: "maco/execution-child".to_string(),
+        path: fixture_root.join("mars-nested-execution"),
+        branch: "mars/execution-child".to_string(),
     };
     let claim = PathClaim {
         token: ClaimToken::from_u64(41),
@@ -5924,7 +5924,7 @@ fn process_role_usage_aggregation_prices_children_and_auditors() {
     assert!(incomplete[&AgentRole::Supervisor]
         .unavailable_reason
         .as_deref()
-        .is_some_and(|reason| reason.contains("at least one MACO-launched process")));
+        .is_some_and(|reason| reason.contains("at least one MARS-launched process")));
 }
 
 #[test]

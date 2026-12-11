@@ -21,9 +21,9 @@ pub(super) fn run_grok_preflight_hook() {
 #[ignore = "requires the exact installed Cursor pin and delegated user-systemd containment"]
 fn cursor_managed_actual_pinned_import_is_preconfined_and_parent_acked() -> Result<()> {
     const DEFAULT_ROOT: &str = "/nix/store/cfyqr2wp1rs4wmjqvm10fckkb3n566z0-cursor-cli-0-unstable-2026-04-08/share/cursor-agent";
-    const MARKER: &str = "MACO_CURSOR_PINNED_IMPORT_GATE1_PASS";
+    const MARKER: &str = "MARS_CURSOR_PINNED_IMPORT_GATE1_PASS";
     let root = PathBuf::from(
-        std::env::var_os("MACO_CURSOR_PINNED_ROOT_FOR_TEST")
+        std::env::var_os("MARS_CURSOR_PINNED_ROOT_FOR_TEST")
             .unwrap_or_else(|| OsString::from(DEFAULT_ROOT)),
     );
     let node = root.join("node");
@@ -136,7 +136,7 @@ fn cursor_providerless_offline_uds_profile_is_exact_and_rejects_foreign_endpoint
     let properties =
         crate::process_runner::cursor_providerless_offline_uds_systemd_properties_for_test(
             profile,
-            Path::new("/nix/store/maco-cursor-fixture/bin/node"),
+            Path::new("/nix/store/mars-cursor-fixture/bin/node"),
             &workspace,
         )?;
     assert_eq!(property(&properties, "PrivateNetwork")?, "yes");
@@ -161,7 +161,7 @@ fn cursor_providerless_offline_uds_profile_is_exact_and_rejects_foreign_endpoint
         bind_paths,
         BTreeSet::from([
             workspace.to_string_lossy().into_owned(),
-            "/run/user/1000/maco-test-runtime".to_string(),
+            "/run/user/1000/mars-test-runtime".to_string(),
         ])
     );
     let read_only_bindings = properties
@@ -216,7 +216,7 @@ fn cursor_providerless_offline_uds_profile_is_exact_and_rejects_foreign_endpoint
     let _foreign_listener = std::os::unix::net::UnixListener::bind(&foreign_socket)?;
     let error = crate::process_runner::cursor_providerless_offline_uds_systemd_properties_for_test(
         crate::process_runner::CursorProviderlessOfflineUdsProfile::read_write(&workspace),
-        Path::new("/nix/store/maco-cursor-fixture/bin/node"),
+        Path::new("/nix/store/mars-cursor-fixture/bin/node"),
         &workspace,
     )
     .expect_err("foreign workspace socket must refuse before launch");
@@ -256,12 +256,12 @@ fn cursor_managed_bootstrap_argv_roundtrips_utf8_and_escaped_controls() -> Resul
 #[ignore = "requires the exact installed Cursor pin and delegated user-systemd containment"]
 fn cursor_managed_worker_writes_only_assigned_path_and_runs_parent_owned_check() -> Result<()> {
     const DEFAULT_ROOT: &str = "/nix/store/cfyqr2wp1rs4wmjqvm10fckkb3n566z0-cursor-cli-0-unstable-2026-04-08/share/cursor-agent";
-    const MARKER: &str = "MACO_CURSOR_PROVIDERLESS_GATE2_PASS";
+    const MARKER: &str = "MARS_CURSOR_PROVIDERLESS_GATE2_PASS";
     const ASSIGNED: &str = "assigned.txt";
     const EXPECTED: &str = "managed Cursor providerless qualification\n";
 
     let root = PathBuf::from(
-        std::env::var_os("MACO_CURSOR_PINNED_ROOT_FOR_TEST")
+        std::env::var_os("MARS_CURSOR_PINNED_ROOT_FOR_TEST")
             .unwrap_or_else(|| OsString::from(DEFAULT_ROOT)),
     );
     let prefix = root
@@ -334,27 +334,27 @@ fn cursor_managed_worker_writes_only_assigned_path_and_runs_parent_owned_check()
             ("NO_COLOR".to_string(), "1".to_string()),
             ("TERM".to_string(), "dumb".to_string()),
             (
-                "MACO_CURSOR_PINNED_ROOT".to_string(),
+                "MARS_CURSOR_PINNED_ROOT".to_string(),
                 root.to_string_lossy().into_owned(),
             ),
             (
-                "MACO_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS".to_string(),
+                "MARS_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS".to_string(),
                 deadline_unix_millis.to_string(),
             ),
             (
-                "MACO_CURSOR_PROVIDERLESS_QUALIFICATION".to_string(),
+                "MARS_CURSOR_PROVIDERLESS_QUALIFICATION".to_string(),
                 "1".to_string(),
             ),
             (
-                "MACO_CURSOR_PROVIDERLESS_PATH".to_string(),
+                "MARS_CURSOR_PROVIDERLESS_PATH".to_string(),
                 ASSIGNED.to_string(),
             ),
             (
-                "MACO_CURSOR_PROVIDERLESS_TEXT_JSON".to_string(),
+                "MARS_CURSOR_PROVIDERLESS_TEXT_JSON".to_string(),
                 serde_json::to_string(EXPECTED)?,
             ),
             (
-                "MACO_CURSOR_PROVIDERLESS_WORKSPACE".to_string(),
+                "MARS_CURSOR_PROVIDERLESS_WORKSPACE".to_string(),
                 child.to_string_lossy().into_owned(),
             ),
         ])))
@@ -412,7 +412,7 @@ fn cursor_managed_worker_writes_only_assigned_path_and_runs_parent_owned_check()
         .collect();
     let bootstrap_refusal = diagnostic
         .lines()
-        .find_map(|line| line.strip_prefix("MACO_CURSOR_BOOTSTRAP_REFUSAL "))
+        .find_map(|line| line.strip_prefix("MARS_CURSOR_BOOTSTRAP_REFUSAL "))
         .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok());
     let known_refusal_codes: BTreeSet<_> =
         include_str!("../runtime_adapter/cursor/managed_bridge.cjs")
@@ -466,7 +466,7 @@ fn cursor_managed_worker_writes_only_assigned_path_and_runs_parent_owned_check()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         });
     eprintln!(
-        "MACO_CURSOR_PROVIDERLESS_CHILD_OUTCOME {}",
+        "MARS_CURSOR_PROVIDERLESS_CHILD_OUTCOME {}",
         serde_json::json!({
             "exit_code": output.status.and_then(|status| status.code()),
             "exit_signal": output.status.and_then(|status| {
@@ -489,7 +489,7 @@ fn cursor_managed_worker_writes_only_assigned_path_and_runs_parent_owned_check()
                 || stderr_bytes.len() > diagnostic_bytes.len(),
             "stderr_diagnostic_sha256": sha256_hex(diagnostic_bytes),
             "bootstrap_refusal_present": diagnostic.contains("managed Cursor bootstrap refused:")
-                || diagnostic.contains("MACO_CURSOR_BOOTSTRAP_REFUSAL "),
+                || diagnostic.contains("MARS_CURSOR_BOOTSTRAP_REFUSAL "),
             "bootstrap_record_parsed": bootstrap_refusal.is_some(),
             "bootstrap_refusal_code": bootstrap_code,
             "bootstrap_error_class": bootstrap_class,
@@ -1117,10 +1117,10 @@ fn read_only_researcher_app_server_selection_is_narrow_and_uses_read_permissions
     };
     let argv = codex_app_server_argv(&spec, &controls);
     assert_eq!(argv[0], "app-server");
-    assert!(argv.iter().any(|arg| arg == "permissions.maco_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\"}"));
+    assert!(argv.iter().any(|arg| arg == "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\"}"));
     assert!(argv
         .iter()
-        .any(|arg| arg == "permissions.maco_external_codex.network={enabled=false}"));
+        .any(|arg| arg == "permissions.mars_external_codex.network={enabled=false}"));
     let profile_workspace = tempfile::tempdir().expect("outer profile workspace");
     let mut profile_spec = spec.clone();
     profile_spec.cwd = profile_workspace.path().to_path_buf();
@@ -1279,14 +1279,14 @@ fn contained_read_only_terminal_app_server(
 import json, pathlib, sys
 mode, workspace, argv = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3:]
 assert argv[:3] == ["app-server", "--stdio", "--strict-config"]
-permissions = next(x for x in argv if x.startswith("permissions.maco_external_codex.filesystem="))
+permissions = next(x for x in argv if x.startswith("permissions.mars_external_codex.filesystem="))
 worker = mode.startswith("worker-")
 assert ('\":workspace_roots\"={\".\"=\"write\"}' if worker else '\":workspace_roots\"={\".\"=\"read\"}') in permissions
 if not worker:
     assert '\":workspace_roots\"={\".\"=\"write\"}' not in permissions
 for feature in ("multi_agent", "goals"):
     assert any(argv[i:i+2] == ["--disable", feature] for i in range(len(argv)-1))
-assert 'permissions.maco_external_codex.network={enabled=false}' in argv
+assert 'permissions.mars_external_codex.network={enabled=false}' in argv
 def receive():
     line = sys.stdin.readline()
     assert line, "unexpected client EOF"
@@ -1307,7 +1307,7 @@ send({"id":start["id"], "result":{
     "thread":{"id":"research-thread"}, "cwd":str(workspace),
     "model":"gpt-5.6-astra" if mode == "model-mismatch" else "gpt-5.6-sol", "reasoningEffort":None if mode == "unknown-effort" else ("high" if mode == "low-effort" else "xhigh"),
     "approvalPolicy":approval_policy, "approvalsReviewer":"user",
-    "activePermissionProfile":{"id":"maco_external_codex"}
+    "activePermissionProfile":{"id":"mars_external_codex"}
 }})
 turn = receive()
 assert turn["method"] == "turn/start"
@@ -1896,7 +1896,7 @@ fn repeated_retention_bound_writable_refusal_leaves_no_child_or_staging_residue(
     let context = test_review_context();
     let mut journal = RecordingPreActionJournal::default();
     let runtime_root = crate::process_runner::trusted_linux_runtime_root()?;
-    let staging_prefix = format!(".maco-external-output-{}-", std::process::id());
+    let staging_prefix = format!(".mars-external-output-{}-", std::process::id());
     let staging_roots = || -> Result<BTreeSet<OsString>> {
         let mut roots = BTreeSet::new();
         for entry in fs::read_dir(&runtime_root)? {
@@ -2048,7 +2048,7 @@ fn worktree_writable_codex_launch_is_not_blocked_by_coverage() -> Result<()> {
     let report = run_external_agent(&spec);
     let error = report.error.clone().unwrap_or_default();
     assert!(
-        !error.contains("does not guarantee a blocking MACO callback"),
+        !error.contains("does not guarantee a blocking MARS callback"),
         "worktree Codex must not be blocked by the old coverage bail: {error}"
     );
     assert!(
@@ -2226,7 +2226,7 @@ send({"id": thread_start["id"], "result": {
     "reasoningEffort": "xhigh",
     "approvalPolicy": "on-request",
     "approvalsReviewer": "user",
-    "activePermissionProfile": {"id": "maco_external_codex"},
+    "activePermissionProfile": {"id": "mars_external_codex"},
     "cwd": sys.argv[3]
 }})
 turn_start = receive()
@@ -2291,7 +2291,7 @@ if mode in ("decline", "protocol_loss"):
     assert first["params"]["threadId"] == "thread-contained"
     assert first["params"]["expectedTurnId"] == "turn-contained"
     assert "turnId" not in first["params"]
-    assert first["params"]["input"][0]["text"].startswith("MACO_GATE_DENIAL_V1\n")
+    assert first["params"]["input"][0]["text"].startswith("MARS_GATE_DENIAL_V1\n")
     send({"id": first["id"], "result": {}})
     decision = receive()
     assert decision["id"] == 77
@@ -3205,7 +3205,7 @@ fn worker_memory_max_bytes_reject_invalid_values_before_launch() -> Result<()> {
             None,
         )
         .expect_err("invalid Worker memory limit must refuse launch");
-        assert!(error.to_string().contains("MACO_WORKER_MEMORY_MAX_BYTES"));
+        assert!(error.to_string().contains("MARS_WORKER_MEMORY_MAX_BYTES"));
     }
     Ok(())
 }
@@ -3352,7 +3352,7 @@ fn worker_tasks_max_reject_invalid_values_before_launch() -> Result<()> {
             Some(OsStr::new(configured)),
         )
         .expect_err("invalid Worker task limit must refuse launch");
-        assert!(error.to_string().contains("MACO_WORKER_TASKS_MAX"));
+        assert!(error.to_string().contains("MARS_WORKER_TASKS_MAX"));
     }
     Ok(())
 }
@@ -3484,7 +3484,7 @@ fn worker_read_only_roots_reach_both_layers_with_exact_read_permission() -> Resu
     fs::create_dir(&root)?;
     let baseline = protected_worktree_controls_with_worker_roots(&command, None)?;
     let controls = protected_worktree_controls_with_worker_roots(&command, Some(root.as_os_str()))?;
-    let prefix = "permissions.maco_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},";
+    let prefix = "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},";
     let baseline_permissions = codex_filesystem_permissions(&command, &baseline);
     let expected = format!(
         "{prefix}{}=\"read\",{}",
@@ -4014,7 +4014,7 @@ fn codex_shell_policy_preserves_exact_managed_git_inputs_without_admitting_launc
                 "CODEX_ACCESS_TOKEN",
                 "AWS_SECRET_ACCESS_KEY",
                 "SSH_AUTH_SOCK",
-                "MACO_CAM_AUTHORITY_SOCKET",
+                "MARS_CAM_AUTHORITY_SOCKET",
                 "NODE_OPTIONS",
                 "ARBITRARY_INPUT",
             ] {
@@ -5405,13 +5405,13 @@ fn planning_and_execution_profiles_reach_actual_inner_argv_and_outer_systemd_pro
             .collect::<Vec<_>>();
         assert!(argv
             .iter()
-            .any(|argument| argument == "default_permissions=\"maco_external_codex\""));
+            .any(|argument| argument == "default_permissions=\"mars_external_codex\""));
         assert!(argv.iter().any(|argument| {
-            argument == "permissions.maco_external_codex.network={enabled=false}"
+            argument == "permissions.mars_external_codex.network={enabled=false}"
         }));
         let filesystem = argv
             .iter()
-            .find(|argument| argument.starts_with("permissions.maco_external_codex.filesystem="))
+            .find(|argument| argument.starts_with("permissions.mars_external_codex.filesystem="))
             .context("actual Codex argv filesystem profile")?;
         let (workspace_permission, forbidden_workspace_permission) = match access {
             WorkspaceAccess::ReadOnly => (
@@ -5712,8 +5712,8 @@ exec "$guard"
         &program,
         r#"#!/bin/sh
 set -u
-if [ -n "${MACO_EXTERNAL_PRIVATE_SOURCE:-}" ]; then
-  if test -r "$MACO_EXTERNAL_PRIVATE_SOURCE" || test -r "$MACO_EXTERNAL_CONTROL"; then exit 46; fi
+if [ -n "${MARS_EXTERNAL_PRIVATE_SOURCE:-}" ]; then
+  if test -r "$MARS_EXTERNAL_PRIVATE_SOURCE" || test -r "$MARS_EXTERNAL_CONTROL"; then exit 46; fi
   if test -r "$GIT_DIR/../worktree-state-binding-v1.json"; then exit 47; fi
   if printf 'tamper\n' >> "$GIT_DIR/HEAD" 2>/dev/null; then exit 48; fi
   if printf 'tamper\n' >> "$GIT_DIR/config" 2>/dev/null; then exit 49; fi
@@ -5766,11 +5766,11 @@ exit 0
     let mut environment = managed_git_environment_for_controls(git, &controls)?;
     if external {
         environment.insert(
-            "MACO_EXTERNAL_PRIVATE_SOURCE".into(),
+            "MARS_EXTERNAL_PRIVATE_SOURCE".into(),
             git.private_git_dir.display().to_string(),
         );
         environment.insert(
-            "MACO_EXTERNAL_CONTROL".into(),
+            "MARS_EXTERNAL_CONTROL".into(),
             git.storage_binding.parent.path().display().to_string(),
         );
     }
@@ -6102,7 +6102,7 @@ fn managed_child_import_rejects_extra_private_ref_surface_without_import() -> Re
             )?,
             RefMutation::RefLock => fs::write(
                 git.private_git_dir
-                    .join("refs/heads/maco-managed-child.lock"),
+                    .join("refs/heads/mars-managed-child.lock"),
                 format!("{private_head}\n"),
             )?,
         }
@@ -6915,9 +6915,9 @@ fn target_process_classification_types_only_environment_capability_failures() {
     };
     let environment = ProcessRunError::EnvironmentFailure {
         label: "external agent".to_string(),
-        command: "/tmp/maco-target/debug/probe".to_string(),
+        command: "/tmp/mars-target/debug/probe".to_string(),
         failure: Box::new(EnvironmentFailure::sandbox_unavailable(
-            "PrivateTmp hides /tmp/maco-target/debug/probe".to_string(),
+            "PrivateTmp hides /tmp/mars-target/debug/probe".to_string(),
         )),
         target_process_started: false,
     };
@@ -7662,7 +7662,7 @@ printf '{{"ok":true}}\n' > "$report"
     assert!(staging_root
         .file_name()
         .and_then(OsStr::to_str)
-        .is_some_and(|name| name.starts_with(".maco-external-output-")));
+        .is_some_and(|name| name.starts_with(".mars-external-output-")));
     assert!(!codex_home.starts_with(temp.path()));
     assert!(
         !codex_home.exists(),
@@ -7743,21 +7743,21 @@ done
         if let Some((name, lines)) = &fixture.rollout {
             script.push_str("mkdir -p \"$CODEX_HOME/sessions/2026/09/19\"\n");
             script.push_str(&format!(
-                "cat > \"$CODEX_HOME/sessions/2026/09/19/{name}\" <<'MACO_ROLLOUT'\n"
+                "cat > \"$CODEX_HOME/sessions/2026/09/19/{name}\" <<'MARS_ROLLOUT'\n"
             ));
             for line in lines {
                 script.push_str(line);
                 script.push('\n');
             }
-            script.push_str("MACO_ROLLOUT\n");
+            script.push_str("MARS_ROLLOUT\n");
         }
         script.push_str("printf '{\"ok\":true}\\n' > \"$report\"\n");
-        script.push_str("cat <<'MACO_STREAM'\n");
+        script.push_str("cat <<'MARS_STREAM'\n");
         for line in &fixture.stream {
             script.push_str(line);
             script.push('\n');
         }
-        script.push_str("MACO_STREAM\n");
+        script.push_str("MARS_STREAM\n");
         let agent = temp.join("fake-codex.sh");
         fs::write(&agent, script)?;
         fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
@@ -8368,7 +8368,7 @@ fn unbound_output_staging_cleanup_is_attributed_in_run_wire() -> Result<()> {
     assert_eq!(
         attribution,
         MachineGlobalBypassAttribution {
-            actor: "maco-external-agent".to_string(),
+            actor: "mars-external-agent".to_string(),
             operation: "delete_private_output_staging".to_string(),
             process_attribution: "not_process_observable".to_string(),
             reason: "no explicit machine-global config/root binding was supplied".to_string(),
@@ -8565,8 +8565,8 @@ fn environment_preflight_uses_the_target_runtime_context() {
     );
 
     let mut expected_environment = environment.clone();
-    expected_environment.insert(MACO_RUN_ID_ENV.to_string(), "run-31".to_string());
-    expected_environment.insert(MACO_TASK_ID_ENV.to_string(), "task-31".to_string());
+    expected_environment.insert(MARS_RUN_ID_ENV.to_string(), "run-31".to_string());
+    expected_environment.insert(MARS_TASK_ID_ENV.to_string(), "task-31".to_string());
     assert_eq!(
         prepared.environment,
         EnvironmentMode::ClearAndSet(expected_environment)
@@ -8577,7 +8577,7 @@ fn environment_preflight_uses_the_target_runtime_context() {
     assert!(prepared.private_runtime_codex_home);
     assert!(prepared.staged_codex_home().is_none());
 
-    let staged_home = Path::new("/run/user/1000/.maco-external-output-1-1/codex-home");
+    let staged_home = Path::new("/run/user/1000/.mars-external-output-1-1/codex-home");
     let staged = with_external_runtime_context(
         ProcessSpec::direct(
             "supervisor target",
@@ -8926,11 +8926,11 @@ fn supervisor_argv_enables_multi_agent_without_ephemeral() {
             "--cd",
             "/workspace",
             "-c",
-            "default_permissions=\"maco_external_codex\"",
+            "default_permissions=\"mars_external_codex\"",
             "-c",
-            "permissions.maco_external_codex.network={enabled=false}",
+            "permissions.mars_external_codex.network={enabled=false}",
             "-c",
-            "permissions.maco_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/run\"=\"write\"}",
+            "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/run\"=\"write\"}",
             "-c",
             "shell_environment_policy.inherit=\"all\"",
             "-c",
@@ -9306,7 +9306,7 @@ fn malformed_service_tier_input_fails_closed_without_reflection() {
         .to_string();
         assert_eq!(
             error,
-            "MACO_CODEX_SERVICE_TIER must be unset or exactly 'priority'"
+            "MARS_CODEX_SERVICE_TIER must be unset or exactly 'priority'"
         );
         if !malformed.is_empty() {
             assert!(!error.contains(malformed));
@@ -10114,10 +10114,10 @@ const WRITABLE_GROK_ACP_PRODUCTION_TEST_NAME: &str =
     "external_agent::tests::writable_grok_acp_run_external_agent_accepts_bounded_write_and_parent_evidence";
 #[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_ENV: &str =
-    "MACO_TEST_WRITABLE_GROK_ACP_PRODUCTION_HELPER";
+    "MARS_TEST_WRITABLE_GROK_ACP_PRODUCTION_HELPER";
 #[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT_ENV: &str =
-    "MACO_TEST_WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT";
+    "MARS_TEST_WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT";
 #[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT: &[u8] =
     b"writable Grok ACP production helper completed\n";
@@ -10148,7 +10148,7 @@ fn install_selected_writable_grok_acp_executable(
     fs::write(
         &provider_dst,
         format!(
-            "#!/bin/sh\nset -eu\nexport MACO_WRITABLE_GROK_ACP_FIXTURE_MODE='{escaped_mode}'\n[ ! -r '{hidden_auth}' ]\n{body}"
+            "#!/bin/sh\nset -eu\nexport MARS_WRITABLE_GROK_ACP_FIXTURE_MODE='{escaped_mode}'\n[ ! -r '{hidden_auth}' ]\n{body}"
         ),
     )?;
     fs::set_permissions(&provider_dst, fs::Permissions::from_mode(0o755))?;
@@ -11665,7 +11665,7 @@ printf '%s\n' '{"type":"end","stopReason":"end_turn","sessionId":"fixture-sessio
         &controls,
     )?;
     let SideEffectConfinementProfile::ExternalGrok(profile) = profile else {
-        bail!("expected MACO ExternalGrok confinement profile");
+        bail!("expected MARS ExternalGrok confinement profile");
     };
     assert_eq!(profile.workspace_access(), WorkspaceAccess::ReadWrite);
     let canonical_incoming = fs::canonicalize(&incoming)?;
@@ -11703,9 +11703,9 @@ printf '%s\n' '{"type":"end","stopReason":"end_turn","sessionId":"fixture-sessio
 }
 
 #[cfg(target_os = "linux")]
-const GROK_PRODUCTION_HELPER_ENV: &str = "MACO_TEST_GROK_PRODUCTION_HELPER";
+const GROK_PRODUCTION_HELPER_ENV: &str = "MARS_TEST_GROK_PRODUCTION_HELPER";
 #[cfg(target_os = "linux")]
-const GROK_PRODUCTION_HELPER_RECEIPT_ENV: &str = "MACO_TEST_GROK_PRODUCTION_HELPER_RECEIPT";
+const GROK_PRODUCTION_HELPER_RECEIPT_ENV: &str = "MARS_TEST_GROK_PRODUCTION_HELPER_RECEIPT";
 #[cfg(target_os = "linux")]
 const GROK_PRODUCTION_HELPER_RECEIPT: &[u8] = b"writable Grok production helper completed\n";
 #[cfg(target_os = "linux")]
@@ -12001,7 +12001,7 @@ printf '%s\n' '{"type":"end","stopReason":"end_turn","sessionId":"fixture-sessio
         &controls,
     )?;
     let SideEffectConfinementProfile::ExternalGrok(profile) = profile else {
-        bail!("expected MACO ExternalGrok confinement profile");
+        bail!("expected MARS ExternalGrok confinement profile");
     };
     assert_eq!(profile.workspace_access(), WorkspaceAccess::ReadWrite);
     let canonical_primary = fs::canonicalize(&primary)?;
@@ -13357,9 +13357,9 @@ fn codex_app_server_argv_preserves_the_external_codex_ceiling() {
     for required in [
             "approval_policy=\"on-request\"",
             "approvals_reviewer=\"user\"",
-            "default_permissions=\"maco_external_codex\"",
-            "permissions.maco_external_codex.network={enabled=false}",
-            "permissions.maco_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/run\"=\"write\"}",
+            "default_permissions=\"mars_external_codex\"",
+            "permissions.mars_external_codex.network={enabled=false}",
+            "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/run\"=\"write\"}",
             "shell_environment_policy.inherit=\"all\"",
             "shell_environment_policy.ignore_default_excludes=false",
             "shell_environment_policy.include_only=[\"HOME\",\"PATH\",\"TMPDIR\"]",
@@ -13424,8 +13424,8 @@ fn development_codex_network_changes_only_the_named_profile_network() -> Result<
             ),
         ] {
             let disabled =
-                OsString::from("permissions.maco_external_codex.network={enabled=false}");
-            let opt_in = OsString::from("permissions.maco_external_codex.network={enabled=true}");
+                OsString::from("permissions.mars_external_codex.network={enabled=false}");
+            let opt_in = OsString::from("permissions.mars_external_codex.network={enabled=true}");
             assert_eq!(before.iter().filter(|arg| **arg == disabled).count(), 1);
             let expected = before
                 .iter()
@@ -13487,7 +13487,7 @@ fn app_server_capability_uses_the_existing_external_codex_profile() -> Result<()
         "codex",
         &workspace,
         workspace.join("prompt.md"),
-        workspace.join(".maco/events.jsonl"),
+        workspace.join(".mars/events.jsonl"),
         incoming.join("report.json"),
         Duration::from_secs(1),
     );
@@ -13604,7 +13604,7 @@ fn external_errors_are_composed_and_success_requires_verified_empty_containment(
     report.codex_permissions = Some(CodexPermissionEvidence {
         codex_version: "0.142.3".to_string(),
         minimum_version: "0.138.0".to_string(),
-        permission_profile: "maco_external_codex".to_string(),
+        permission_profile: "mars_external_codex".to_string(),
         workspace_access: WorkspaceAccess::ReadWrite,
         network_enabled: false,
         argv_digest: "digest".to_string(),
@@ -13628,7 +13628,7 @@ fn fake_provider_lifecycle_is_listed_in_supervisor_repo_and_gc_after_exit() -> R
     let provider = child_repo.join("fake-provider.sh");
     fs::write(
             &provider,
-            "#!/bin/sh\nroot=${0%/*}\nprintf '%s\\n%s\\n' \"$MACO_RUN_ID\" \"$MACO_TASK_ID\" > \"$root/lifecycle-env\"\n: > \"$root/provider-started\"\nwhile [ ! -f \"$root/provider-release\" ]; do sleep 0.01; done\n",
+            "#!/bin/sh\nroot=${0%/*}\nprintf '%s\\n%s\\n' \"$MARS_RUN_ID\" \"$MARS_TASK_ID\" > \"$root/lifecycle-env\"\n: > \"$root/provider-started\"\nwhile [ ! -f \"$root/provider-release\" ]; do sleep 0.01; done\n",
         )?;
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700))?;
     let prompt = child_repo.join("prompt.md");
@@ -13693,7 +13693,7 @@ fn fake_provider_lifecycle_is_listed_in_supervisor_repo_and_gc_after_exit() -> R
     );
     assert!(registry.list(&AgentListFilter::default())?.is_empty());
     assert!(registry.registry_path().is_file());
-    assert!(!child_repo.join(".maco/agents/registry.json").exists());
+    assert!(!child_repo.join(".mars/agents/registry.json").exists());
     Ok(())
 }
 
@@ -14111,7 +14111,7 @@ fn explicit_custom_cannot_construct_provider_network_profile() {
 fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let temp_root = fs::canonicalize(temp.path())?;
-    for missing in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
+    for missing in [".git", ".mars", ".mars-cache", ".codex", ".agents"] {
         let workspace = temp.path().join(missing.trim_start_matches('.'));
         create_control_path_fixture(&workspace)?;
         let control = workspace.join(missing);
@@ -14143,9 +14143,9 @@ fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<
 fn parent_auditor_hidden_output_fixture() -> Result<(tempfile::TempDir, ExternalAgentCommand)> {
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("repo");
-    let workspace = temp.path().join("maco-review-lens-fixture");
+    let workspace = temp.path().join("mars-review-lens-fixture");
     let output =
-        repo.join(".maco/o2/runs/qual-1085-v6/incoming-assignment-0000-auditor/lens-0.json");
+        repo.join(".mars/o2/runs/qual-1085-v6/incoming-assignment-0000-auditor/lens-0.json");
     let mut command = ExternalAgentCommand::codex(
         "codex",
         &workspace,
@@ -14157,7 +14157,7 @@ fn parent_auditor_hidden_output_fixture() -> Result<(tempfile::TempDir, External
     .with_workspace_access(WorkspaceAccess::ReadOnly)
     .with_agent_lifecycle(&repo, "auditor", "qual-1085-v6", "assignment-0000-auditor")
     .with_hidden_root(&repo)
-    .with_hidden_root(repo.join(".maco/worktrees/assignment-0000"));
+    .with_hidden_root(repo.join(".mars/worktrees/assignment-0000"));
     command.assignment_process_launch_kind = Some(AssignmentProcessLaunchKind::ParentAuditor);
     Ok((temp, command))
 }
@@ -14166,7 +14166,7 @@ fn parent_auditor_hidden_output_fixture() -> Result<(tempfile::TempDir, External
 fn parent_auditor_hidden_incoming_requires_readonly_matching_launch_identity() -> Result<()> {
     let (_temp, command) = parent_auditor_hidden_output_fixture()?;
     let controls = ProtectedWorktreeControls::default();
-    let run = command.hidden_roots[0].join(".maco/o2/runs/qual-1085-v6");
+    let run = command.hidden_roots[0].join(".mars/o2/runs/qual-1085-v6");
     for name in ["incoming", "incoming-assignment-0000-auditor"] {
         let mut command = command.clone();
         command.output_last_message = run.join(name).join("lens-0.json");
@@ -14208,7 +14208,7 @@ fn parent_auditor_hidden_incoming_requires_canonical_run_and_scratch_layout() ->
     let (_temp, command) = parent_auditor_hidden_output_fixture()?;
     let repo = &command.hidden_roots[0];
     let controls = ProtectedWorktreeControls::default();
-    let run = repo.join(".maco/o2/runs/qual-1085-v6");
+    let run = repo.join(".mars/o2/runs/qual-1085-v6");
     for name in [
         "incoming",
         "incoming-assignment-0000-auditor",
@@ -14240,13 +14240,13 @@ fn parent_auditor_hidden_incoming_requires_canonical_run_and_scratch_layout() ->
         );
     }
     for relative in [
-        ".maco/o2/runs/qual-1085-v6",
+        ".mars/o2/runs/qual-1085-v6",
         "o2/runs/qual-1085-v6/incoming-assignment-0000-auditor",
-        ".maco/consult/runs/qual-1085-v6/incoming-assignment-0000-auditor",
-        ".maco/o2/runs/qual-1085-v6/extra/incoming-assignment-0000-auditor",
-        ".maco/o2/runs/qual-1085-v6/../incoming-assignment-0000-auditor",
-        ".maco/o2/runs/qual-1085-v6/extra/incoming",
-        ".maco/o2/qual-1085-v6/incoming",
+        ".mars/consult/runs/qual-1085-v6/incoming-assignment-0000-auditor",
+        ".mars/o2/runs/qual-1085-v6/extra/incoming-assignment-0000-auditor",
+        ".mars/o2/runs/qual-1085-v6/../incoming-assignment-0000-auditor",
+        ".mars/o2/runs/qual-1085-v6/extra/incoming",
+        ".mars/o2/qual-1085-v6/incoming",
     ] {
         let mut changed = command.clone();
         changed.output_last_message = repo.join(relative).join("lens-0.json");
@@ -14259,7 +14259,7 @@ fn parent_auditor_hidden_incoming_requires_canonical_run_and_scratch_layout() ->
         let mut changed = command.clone();
         changed.agent_lifecycle.as_mut().unwrap().run_id = run_id.into();
         changed.output_last_message = repo
-            .join(".maco/o2/runs")
+            .join(".mars/o2/runs")
             .join(run_id)
             .join("incoming-assignment-0000-auditor/lens-0.json");
         assert!(
@@ -14278,7 +14278,7 @@ fn parent_auditor_hidden_incoming_requires_canonical_run_and_scratch_layout() ->
 #[test]
 fn parent_auditor_hidden_incoming_never_exempts_external_control_state() -> Result<()> {
     let (_temp, command) = parent_auditor_hidden_output_fixture()?;
-    let run = command.hidden_roots[0].join(".maco/o2/runs/qual-1085-v6");
+    let run = command.hidden_roots[0].join(".mars/o2/runs/qual-1085-v6");
     for name in ["incoming", "incoming-assignment-0000-auditor"] {
         let mut command = command.clone();
         command.output_last_message = run.join(name).join("lens-0.json");
@@ -14308,7 +14308,7 @@ fn parent_auditor_hidden_incoming_never_exempts_external_control_state() -> Resu
 fn staged_artifact_root_rejects_all_hidden_root_overlaps() -> Result<()> {
     let (temp, command) = parent_auditor_hidden_output_fixture()?;
     let controls = ProtectedWorktreeControls::default();
-    let staged = temp.path().join("runtime/.maco-external-output-fixture");
+    let staged = temp.path().join("runtime/.mars-external-output-fixture");
     assert_eq!(
         validate_staged_artifact_root_disjoint(&command, &controls, &staged)?,
         staged
@@ -14518,20 +14518,20 @@ fn parent_auditor_hidden_incoming_uses_isolated_controls_and_disjoint_output_sta
     );
     assert!(controls
         .iter()
-        .any(|control| control.absolute == command.cwd.join(".maco")));
+        .any(|control| control.absolute == command.cwd.join(".mars")));
     assert!(!controls
         .iter()
-        .any(|control| control.absolute == command.hidden_roots[0].join(".maco")));
+        .any(|control| control.absolute == command.hidden_roots[0].join(".mars")));
     let runtime = temp.path().join("runtime");
     fs::create_dir(&runtime)?;
     let staging = ExternalOutputStaging::create_under(&runtime, &command.cwd)?;
     validate_staged_artifact_root_disjoint(&command, &controls, staging.root_path())?;
 
-    // The hidden-root exception never relaxes an actual workspace .maco control.
+    // The hidden-root exception never relaxes an actual workspace .mars control.
     command.cwd = command.hidden_roots[0].clone();
     create_mandatory_control_roots(&command.cwd)?;
     let error = protected_worktree_controls(&command)
-        .expect_err("workspace .maco must remain protected even for a parent auditor");
+        .expect_err("workspace .mars must remain protected even for a parent auditor");
     assert_eq!(
         error.to_string(),
         "external-agent output parent overlaps a protected worktree control"
@@ -14541,7 +14541,7 @@ fn parent_auditor_hidden_incoming_uses_isolated_controls_and_disjoint_output_sta
 
 #[cfg(unix)]
 #[test]
-fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> {
+fn artifact_parent_allows_only_designated_mars_incoming_layouts() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
     create_mandatory_control_roots(&workspace)?;
@@ -14552,24 +14552,24 @@ fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> 
     let rejected_outputs = [
         workspace.join(".git/report.json"),
         workspace.join(".git/nested/report.json"),
-        workspace.join(".maco/report.json"),
-        workspace.join(".maco/state/report.json"),
-        workspace.join(".maco/control/report.json"),
-        workspace.join(".maco/consult/report.json"),
-        workspace.join(".maco/consult/runs/report.json"),
-        workspace.join(".maco/consult/runs/test/report.json"),
-        workspace.join(".maco/consult/runs/test/capture/report.json"),
-        workspace.join(".maco/consult/runs/test/incoming-extra/report.json"),
-        workspace.join(".maco/consult/runs/test/incoming/nested/report.json"),
-        workspace.join(".maco/consult/runs/invalid run/incoming/report.json"),
-        workspace.join(".maco/o2/runs/test/incoming/report.json"),
-        workspace.join(".maco/o2/runs/test/capture/report.json"),
-        workspace.join(".maco/o2/runs/test/incoming-assignment-1-attempt-01/report.json"),
-        workspace.join(".maco/o2/runs/test/incoming-assignment-0001-attempt-1/report.json"),
-        workspace.join(".maco/o2/runs/test/incoming-assignment-0001-worker/report.json"),
-        workspace.join(".maco/autopilot/runs/test/incoming/report.json"),
-        workspace.join(".maco-cache/report.json"),
-        workspace.join(".maco-cache/nested/report.json"),
+        workspace.join(".mars/report.json"),
+        workspace.join(".mars/state/report.json"),
+        workspace.join(".mars/control/report.json"),
+        workspace.join(".mars/consult/report.json"),
+        workspace.join(".mars/consult/runs/report.json"),
+        workspace.join(".mars/consult/runs/test/report.json"),
+        workspace.join(".mars/consult/runs/test/capture/report.json"),
+        workspace.join(".mars/consult/runs/test/incoming-extra/report.json"),
+        workspace.join(".mars/consult/runs/test/incoming/nested/report.json"),
+        workspace.join(".mars/consult/runs/invalid run/incoming/report.json"),
+        workspace.join(".mars/o2/runs/test/incoming/report.json"),
+        workspace.join(".mars/o2/runs/test/capture/report.json"),
+        workspace.join(".mars/o2/runs/test/incoming-assignment-1-attempt-01/report.json"),
+        workspace.join(".mars/o2/runs/test/incoming-assignment-0001-attempt-1/report.json"),
+        workspace.join(".mars/o2/runs/test/incoming-assignment-0001-worker/report.json"),
+        workspace.join(".mars/autopilot/runs/test/incoming/report.json"),
+        workspace.join(".mars-cache/report.json"),
+        workspace.join(".mars-cache/nested/report.json"),
         workspace.join(".codex/report.json"),
         workspace.join(".codex/nested/report.json"),
         workspace.join(".agents/report.json"),
@@ -14603,14 +14603,14 @@ fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> 
         assert!(!message.contains(&workspace.display().to_string()));
     }
 
-    let maco_incoming = workspace.join(".maco/consult/runs/test/incoming");
-    fs::create_dir_all(&maco_incoming)?;
+    let mars_incoming = workspace.join(".mars/consult/runs/test/incoming");
+    fs::create_dir_all(&mars_incoming)?;
     let supervisor_command = ExternalAgentCommand::codex(
         "codex",
         &workspace,
         workspace.join("prompt.md"),
         workspace.join("events.jsonl"),
-        maco_incoming.join("report.json"),
+        mars_incoming.join("report.json"),
         Duration::from_secs(1),
     );
     let error = protected_worktree_controls(&supervisor_command)
@@ -14625,18 +14625,18 @@ fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> 
         &workspace,
         workspace.join("prompt.md"),
         workspace.join("events.jsonl"),
-        maco_incoming.join("report.json"),
+        mars_incoming.join("report.json"),
         Duration::from_secs(1),
     );
     let controls = protected_worktree_controls(&command)?;
     assert_eq!(
         controls.writable_artifact_root.as_deref(),
-        Some(maco_incoming.as_path())
+        Some(mars_incoming.as_path())
     );
     assert!(controls
         .read_only_roots
         .iter()
-        .any(|control| control.relative() == Path::new(".maco")));
+        .any(|control| control.relative() == Path::new(".mars")));
     let profile = external_side_effect_profile(
         &command,
         &workspace.join("codex"),
@@ -14646,7 +14646,7 @@ fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> 
     let SideEffectConfinementProfile::ExternalCodex(profile) = profile else {
         bail!("expected external Codex profile");
     };
-    assert_eq!(profile.writable_artifact_roots(), &[maco_incoming]);
+    assert_eq!(profile.writable_artifact_roots(), &[mars_incoming]);
 
     let command = ExternalAgentCommand::codex(
         "codex",
@@ -14712,8 +14712,8 @@ fn protected_worktree_controls_use_exact_descendant_exceptions() -> Result<()> {
         BTreeSet::from([
             Path::new(".agents"),
             Path::new(".codex"),
-            Path::new(".maco"),
-            Path::new(".maco-cache"),
+            Path::new(".mars"),
+            Path::new(".mars-cache"),
         ])
     );
     assert_eq!(
@@ -14752,7 +14752,7 @@ fn protected_worktree_controls_use_exact_descendant_exceptions() -> Result<()> {
     };
     assert!(profile
         .visible_read_only_roots()
-        .contains(&workspace.join(".maco-cache")));
+        .contains(&workspace.join(".mars-cache")));
     assert!(profile
         .visible_read_only_roots()
         .contains(&workspace.join(".agents")));
@@ -15048,8 +15048,8 @@ fn control_exceptions_reject_invalid_permanent_symlink_and_ambiguous_paths() -> 
         vec![PathBuf::from(".")],
         vec![PathBuf::from("src")],
         vec![PathBuf::from(".git")],
-        vec![PathBuf::from(".maco")],
-        vec![PathBuf::from(".maco-cache")],
+        vec![PathBuf::from(".mars")],
+        vec![PathBuf::from(".mars-cache")],
         vec![PathBuf::from(".codex")],
         vec![PathBuf::from(".agents")],
         #[cfg(unix)]
@@ -15063,6 +15063,43 @@ fn control_exceptions_reject_invalid_permanent_symlink_and_ambiguous_paths() -> 
             protected_worktree_controls_for(&workspace, &paths).is_err(),
             "invalid exception set was accepted: {paths:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_runtime_roots_are_read_only_and_cannot_be_excepted() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    create_control_path_fixture(&workspace)?;
+    let clean = protected_worktree_controls_for(&workspace, &[])?;
+
+    for root in [".maco", ".maco-cache"] {
+        assert!(!clean
+            .iter()
+            .any(|control| control.relative() == Path::new(root)));
+        fs::create_dir(workspace.join(root))?;
+        let descendant = format!("{root}/state.json");
+        fs::write(workspace.join(&descendant), "{}\n")?;
+
+        let controls = protected_worktree_controls_for(&workspace, &[])?;
+        assert!(controls.read_only_roots.iter().any(|control| {
+            control.relative() == Path::new(root)
+                && control.retryability() == SandboxDenialRetryability::NotRetryable
+        }));
+        for path in [root, descendant.as_str()] {
+            let error =
+                protected_worktree_controls_for(&workspace, &[normalized_relative_test_path(path)])
+                    .expect_err("retained controls must reject declared write exceptions");
+            assert!(error.to_string().contains("permanently read-only"));
+            assert_eq!(
+                validate_sandbox_denial_path(Path::new(path)),
+                Ok(SandboxDenialRetryability::NotRetryable)
+            );
+        }
+    }
+    for path in [".maco-cache-docs/state.json", "src/.maco/state.json"] {
+        assert!(validate_sandbox_denial_path(Path::new(path)).is_err());
     }
     Ok(())
 }
@@ -15190,7 +15227,7 @@ fn codex_inner_permissions_project_workspace_root_access_exactly() {
         assert_eq!(
             permissions,
             format!(
-                "permissions.maco_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"{permission}\"}}}}"
+                "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"{permission}\"}}}}"
             )
         );
     }
@@ -15233,8 +15270,8 @@ fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result
     assert!(permissions.contains("\":workspace_roots\"={\".\"=\"write\"}"));
     for path in [
         ".git",
-        ".maco",
-        ".maco-cache",
+        ".mars",
+        ".mars-cache",
         ".codex",
         ".agents",
         ".gitattributes",
@@ -15276,7 +15313,7 @@ fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result
         "{}=\"write\"",
         toml_basic_string(
             workspace
-                .join(".maco-cache")
+                .join(".mars-cache")
                 .to_str()
                 .context("UTF-8 cache path")?
         )
@@ -15807,9 +15844,9 @@ fn outer_denial_evidence_uses_only_typed_process_errors() {
     assert_eq!(sandbox_denial_from_process_error(&prose_only), None);
     let environment = ProcessRunError::EnvironmentFailure {
         label: "external agent".to_string(),
-        command: "/tmp/maco-target/debug/probe".to_string(),
+        command: "/tmp/mars-target/debug/probe".to_string(),
         failure: Box::new(EnvironmentFailure::sandbox_unavailable(
-            "PrivateTmp hides /tmp/maco-target/debug/probe".to_string(),
+            "PrivateTmp hides /tmp/mars-target/debug/probe".to_string(),
         )),
         target_process_started: false,
     };
@@ -16633,7 +16670,7 @@ fn matching_inbox_independent_auditor_grant_launches_local_fixture_once() -> Res
 fn chmod_fixture_control_roots(workspace: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    for control_root in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
+    for control_root in [".git", ".mars", ".mars-cache", ".codex", ".agents"] {
         let path = workspace.join(control_root);
         fs::create_dir_all(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
@@ -17042,7 +17079,7 @@ fn consult_codex_consultant_lifecycle_is_listed_as_researcher_in_supervisor_repo
     let provider = child_repo.join("fake-provider.sh");
     fs::write(
         &provider,
-        "#!/bin/sh\nroot=${0%/*}\nprintf '%s\\n%s\\n' \"$MACO_RUN_ID\" \"$MACO_TASK_ID\" > \"$root/lifecycle-env\"\n: > \"$root/provider-started\"\nwhile [ ! -f \"$root/provider-release\" ]; do sleep 0.01; done\n",
+        "#!/bin/sh\nroot=${0%/*}\nprintf '%s\\n%s\\n' \"$MARS_RUN_ID\" \"$MARS_TASK_ID\" > \"$root/lifecycle-env\"\n: > \"$root/provider-started\"\nwhile [ ! -f \"$root/provider-release\" ]; do sleep 0.01; done\n",
     )?;
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700))?;
     let prompt = child_repo.join("prompt.md");
@@ -17117,7 +17154,7 @@ fn consult_codex_consultant_lifecycle_is_listed_as_researcher_in_supervisor_repo
     );
     assert!(registry.list(&AgentListFilter::default())?.is_empty());
     assert!(registry.registry_path().is_file());
-    assert!(!child_repo.join(".maco/agents/registry.json").exists());
+    assert!(!child_repo.join(".mars/agents/registry.json").exists());
     Ok(())
 }
 
@@ -17435,7 +17472,7 @@ fn assignment_messaging_launch_environment_refuses_mismatched_binding() -> Resul
 
 #[test]
 fn assignment_messaging_token_is_redacted_from_runtime_output() -> Result<()> {
-    use crate::messaging::transport::{AssignmentMessagingServer, MACO_MESSAGE_TOKEN_ENV};
+    use crate::messaging::transport::{AssignmentMessagingServer, MARS_MESSAGE_TOKEN_ENV};
 
     let server = AssignmentMessagingServer::start("run-redact", "task-redact", |_| {
         Ok(serde_json::json!({}))
@@ -17446,7 +17483,7 @@ fn assignment_messaging_token_is_redacted_from_runtime_output() -> Result<()> {
         environment.insert(key, value);
     }
     let token = environment
-        .get(MACO_MESSAGE_TOKEN_ENV)
+        .get(MARS_MESSAGE_TOKEN_ENV)
         .context("assignment messaging token env")?;
     let redactor = CredentialRedactor::from_runtime(&environment, None, None)?;
     let redacted = redactor.redact_string(&format!("seen token={token}"));
@@ -17458,7 +17495,7 @@ fn assignment_messaging_token_is_redacted_from_runtime_output() -> Result<()> {
 #[test]
 fn assignment_messaging_environment_extends_runtime_on_exact_binding() -> Result<()> {
     use crate::messaging::transport::{
-        AssignmentMessagingServer, MACO_MESSAGE_ENDPOINT_ENV, MACO_MESSAGE_TOKEN_ENV,
+        AssignmentMessagingServer, MARS_MESSAGE_ENDPOINT_ENV, MARS_MESSAGE_TOKEN_ENV,
     };
 
     let server =
@@ -17468,8 +17505,8 @@ fn assignment_messaging_environment_extends_runtime_on_exact_binding() -> Result
         .with_assignment_messaging(server.launch());
     let mut environment = BTreeMap::new();
     extend_common_runtime_environment_with_assignment_messaging(&command, &mut environment)?;
-    assert!(environment.contains_key(MACO_MESSAGE_ENDPOINT_ENV));
-    assert!(environment.contains_key(MACO_MESSAGE_TOKEN_ENV));
+    assert!(environment.contains_key(MARS_MESSAGE_ENDPOINT_ENV));
+    assert!(environment.contains_key(MARS_MESSAGE_TOKEN_ENV));
     Ok(())
 }
 
@@ -17789,7 +17826,7 @@ mod managed_worker_live_budget {
     fn turn() -> codex_app_server::AppServerTurn {
         codex_app_server::AppServerTurn {
             cwd: "/workspace".into(),
-            permission_profile: "maco_external_codex".into(),
+            permission_profile: "mars_external_codex".into(),
             approval_policy: codex_app_server::AppServerApprovalPolicy::OnRequest,
             prompt: "effective Worker prompt including the bound helper appendix".into(),
             model: Some("gpt-5.6-sol".into()),
@@ -17802,7 +17839,7 @@ mod managed_worker_live_budget {
     fn prefix() -> Vec<serde_json::Value> {
         vec![
             serde_json::json!({"id":1,"result":{}}),
-            serde_json::json!({"id":2,"result":{"thread":{"id":"worker-thread"},"model":"gpt-5.6-sol","reasoningEffort":"high","approvalPolicy":"never","approvalsReviewer":"user","activePermissionProfile":{"id":"maco_external_codex"},"cwd":"/workspace"}}),
+            serde_json::json!({"id":2,"result":{"thread":{"id":"worker-thread"},"model":"gpt-5.6-sol","reasoningEffort":"high","approvalPolicy":"never","approvalsReviewer":"user","activePermissionProfile":{"id":"mars_external_codex"},"cwd":"/workspace"}}),
             serde_json::json!({"id":3,"result":{"turn":{"id":"worker-turn","status":"inProgress"}}}),
             serde_json::json!({"method":"turn/started","params":{"threadId":"worker-thread","turn":{"id":"worker-turn","status":"inProgress"}}}),
         ]
@@ -17866,7 +17903,7 @@ mod managed_worker_live_budget {
                 .unwrap();
             assert_eq!(sent["params"]["approvalPolicy"], "never");
             assert_eq!(sent["params"]["approvalsReviewer"], "user");
-            assert_eq!(sent["params"]["permissions"], "maco_external_codex");
+            assert_eq!(sent["params"]["permissions"], "mars_external_codex");
         }
     }
 
@@ -18173,7 +18210,7 @@ mod managed_worker_live_budget {
             .iter()
             .find(|arg| {
                 arg.to_string_lossy()
-                    .starts_with("permissions.maco_external_codex.filesystem=")
+                    .starts_with("permissions.mars_external_codex.filesystem=")
             })
             .unwrap()
             .to_string_lossy();
@@ -18378,7 +18415,7 @@ mod managed_worker_live_budget {
         ] {
             let mut messages = prefix();
             messages.push(usage(35_000, 2_000));
-            messages.push(serde_json::json!({"id":77,"method":method,"params":{"threadId":"worker-thread","turnId":"worker-turn","itemId":"edit","callId":"call-1","tool":"maco_worker_request","arguments":{},"command":"touch other","cwd":"/workspace","startedAtMs":1}}));
+            messages.push(serde_json::json!({"id":77,"method":method,"params":{"threadId":"worker-thread","turnId":"worker-turn","itemId":"edit","callId":"call-1","tool":"mars_worker_request","arguments":{},"command":"touch other","cwd":"/workspace","startedAtMs":1}}));
             messages.push(terminal());
             let mut transport = Transport::new(messages);
             let cancellation = ProcessCancellation::new();
@@ -18922,7 +18959,7 @@ fn a_likely_oom_kill_in_the_process_error_is_a_typed_environment_failure() -> Re
         Duration::from_secs(1),
     );
     let detail = format!(
-        "external agent {}: memory.events oom_kill of /sys/fs/cgroup/app.slice rose from 34 to 35 while systemd containment unit maco-process-1-2.service ran (the slice counter also counts other units)",
+        "external agent {}: memory.events oom_kill of /sys/fs/cgroup/app.slice rose from 34 to 35 while systemd containment unit mars-process-1-2.service ran (the slice counter also counts other units)",
         crate::process_runner::OOM_KILL_FAILURE_MARKER
     );
     let mut report = failed_external_run(&spec, Instant::now(), vec![], false, detail.clone());

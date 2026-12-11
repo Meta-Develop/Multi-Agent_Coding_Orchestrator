@@ -7,7 +7,7 @@
     # Reuse the root toolchain closure. Application libraries still come from
     # the original nixpkgs input above, with its unchanged lock and hashes.
     toolchain-nixpkgs.url = "github:NixOS/nixpkgs/da5ad661ba4e5ef59ba743f0d112cbc30e474f32";
-    # Match MACO's reviewed overlay revision without changing this app's
+    # Match MARS's reviewed overlay revision without changing this app's
     # nixpkgs/library lock. The toolchain itself comes from rust-toolchain.toml.
     rust-overlay = {
       url = "github:oxalica/rust-overlay/b6916ba032e02122d6ed3064f40cabe937363d43";
@@ -20,7 +20,7 @@
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        # Headless `coding-agent-manager` is a MACO root workspace member
+        # Headless `coding-agent-manager` is a MARS root workspace member
         # (`../../account-manager/core`, root `Cargo.lock`). Desktop builds use
         # `src-tauri/Cargo.lock` (standalone workspace, path `../core`) and are
         # not merged into the root supply-chain audit graph.

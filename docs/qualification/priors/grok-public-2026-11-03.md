@@ -22,7 +22,7 @@ The announcement's DeepSWE footnote overrides its xHigh column heading for
 that cell. Never import 71.0% as xhigh or copy a 4.6 high/xhigh score to low.
 The DeepSWE low row comes from the publisher's embedded data, rather than the
 default best-effort chart. Its public API benchmark cost is not Build quota
-consumption or MACO execution plus independent-review/rework cost.
+consumption or MARS execution plus independent-review/rework cost.
 
 The [dated public benchmark mechanism](README.md) now supports a relative
 lane/reference comparison on exactly the same benchmark/version/metric within

@@ -143,7 +143,7 @@ function parentRecorder({
               fileSize: Buffer.byteLength(event.arguments.text),
             }
           : {
-              command: "maco-offline-check assigned-paths-changed-only-utf8",
+              command: "mars-offline-check assigned-paths-changed-only-utf8",
               workingDirectory: event.arguments.workingDirectory,
               stdout: "assigned path changed\n",
               stderr: "",
@@ -213,7 +213,7 @@ function providerlessSharedServicesPolicy() {
     providerlessQualification: true,
     agentEndpoint: "http://127.0.0.1:9",
     auth: "deny-all-parent-fixed",
-    fixedModel: "maco-providerless-qualification",
+    fixedModel: "mars-providerless-qualification",
     network: false,
     nativeHostExec: false,
     mcp: false,
@@ -336,7 +336,7 @@ test("actual webpack factory shape is interposed before Q/Y and raw RPC fanout",
   const checkResult = await checkExecutor.execute(
     nativeContext(),
     new installed.exports.proto.ShellArgs({
-      command: "maco-offline-check assigned-paths-changed-only-utf8",
+      command: "mars-offline-check assigned-paths-changed-only-utf8",
       workingDirectory: "/workspace",
     }),
     { execId: "check-1" },

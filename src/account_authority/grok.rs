@@ -699,10 +699,10 @@ mod tests {
         let root = tempfile::tempdir().expect("socket runtime");
         let socket = fs::canonicalize(root.path())
             .expect("canonical runtime")
-            .join("maco/account-authority.sock");
+            .join("mars/account-authority.sock");
         if parent_exists {
-            fsx::create_dir_all_private(socket.parent().expect("maco parent"))
-                .expect("private maco parent");
+            fsx::create_dir_all_private(socket.parent().expect("mars parent"))
+                .expect("private mars parent");
         }
         (root, socket)
     }
@@ -722,7 +722,7 @@ mod tests {
         let (runtime, _) = catalog_socket_fixture(false);
         fsx::create_dir_all_private(&runtime.path().join("alias"))?;
         let _socket = CamAuthoritySocketTestGuard::install_default(
-            runtime.path().join("alias/../maco/account-authority.sock"),
+            runtime.path().join("alias/../mars/account-authority.sock"),
         );
         assert!(acquire_optional_grok_catalog_authority()?.is_none());
         Ok(())

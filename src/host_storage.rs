@@ -986,7 +986,7 @@ impl Scanner {
                 }
             };
             self.remaining -= 1;
-            if entry.as_encoded_bytes().starts_with(b"maco-") {
+            if entry.as_encoded_bytes().starts_with(b"mars-") {
                 match entry_name(&entry) {
                     Ok(name) => self.add_at(&held, &name, &directory.join(entry), mounts, report),
                     Err(e) => report.mark(error_completeness(&e)),
@@ -1501,7 +1501,7 @@ fn inspect(
     for path in [
         root.join(".agents/temp"),
         root.join(".worktrees"),
-        root.join(".maco/worktrees"),
+        root.join(".mars/worktrees"),
         target.clone(),
     ] {
         scanner.add(&path, mounts, &mut footprints);
@@ -1513,7 +1513,7 @@ fn inspect(
     } else {
         footprints.mark(Completeness::Error);
     }
-    scanner.add(&runtime.join("maco"), mounts, &mut footprints);
+    scanner.add(&runtime.join("mars"), mounts, &mut footprints);
     scanner.matching(&runtime, mounts, &mut footprints);
     let total_bytes = footprints
         .total_bytes
@@ -1804,7 +1804,7 @@ mod tests {
 
         let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let home = resolve(temp.path()).join("home");
-        let entry = home.join(OsString::from_vec(b"maco-\xff".to_vec()));
+        let entry = home.join(OsString::from_vec(b"mars-\xff".to_vec()));
         fs::create_dir_all(&entry).unwrap();
         git2::Repository::init(&entry).unwrap();
         let runtime = resolve(temp.path()).join("runtime");
@@ -2176,7 +2176,7 @@ mod tests {
             fs::create_dir(&outside).unwrap();
             fs::write(outside.join("large"), vec![0; 1024]).unwrap();
             let swapped = if case == 1 || case == 3 {
-                let child = root.join("maco-child");
+                let child = root.join("mars-child");
                 fs::create_dir(&child).unwrap();
                 child
             } else {
@@ -2217,15 +2217,15 @@ mod tests {
             let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
             let home = temp.path().join("home");
             let outside = temp.path().join("outside");
-            fs::create_dir_all(home.join("maco-child")).unwrap();
-            fs::create_dir_all(outside.join("maco-child")).unwrap();
-            fs::write(home.join("maco-child/small"), b"123").unwrap();
-            fs::write(outside.join("maco-child/large"), vec![0; 1024]).unwrap();
+            fs::create_dir_all(home.join("mars-child")).unwrap();
+            fs::create_dir_all(outside.join("mars-child")).unwrap();
+            fs::write(home.join("mars-child/small"), b"123").unwrap();
+            fs::write(outside.join("mars-child/large"), vec![0; 1024]).unwrap();
             let moved = temp.path().join("moved-home");
             let home_copy = home.clone();
             INVENTORY_OPEN_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some((
-                    home.join("maco-child"),
+                    home.join("mars-child"),
                     Box::new(move || {
                         fs::rename(&home_copy, moved).unwrap();
                         if symlink {
@@ -2321,7 +2321,7 @@ mod tests {
         assert_eq!(footprint_status(&f, false, Some(&root_mount)), Status::Pass);
         let temporary = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = resolve(temporary.path());
-        for name in ["maco-a", "unrelated", "maco-b"] {
+        for name in ["mars-a", "unrelated", "mars-b"] {
             fs::write(root.join(name), b"x").unwrap();
         }
         let mut limited = empty_footprints();

@@ -11,7 +11,7 @@ import { buildReport, main, parseDecisionRecord, renderSummary, scanDecisionReco
 const script = fileURLToPath(new URL("../scripts/collect-decisions.mjs", import.meta.url));
 
 function tempDir(t) {
-  const root = mkdtempSync(join(tmpdir(), "maco-collect-decisions-test-"));
+  const root = mkdtempSync(join(tmpdir(), "mars-collect-decisions-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }

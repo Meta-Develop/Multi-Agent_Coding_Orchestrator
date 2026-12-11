@@ -66,7 +66,7 @@ impl CursorCatalogCommandSpec {
         self
     }
 
-    /// Add host values named by the operator's `MACO_CURSOR_ENV` list.
+    /// Add host values named by the operator's `MARS_CURSOR_ENV` list.
     ///
     /// This uses the same two screens as the live runtime adapter: denied
     /// names are dropped from the operator list, then every retained name is
@@ -487,13 +487,13 @@ mod tests {
         let expected_path =
             env::var("PATH").context("cargo test PATH is missing or non-Unicode")?;
         let spec = CursorCatalogCommandSpec::new("/workspace").with_screened_env_passthrough(
-            " PATH,MACO_DEFINITELY_MISSING_CURSOR_CATALOG_ENV, PATH ",
+            " PATH,MARS_DEFINITELY_MISSING_CURSOR_CATALOG_ENV, PATH ",
         )?;
 
         assert_eq!(spec.environment().get("PATH"), Some(&expected_path));
         assert!(!spec
             .environment()
-            .contains_key("MACO_DEFINITELY_MISSING_CURSOR_CATALOG_ENV"));
+            .contains_key("MARS_DEFINITELY_MISSING_CURSOR_CATALOG_ENV"));
         assert_eq!(spec.environment().len(), 3);
         Ok(())
     }
@@ -523,7 +523,7 @@ mod tests {
             "PYTHONPATH,",
             "OPENAI_API_KEY,",
             "BAD=NAME,",
-            "MACO_DEFINITELY_MISSING_CURSOR_CATALOG_ENV "
+            "MARS_DEFINITELY_MISSING_CURSOR_CATALOG_ENV "
         );
         let screened_names = super::super::env_passthrough_names_from_operator_list(raw_names);
         let mut expected_environment = BTreeMap::from([
@@ -542,7 +542,7 @@ mod tests {
             vec![
                 "PATH".to_string(),
                 "PATH".to_string(),
-                "MACO_DEFINITELY_MISSING_CURSOR_CATALOG_ENV".to_string(),
+                "MARS_DEFINITELY_MISSING_CURSOR_CATALOG_ENV".to_string(),
             ]
         );
         assert_eq!(spec.environment(), &expected_environment);

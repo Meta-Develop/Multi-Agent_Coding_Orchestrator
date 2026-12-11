@@ -8,11 +8,8 @@ param(
     [switch]$Apply,
     [switch]$InstallUbuntu,
     [string]$RuntimeClosureDir,
-    [Alias('MacoBinary')]
     [string]$MarsBinary,
-    [Alias('MacoSha256')]
     [string]$MarsSha256,
-    [Alias('ReplaceExistingMaco')]
     [switch]$ReplaceExistingMars,
     [switch]$Json
 )
@@ -267,10 +264,10 @@ try {
         throw 'Installation options require -Apply.'
     }
     if ($MarsBinary -and $MarsSha256 -notmatch '^[0-9a-fA-F]{64}$') {
-        throw '-MacoBinary requires -MacoSha256 with exactly 64 hexadecimal characters.'
+        throw '-MarsBinary requires -MarsSha256 with exactly 64 hexadecimal characters.'
     }
     if (!$MarsBinary -and ($MarsSha256 -or $ReplaceExistingMars)) {
-        throw '-MacoSha256 and -ReplaceExistingMaco require -MacoBinary.'
+        throw '-MarsSha256 and -ReplaceExistingMars require -MarsBinary.'
     }
     $script:WslExe = Resolve-WslExecutable
     $distros = @(ConvertFrom-DistroList (Invoke-WslText -Arguments @('--list', '--quiet') -OutputEncodingMode 'Utf16Le'))
@@ -346,7 +343,7 @@ try {
         Write-Output "WSL distribution: $Distro"
         Write-Output "Prerequisites ready: $($status.ready)"
         if ($status.missing.Count) { Write-Output "Missing: $($status.missing -join ', ')" }
-        Write-Output "Recommended MARS: $($status.recommended_maco)"
+        Write-Output "Recommended MARS: $($status.recommended_mars)"
         Write-Output "Workbench prepared: $($status.workbench_prepared)"
         Write-Output "Storage-policy compliance: $(if ($null -eq $status.storage) { 'unknown / not reported by binary' } elseif ($status.storage.has_failures) { 'failures observed' } else { 'see storage checks and warnings' })"
         $status.storage | ConvertTo-Json -Depth 32

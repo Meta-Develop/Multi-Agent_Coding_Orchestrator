@@ -31,7 +31,7 @@ pub(crate) const SCENARIOS: [&str; 11] = [
 // empty-tree evidence only after waiting for it; this is no sandbox qualification.
 #[test]
 fn selected_lifecycle_child_fixture() {
-    let Some(directory) = std::env::var_os("MACO_SELECTED_LIFECYCLE_CHILD") else {
+    let Some(directory) = std::env::var_os("MARS_SELECTED_LIFECYCLE_CHILD") else {
         return;
     };
     assert_eq!(
@@ -214,7 +214,7 @@ pub(crate) fn exercise<A: Send + 'static>(
             || {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "account_authority::selected_launch::tests::selected_lifecycle_child_fixture"])
-                .env_clear().envs(environment).env("MACO_SELECTED_LIFECYCLE_CHILD", &child_directory)
+                .env_clear().envs(environment).env("MARS_SELECTED_LIFECYCLE_CHILD", &child_directory)
                 .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
                 .spawn().unwrap();
                 let started = Instant::now();

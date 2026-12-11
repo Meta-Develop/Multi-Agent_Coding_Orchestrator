@@ -1,4 +1,4 @@
-//! Retained ownership inventory for processes directly launched by MACO.
+//! Retained ownership inventory for processes directly launched by MARS.
 //! Provider-launched descendants are covered by the target's whole boundary,
 //! but are not represented as independently observed helper launches.
 
@@ -57,9 +57,9 @@ fn persist(
     let inventory = HelperInventory {
         version: 1,
         owner,
-        scope: "maco_direct_catalog_version_and_target_launches",
+        scope: "mars_direct_catalog_version_and_target_launches",
         exclusions: [
-            "Provider-spawned journal wrappers and commands have no independent MACO launch observation; the target receipt covers their entire owned process boundary.",
+            "Provider-spawned journal wrappers and commands have no independent MARS launch observation; the target receipt covers their entire owned process boundary.",
             "CAM service internals and operator/build/watchdog processes are not spawned by this supervisor and are outside this inventory.",
         ],
         complete,

@@ -1,10 +1,48 @@
 // An exclusive mkdir slot is the no-replace boundary on filesystems without
 // renameat2 flags. Durable preparation and cleanup proofs bind each recovery
 // window; a complete sentinel binds the populated container's identity.
-const QUARANTINE_SENTINEL: &str = ".maco-quarantine-container-v1";
+const QUARANTINE_SENTINEL: &str = ".mars-quarantine-container-v1";
+const LEGACY_QUARANTINE_SENTINEL: &str = ".maco-quarantine-container-v1";
 const PAYLOAD_ENTRY_NAME: &str = "payload";
-const EMPTY_CONTAINER_PROOF_PREFIX: &str = ".maco-empty-container-v1.";
-const PREPARATION_PROOF_PREFIX: &str = ".maco-prepare-container-v1.";
+const EMPTY_CONTAINER_PROOF_PREFIX: &str = ".mars-empty-container-v1.";
+const LEGACY_EMPTY_CONTAINER_PROOF_PREFIX: &str = ".maco-empty-container-v1.";
+const PREPARATION_PROOF_PREFIX: &str = ".mars-prepare-container-v1.";
+const LEGACY_PREPARATION_PROOF_PREFIX: &str = ".maco-prepare-container-v1.";
+
+fn uses_legacy_quarantine_protocol(container: &OsStr) -> bool {
+    is_legacy_named_deletion_source(container)
+        || (container
+            .as_bytes()
+            .starts_with(LEGACY_DELETION_QUARANTINE_V2_PREFIX.as_bytes())
+            && matches!(deletion_quarantine_binding(container), Ok(Some(_))))
+        || (container
+            .as_bytes()
+            .starts_with(LEGACY_TEMP_QUARANTINE_V2_PREFIX.as_bytes())
+            && matches!(canonical_temp_quarantine_binding(container), Ok(Some(_))))
+}
+
+fn quarantine_sentinel_name(container: &OsStr) -> &str {
+    if uses_legacy_quarantine_protocol(container) {
+        LEGACY_QUARANTINE_SENTINEL
+    } else {
+        QUARANTINE_SENTINEL
+    }
+}
+
+fn is_preparation_proof_name(name: &OsStr) -> bool {
+    [PREPARATION_PROOF_PREFIX, LEGACY_PREPARATION_PROOF_PREFIX]
+        .iter()
+        .any(|prefix| name.as_bytes().starts_with(prefix.as_bytes()))
+}
+
+fn empty_container_proof_prefix(name: &OsStr) -> Option<&'static str> {
+    [
+        EMPTY_CONTAINER_PROOF_PREFIX,
+        LEGACY_EMPTY_CONTAINER_PROOF_PREFIX,
+    ]
+    .into_iter()
+    .find(|prefix| name.as_bytes().starts_with(prefix.as_bytes()))
+}
 
 #[derive(serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,8 +67,13 @@ impl ContainerPreparation {
 }
 
 fn preparation_proof_name(container: &OsStr) -> OsString {
+    let prefix = if uses_legacy_quarantine_protocol(container) {
+        LEGACY_PREPARATION_PROOF_PREFIX
+    } else {
+        PREPARATION_PROOF_PREFIX
+    };
     OsString::from(format!(
-        "{PREPARATION_PROOF_PREFIX}{}",
+        "{prefix}{}",
         quarantine_coordinate_digest(container)
     ))
 }
@@ -43,23 +86,121 @@ fn quarantine_coordinate_digest(name: &OsStr) -> String {
 
 fn preparation_temp_namespace(proof: &ContainerPreparation) -> Result<Option<OsString>> {
     let source = OsStr::from_bytes(&proof.source);
-    let Some(target) = canonical_random_temp_target(source) else {
+    let Some(target) = bound_temp_source_target(source, &proof.expected)? else {
         return Ok(None);
     };
-    if temp_quarantine_name(&target, source, &proof.expected).as_bytes() != proof.container {
+    if !temp_quarantine_coordinates(&target, source, &proof.expected)
+        .iter()
+        .any(|container| container.as_bytes() == proof.container)
+    {
         bail!("preparation proof is outside its state temp namespace");
     }
     Ok(Some(target))
+}
+
+fn bound_temp_source_target(source: &OsStr, expected: &FileIdentity) -> Result<Option<OsString>> {
+    if let Some(target) = canonical_random_temp_target(source) {
+        return Ok(Some(target));
+    }
+    // The prior writer could re-isolate an already quarantined regular file.
+    if let Some(binding) = canonical_temp_quarantine_binding(source)? {
+        if binding.identity != *expected {
+            bail!("state temp quarantine source identity mismatch");
+        }
+        return Ok(Some(binding.target));
+    }
+    Ok(None)
+}
+
+fn temp_cleanup_coordinate(
+    name: &OsStr,
+    target: &OsStr,
+    proof: &EmptyContainerProof,
+) -> Result<OsString> {
+    let source = OsStr::from_bytes(&proof.sentinel.source);
+    temp_quarantine_coordinates(target, source, &proof.sentinel.expected)
+        .into_iter()
+        .find(|container| {
+            proof
+                .container_name
+                .as_ref()
+                .is_none_or(|actual| actual == container)
+                && empty_container_proof_name(container, &proof.sentinel) == name
+        })
+        .context("cleanup proof is outside its state temp namespace")
+}
+
+fn validate_temp_container_source(
+    name: &OsStr,
+    source: &OsStr,
+    binding: &TempQuarantineBinding,
+) -> Result<()> {
+    if bound_temp_source_target(source, &binding.identity)?.as_ref() != Some(&binding.target)
+        || !temp_quarantine_coordinates(&binding.target, source, &binding.identity)
+            .iter()
+            .any(|coordinate| coordinate == name)
+    {
+        bail!("state temp container does not match its quarantine namespace");
+    }
+    Ok(())
+}
+
+fn inspect_temp_quarantine(
+    root: &SafeRoot,
+    name: &OsStr,
+    binding: &TempQuarantineBinding,
+) -> Result<()> {
+    let cname = c_string(name)?;
+    let stat = fstatat_no_follow(root.directory.as_raw_fd(), &cname)?;
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        validate_private_regular_quarantine(&stat, &binding.identity)?;
+        verify_linux_mount_at(
+            root.directory.as_raw_fd(),
+            &cname,
+            &stat,
+            root.linux_mount_id()?,
+            "state temp quarantine",
+        )?;
+        return root.verify();
+    }
+
+    let entries = root.direct_child_names_bounded(MAX_TREE_ENTRIES)?;
+    let proof_name = preparation_proof_name(name);
+    let source = if entries.contains(&proof_name) {
+        let proof = inspect_preparation_proof(root, &proof_name)?
+            .context("missing state temp preparation proof")?;
+        if proof.expected != binding.identity || proof.container != name.as_bytes() {
+            bail!("state temp preparation coordinate or identity mismatch");
+        }
+        inspect_prepared_slot(root, &proof)?;
+        OsString::from_vec(proof.source)
+    } else {
+        let directory = private_slot(root.directory.as_raw_fd(), &cname, false)?;
+        let slot =
+            inspect_prepared_container(root, name, None, &binding.identity, &entries, directory)?;
+        let source = OsString::from_vec(slot.sentinel.source);
+        validate_temp_container_source(name, &source, binding)?;
+        if let Some(payload) = &slot.payload {
+            validate_private_regular_quarantine(payload, &binding.identity)?;
+        }
+        if !root.direct_child_exists(&source)? {
+            return Ok(());
+        }
+        if slot.payload.is_some() || slot.cleanup_authorized {
+            bail!("in-flight temp container is not an empty prepared slot");
+        }
+        source
+    };
+    validate_temp_container_source(name, &source, binding)?;
+    let source_stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(&source)?)?;
+    validate_private_regular_quarantine(&source_stat, &binding.identity)
 }
 
 fn inspect_preparation_proof(
     root: &SafeRoot,
     name: &OsStr,
 ) -> Result<Option<ContainerPreparation>> {
-    if !name
-        .as_bytes()
-        .starts_with(PREPARATION_PROOF_PREFIX.as_bytes())
-    {
+    if !is_preparation_proof_name(name) {
         return Ok(None);
     }
     let (bytes, _, links) = read_quarantine_proof_bytes(root, name)?;
@@ -118,10 +259,7 @@ fn inspect_preparation_proof_with_entries(
     name: &OsStr,
     entries: &[OsString],
 ) -> Result<Option<ContainerPreparation>> {
-    if !name
-        .as_bytes()
-        .starts_with(PREPARATION_PROOF_PREFIX.as_bytes())
-    {
+    if !is_preparation_proof_name(name) {
         return Ok(None);
     }
     let (bytes, _, _) = read_quarantine_proof_bytes(root, name)?;
@@ -129,20 +267,31 @@ fn inspect_preparation_proof_with_entries(
         return inspect_preparation_proof(root, name);
     }
     for source in entries {
-        let Some(target) = canonical_random_temp_target(source) else {
-            continue;
-        };
-        let stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(source)?)?;
-        let expected = identity_from_stat(&stat);
-        let container = if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            deletion_quarantine_name(source, &expected)
-        } else {
-            temp_quarantine_name(&target, source, &expected)
-        };
-        if preparation_proof_name(&container) != name {
+        if canonical_random_temp_target(source).is_none()
+            && canonical_temp_quarantine_binding(source)?.is_none()
+        {
             continue;
         }
-        if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        let stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(source)?)?;
+        let expected = identity_from_stat(&stat);
+        let is_directory = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        let coordinates = if is_directory {
+            if canonical_random_temp_target(source).is_none() {
+                continue;
+            }
+            deletion_quarantine_coordinates(source, &expected)
+        } else {
+            let target = bound_temp_source_target(source, &expected)?
+                .context("missing preparation temp source namespace")?;
+            temp_quarantine_coordinates(&target, source, &expected)
+        };
+        let Some(container) = coordinates
+            .into_iter()
+            .find(|container| preparation_proof_name(container) == name)
+        else {
+            continue;
+        };
+        if is_directory {
             inspect_private_quarantine_directory_read_only(root, source, &stat, &expected)?;
         } else {
             validate_private_regular_quarantine(&stat, &expected)?;
@@ -185,12 +334,12 @@ fn inspect_prepared_slot(root: &SafeRoot, proof: &ContainerPreparation) -> Resul
         parent: Some(Arc::new(root.clone())),
     };
     let names = slot.direct_child_names_bounded(1)?;
-    if names.iter().any(|name| name != QUARANTINE_SENTINEL) {
+    let sentinel_name = quarantine_sentinel_name(name);
+    if names.iter().any(|name| name != sentinel_name) {
         bail!("preparing quarantine container contains unexpected entries");
     }
     if !names.is_empty() {
-        let (bytes, _, links) =
-            read_quarantine_proof_bytes(&slot, OsStr::new(QUARANTINE_SENTINEL))?;
+        let (bytes, _, links) = read_quarantine_proof_bytes(&slot, OsStr::new(sentinel_name))?;
         if links != 1
             || !serde_json::to_vec(&preparation_sentinel(proof, slot.identity.clone())?)?
                 .starts_with(&bytes)
@@ -212,10 +361,7 @@ fn remove_preparation_proof(root: &SafeRoot, proof: &ContainerPreparation) -> Re
 }
 
 pub(crate) fn is_container_preparation_proof(root: &SafeRoot, name: &OsStr) -> Result<bool> {
-    if !name
-        .as_bytes()
-        .starts_with(PREPARATION_PROOF_PREFIX.as_bytes())
-    {
+    if !is_preparation_proof_name(name) {
         return Ok(false);
     }
     let Some(proof) = inspect_preparation_proof_with_entries(
@@ -351,8 +497,13 @@ struct QuarantineContainer {
 }
 
 fn empty_container_proof_name(name: &OsStr, sentinel: &QuarantineSentinel) -> OsString {
+    let prefix = if uses_legacy_quarantine_protocol(name) {
+        LEGACY_EMPTY_CONTAINER_PROOF_PREFIX
+    } else {
+        EMPTY_CONTAINER_PROOF_PREFIX
+    };
     OsString::from(format!(
-        "{EMPTY_CONTAINER_PROOF_PREFIX}{}.{}.{:016x}.{:016x}",
+        "{prefix}{}.{}.{:016x}.{:016x}",
         quarantine_coordinate_digest(name),
         sentinel.checksum,
         sentinel.container.device,
@@ -460,12 +611,9 @@ fn inspect_empty_container_proof(
     name: &OsStr,
     entries: &[OsString],
 ) -> Result<Option<EmptyContainerProof>> {
-    if !name
-        .as_bytes()
-        .starts_with(EMPTY_CONTAINER_PROOF_PREFIX.as_bytes())
-    {
+    let Some(prefix) = empty_container_proof_prefix(name) else {
         return Ok(None);
-    }
+    };
     let (sentinel, identity, links) = read_quarantine_sentinel(root, name)?;
     let mut container_name = None;
     for candidate in entries {
@@ -487,7 +635,8 @@ fn inspect_empty_container_proof(
             remaining_entries: 1,
         };
         let entries = directory_entries(directory.as_raw_fd(), &mut budget)?;
-        if entries.iter().any(|entry| entry != QUARANTINE_SENTINEL) {
+        let sentinel_name = quarantine_sentinel_name(candidate);
+        if entries.iter().any(|entry| entry != sentinel_name) {
             bail!("cleanup-authorized container is not empty");
         }
         if entries.is_empty() {
@@ -495,7 +644,8 @@ fn inspect_empty_container_proof(
                 bail!("empty-container proof has unexpected links");
             }
         } else {
-            let stat = fstatat_no_follow(directory.as_raw_fd(), c".maco-quarantine-container-v1")?;
+            let stat =
+                fstatat_no_follow(directory.as_raw_fd(), &c_string(OsStr::new(sentinel_name))?)?;
             if identity_from_stat(&stat) != identity || links != 2 {
                 bail!("cleanup proof does not match linked sentinel");
             }
@@ -511,7 +661,7 @@ fn inspect_empty_container_proof(
             sentinel.checksum, sentinel.container.device, sentinel.container.file
         );
         let hash = text
-            .strip_prefix(EMPTY_CONTAINER_PROOF_PREFIX)
+            .strip_prefix(prefix)
             .and_then(|s| s.strip_suffix(&suffix))
             .context("malformed cleanup proof name")?;
         if hash.len() != 64
@@ -533,10 +683,7 @@ fn inspect_empty_container_proof(
 
 /// Read-only recognition used by artifact inventory and migration preflight.
 pub(crate) fn is_empty_container_cleanup_proof(root: &SafeRoot, name: &OsStr) -> Result<bool> {
-    if !name
-        .as_bytes()
-        .starts_with(EMPTY_CONTAINER_PROOF_PREFIX.as_bytes())
-    {
+    if empty_container_proof_prefix(name).is_none() {
         return Ok(false);
     }
     Ok(inspect_empty_container_proof(
@@ -601,6 +748,11 @@ fn recover_terminal_directory_quarantine<F>(
 where
     F: Fn(&OsStr, &FileIdentity) -> Result<OsString>,
 {
+    if quarantined_direct_child_cleanup_name(&binding.source, &binding.identity)?.as_os_str()
+        != name
+    {
+        bail!("terminal deletion is outside its derived cleanup coordinate");
+    }
     let terminal = open_container(quarantine, name, Some(&binding.source), &binding.identity)?;
     if quarantine.direct_child_exists(&binding.source)? {
         let preceding = open_container(quarantine, &binding.source, None, &binding.identity)?;
@@ -647,7 +799,7 @@ where
             if !quarantine.direct_child_exists(preparation_proof_name(name))? {
                 let child = quarantine.bind_existing_direct_child_directory(name)?;
                 let slot = SafeRoot::open_existing(child.path())?;
-                if slot.direct_child_exists(QUARANTINE_SENTINEL)? {
+                if slot.direct_child_exists(quarantine_sentinel_name(name))? {
                     recover_terminal_directory_quarantine(
                         source_root,
                         quarantine,
@@ -690,10 +842,7 @@ where
             }
             continue;
         }
-        if !name
-            .as_bytes()
-            .starts_with(PREPARATION_PROOF_PREFIX.as_bytes())
-        {
+        if !is_preparation_proof_name(name) {
             continue;
         }
         let (bytes, _, _) = read_quarantine_proof_bytes(quarantine, name)?;
@@ -793,7 +942,7 @@ fn finish_container_cleanup_for_name(
     expected: &FileIdentity,
 ) -> Result<bool> {
     let mut removed = false;
-    let cleanup = deletion_quarantine_name(name, expected);
+    let cleanup = quarantined_direct_child_cleanup_name(name, expected)?;
     let entries = root.direct_child_names_bounded(MAX_TREE_ENTRIES)?;
     for proof_name in &entries {
         if let Some(proof) = inspect_empty_container_proof(root, proof_name, &entries)? {
@@ -810,28 +959,40 @@ fn finish_container_cleanup_for_name(
     Ok(removed)
 }
 
-fn missing_deletion_identity(root: &SafeRoot, source: &OsStr) -> Result<Option<FileIdentity>> {
+fn missing_deletion_coordinate(
+    root: &SafeRoot,
+    source: &OsStr,
+) -> Result<Option<(OsString, FileIdentity)>> {
     let entries = root.direct_child_names_bounded(MAX_TREE_ENTRIES)?;
     let mut found = None;
     for name in &entries {
-        let identity = if let Some(binding) = deletion_quarantine_binding(name)? {
-            (binding.source.as_os_str() == source).then_some(binding.identity)
+        let evidence = if let Some(binding) = deletion_quarantine_binding(name)? {
+            (binding.source.as_os_str() == source).then(|| (name.clone(), binding.identity))
         } else if let Some(proof) = inspect_empty_container_proof(root, name, &entries)? {
-            let expected = &proof.sentinel.expected;
-            (proof.sentinel.source == source.as_bytes()
-                && empty_container_proof_name(
-                    &deletion_quarantine_name(source, expected),
-                    &proof.sentinel,
-                ) == *name)
-                .then_some(proof.sentinel.expected)
+            if proof.sentinel.source != source.as_bytes() {
+                continue;
+            }
+            let coordinate = deletion_quarantine_coordinates(source, &proof.sentinel.expected)
+                .into_iter()
+                .find(|coordinate| {
+                    proof
+                        .container_name
+                        .as_ref()
+                        .is_none_or(|actual| actual == coordinate)
+                        && empty_container_proof_name(coordinate, &proof.sentinel) == *name
+                });
+            if coordinate.is_none() && proof.container_name.is_none() {
+                bail!("orphan direct deletion proof is outside its source namespace");
+            }
+            coordinate.map(|coordinate| (coordinate, proof.sentinel.expected))
         } else {
             None
         };
-        if let Some(identity) = identity {
-            if found.as_ref().is_some_and(|existing| existing != &identity) {
+        if let Some(evidence) = evidence {
+            if found.as_ref().is_some_and(|existing| existing != &evidence) {
                 bail!("ambiguous missing-source deletion evidence");
             }
-            found = Some(identity);
+            found = Some(evidence);
         }
     }
     Ok(found)
@@ -988,12 +1149,13 @@ fn complete_container_preparation(
         parent: Some(Arc::new(root.clone())),
     };
     slot.verify()?;
-    let existed =
-        fstatat_optional_no_follow(slot.directory.as_raw_fd(), c".maco-quarantine-container-v1")?;
+    let sentinel_name = OsStr::new(quarantine_sentinel_name(name));
+    let sentinel_c = c_string(sentinel_name)?;
+    let existed = fstatat_optional_no_follow(slot.directory.as_raw_fd(), &sentinel_c)?;
     let fd = unsafe {
         libc::openat(
             slot.directory.as_raw_fd(),
-            c_string(OsStr::new(QUARANTINE_SENTINEL))?.as_ptr(),
+            sentinel_c.as_ptr(),
             libc::O_WRONLY
                 | libc::O_NOFOLLOW
                 | libc::O_CLOEXEC
@@ -1019,8 +1181,7 @@ fn complete_container_preparation(
     {
         bail!("preparation sentinel changed while opening");
     }
-    let (prefix, prefix_identity, links) =
-        read_quarantine_proof_bytes(&slot, OsStr::new(QUARANTINE_SENTINEL))?;
+    let (prefix, prefix_identity, links) = read_quarantine_proof_bytes(&slot, sentinel_name)?;
     if prefix_identity != identity_from_stat(&opened) || links != 1 || !bytes.starts_with(&prefix) {
         bail!("preparation sentinel changed before completion");
     }
@@ -1039,8 +1200,7 @@ fn complete_container_preparation(
     slot.directory.sync_all()?;
     sync_directory(root)?;
     slot.verify()?;
-    let (checked, checked_identity, links) =
-        read_quarantine_sentinel(&slot, OsStr::new(QUARANTINE_SENTINEL))?;
+    let (checked, checked_identity, links) = read_quarantine_sentinel(&slot, sentinel_name)?;
     if checked.checksum != sentinel.checksum
         || checked_identity != identity_from_stat(&opened)
         || links != 1
@@ -1076,7 +1236,7 @@ fn open_container(
     let entries = if !root.direct_child_exists(preparation_proof_name(name))?
         && root.direct_child_exists(name)?
         && !SafeRoot::open_existing(root.path().join(name))?
-            .direct_child_exists(QUARANTINE_SENTINEL)?
+            .direct_child_exists(quarantine_sentinel_name(name))?
     {
         root.direct_child_names_bounded(MAX_TREE_ENTRIES)?
     } else {
@@ -1109,6 +1269,18 @@ fn open_container_with_entries(
         }
         return complete_container_preparation(root, name, directory, &proof);
     }
+    inspect_prepared_container(root, name, source, expected, entries, directory)
+}
+
+// A prepared slot can also be checked by read-only bootstrap classification.
+fn inspect_prepared_container(
+    root: &SafeRoot,
+    name: &OsStr,
+    source: Option<&OsStr>,
+    expected: &FileIdentity,
+    entries: &[OsString],
+    directory: File,
+) -> Result<QuarantineContainer> {
     let identity = identity_from_stat(&fstat(directory.as_raw_fd())?);
     let slot = SafeRoot {
         path: root.path().join(name),
@@ -1117,10 +1289,11 @@ fn open_container_with_entries(
         policy: RootPolicy::OwnerPrivate,
         parent: Some(Arc::new(root.clone())),
     };
-    let has_sentinel = slot.direct_child_exists(QUARANTINE_SENTINEL)?;
+    let sentinel_name = quarantine_sentinel_name(name);
+    let has_sentinel = slot.direct_child_exists(sentinel_name)?;
     let (sentinel, cleanup_authorized) = if has_sentinel {
         let (sentinel, identity, links) =
-            read_quarantine_sentinel(&slot, OsStr::new(QUARANTINE_SENTINEL))?;
+            read_quarantine_sentinel(&slot, OsStr::new(sentinel_name))?;
         let proof_name = empty_container_proof_name(name, &sentinel);
         let authorized = if root.direct_child_exists(&proof_name)? {
             let proof = inspect_empty_container_proof(root, &proof_name, entries)?
@@ -1165,11 +1338,11 @@ fn open_container_with_entries(
         remaining_entries: 2,
     };
     let entries = directory_entries_until(slot.directory.as_raw_fd(), &mut budget, None)?;
-    if (has_sentinel && !entries.iter().any(|name| name == QUARANTINE_SENTINEL))
+    if (has_sentinel && !entries.iter().any(|name| name == sentinel_name))
         || (!has_sentinel && !entries.is_empty())
         || entries
             .iter()
-            .any(|name| name != QUARANTINE_SENTINEL && name != PAYLOAD_ENTRY_NAME)
+            .any(|name| name != sentinel_name && name != PAYLOAD_ENTRY_NAME)
     {
         bail!("quarantine container contains unexpected entries");
     }
@@ -1287,7 +1460,8 @@ fn remove_empty_container(
         bail!("quarantine container replaced before cleanup");
     }
     let proof_name = empty_container_proof_name(name, &checked.sentinel);
-    let sentinel = c_string(OsStr::new(QUARANTINE_SENTINEL))?;
+    let sentinel_name = quarantine_sentinel_name(name);
+    let sentinel = c_string(OsStr::new(sentinel_name))?;
     if !checked.cleanup_authorized {
         if unsafe {
             libc::linkat(
@@ -1315,7 +1489,7 @@ fn remove_empty_container(
     // Re-establish durability on every retry before removing the sentinel.
     parent.sync_directory_fenced()?;
     container_cleanup_checkpoint("after proof sync")?;
-    if checked.root.direct_child_exists(QUARANTINE_SENTINEL)? {
+    if checked.root.direct_child_exists(sentinel_name)? {
         if unsafe { libc::unlinkat(checked.root.directory.as_raw_fd(), sentinel.as_ptr(), 0) } != 0
         {
             return Err(std::io::Error::last_os_error())
@@ -1411,7 +1585,7 @@ pub(crate) fn prepared_directory_quarantine(
         policy: RootPolicy::OwnerPrivate,
         parent: Some(Arc::new(root.clone())),
     };
-    if !candidate.direct_child_exists(QUARANTINE_SENTINEL)? {
+    if !candidate.direct_child_exists(quarantine_sentinel_name(name))? {
         return Ok(false);
     }
     let slot = open_container(root, name, Some(source), expected)?;
@@ -1515,8 +1689,9 @@ pub(crate) fn inspect_quarantine_payload_root(
     }
     let child = parent.bind_existing_direct_child_directory(name)?;
     let root = SafeRoot::open_existing(child.path())?;
-    if root.direct_child_exists(QUARANTINE_SENTINEL)? {
-        let (sentinel, _, _) = read_quarantine_sentinel(&root, OsStr::new(QUARANTINE_SENTINEL))?;
+    let sentinel_name = quarantine_sentinel_name(name);
+    if root.direct_child_exists(sentinel_name)? {
+        let (sentinel, _, _) = read_quarantine_sentinel(&root, OsStr::new(sentinel_name))?;
         return quarantined_payload_root(parent, name, &sentinel.expected);
     }
     let entries = parent.direct_child_names_bounded(MAX_TREE_ENTRIES)?;

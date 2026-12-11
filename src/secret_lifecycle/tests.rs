@@ -4,7 +4,7 @@ use serde_json::json;
 
 const PLACEHOLDER: &str = "placeholder.lifecycle.test-value.v1";
 const PLACEHOLDER_ROTATED: &str = "placeholder.lifecycle.test-value.v2";
-const ENV_KEY: &str = "MACO_PLACEHOLDER_TOKEN";
+const ENV_KEY: &str = "MARS_PLACEHOLDER_TOKEN";
 
 fn parent_scope() -> SecretScope {
     SecretScope::try_new(
@@ -299,7 +299,7 @@ fn assert_finish_cleanup_with_audit_slots(remaining_slots: usize) {
     for index in 0..3 {
         let declaration = SecretDeclaration::new(
             format!("finish.placeholder.{index}"),
-            format!("MACO_FINISH_PLACEHOLDER_{index}"),
+            format!("MARS_FINISH_PLACEHOLDER_{index}"),
             parent_scope(),
         )
         .expect("declaration");
@@ -470,12 +470,12 @@ fn vault_capacity_fails_closed() {
     let mut vault = SecretVault::at_unix_ms(1_000);
     for index in 0..MAX_SECRETS {
         let name = format!("cap.token.{index}");
-        let declaration = SecretDeclaration::new(name, format!("MACO_CAP_{index}"), parent_scope())
+        let declaration = SecretDeclaration::new(name, format!("MARS_CAP_{index}"), parent_scope())
             .expect("declaration");
         vault.declare(declaration).expect("declare within cap");
     }
     let overflow =
-        SecretDeclaration::new("cap.token.overflow", "MACO_CAP_OVERFLOW", parent_scope())
+        SecretDeclaration::new("cap.token.overflow", "MARS_CAP_OVERFLOW", parent_scope())
             .expect("overflow declaration");
     assert_eq!(
         vault.declare(overflow).expect_err("capacity"),

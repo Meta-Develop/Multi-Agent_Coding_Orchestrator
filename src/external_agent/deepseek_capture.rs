@@ -194,7 +194,7 @@ impl ExternalAgentRun {
             || binding.journal != declared.path
             || binding.cwd != spec.cwd
             || binding.executable
-                != normalized_absolute_path(&env::current_exe()?, "current MACO journal appender")?
+                != normalized_absolute_path(&env::current_exe()?, "current MARS journal appender")?
             || binding.inode == 0
         {
             bail!("DeepSeek held journal differs from the selected Worker");

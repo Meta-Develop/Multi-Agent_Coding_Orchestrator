@@ -22,8 +22,8 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-const WIRE_PROTOCOL: &str = "maco-executor-v1";
-const FRAME_PREFIX: &str = "MACO_EXECUTOR_V1";
+const WIRE_PROTOCOL: &str = "mars-executor-v1";
+const FRAME_PREFIX: &str = "MARS_EXECUTOR_V1";
 const MAX_TRUST_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +130,7 @@ fn create_peer_known_hosts_snapshot(
 
     let create = || -> Result<PeerKnownHostsSnapshot> {
         let directory = tempfile::Builder::new()
-            .prefix("maco-peer-trust-")
+            .prefix("mars-peer-trust-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let metadata = directory.path().metadata()?;
@@ -1767,7 +1767,7 @@ impl TrustSnapshot {
                 )
             })?;
         let directory = tempfile::Builder::new()
-            .prefix("maco-ssh-trust-")
+            .prefix("mars-ssh-trust-")
             .tempdir()
             .map_err(|error| {
                 TransportFailure::new(
@@ -2926,8 +2926,8 @@ mod peer_registry_tests {
             identity_file,
             // The new constructor replaces this unused legacy input.
             known_hosts_file: PathBuf::new(),
-            remote_root: "/srv/maco".to_owned(),
-            helper_path: "/usr/bin/maco-helper".to_owned(),
+            remote_root: "/srv/mars".to_owned(),
+            helper_path: "/usr/bin/mars-helper".to_owned(),
             limits: ExecutorLimits {
                 max_workspace_entries: 10,
                 max_workspace_bytes: 4096,
@@ -3072,7 +3072,7 @@ mod peer_registry_tests {
             assignment_id: request.assignment_id,
             executor_run_id: "offline-run".to_owned(),
             host_id: config.host_id().to_owned(),
-            remote_root: "/srv/maco/offline-run".to_owned(),
+            remote_root: "/srv/mars/offline-run".to_owned(),
             argv: request.argv,
             workspace: WorkspaceManifest {
                 entries: Vec::new(),

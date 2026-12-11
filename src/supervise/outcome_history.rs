@@ -1729,7 +1729,7 @@ mod tests {
                 &repo,
                 RunArtifactFamily::Supervise,
                 run_id.clone(),
-                "maco-supervise",
+                "mars-supervise",
             )?;
             let mut journal = None;
             let mut kpis = AutonomyKpiCollector::default();
@@ -2058,7 +2058,7 @@ mod tests {
             repo,
             RunArtifactFamily::Supervise,
             run_id,
-            "maco-supervise",
+            "mars-supervise",
         )?;
         if mode == AuthenticatedFixtureMode::AuditorRetry {
             evidence.parent_result = Some(OutcomeResult::Rejected);
@@ -2380,7 +2380,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id,
-            "maco-supervise",
+            "mars-supervise",
         )?;
         writer.write_json(
             Path::new("selection-attempts/assignment-1.attempt-1.json"),
@@ -2437,7 +2437,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
         writer.write_json(
@@ -3205,7 +3205,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -3260,7 +3260,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -3333,7 +3333,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -3430,7 +3430,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -3712,7 +3712,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -3772,7 +3772,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -3835,7 +3835,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -3904,7 +3904,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -3973,7 +3973,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -4026,7 +4026,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -4079,7 +4079,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -4193,7 +4193,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -4226,7 +4226,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -4268,7 +4268,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -4379,7 +4379,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();
@@ -4446,7 +4446,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let final_relative = RunArtifactFamily::Supervise.final_report_relative_path();
         writer.write_json(
@@ -4475,7 +4475,7 @@ mod tests {
             &repo,
             RunArtifactFamily::Supervise,
             run_id.clone(),
-            "maco-supervise",
+            "mars-supervise",
         )?;
         let mut journal = None;
         let mut autonomy_kpis = AutonomyKpiCollector::default();

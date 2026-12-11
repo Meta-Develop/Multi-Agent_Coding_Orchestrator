@@ -58,6 +58,6 @@ Bounds are 64 calls, 128 physical attempts, 4 MiB/response, 64 KiB/SSE frame,
 
 Use Node 22.22.2 with
 `node --test src/runtime_adapter/gemini_code_assist_wire.test.mjs`.
-Set `MACO_CODE_ASSIST_PUBLIC_SOURCE` to the installed pinned bundle for the
+Set `MARS_CODE_ASSIST_PUBLIC_SOURCE` to the installed pinned bundle for the
 required source-binding test. Synthetic streams and callbacks require no
 network, credentials or provider calls and are not real route qualification.

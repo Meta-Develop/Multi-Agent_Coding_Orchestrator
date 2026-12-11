@@ -1994,7 +1994,7 @@ mod tests {
     fn item() -> super::super::forge_transport::ForgeItem {
         let repository = ForgeRepository::new(
             "github",
-            "github.com/meta-develop/maco",
+            "github.com/meta-develop/mars",
             object(ProviderObjectKind::Repository, "R_repo"),
         )
         .expect("repository");
@@ -2013,7 +2013,7 @@ mod tests {
     fn journal_config() -> CoordinationJournalConfig {
         CoordinationJournalConfig::new(
             item(),
-            "refs/heads/maco/coordination/journal",
+            "refs/heads/mars/coordination/journal",
             ANCHOR,
             vec![actor("trusted-a")],
             ClaimTiming::new(10, 30).expect("timing"),
@@ -2294,7 +2294,7 @@ mod tests {
         let timing = ClaimTiming::new(1, 2).expect("tight timing");
         let config = CoordinationJournalConfig::new(
             item(),
-            "refs/heads/maco/coordination/journal",
+            "refs/heads/mars/coordination/journal",
             ANCHOR,
             vec![actor("trusted-a")],
             timing,

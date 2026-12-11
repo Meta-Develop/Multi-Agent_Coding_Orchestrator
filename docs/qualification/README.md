@@ -7,7 +7,7 @@ These fixtures prepare separate acceptance gates for [nested token control](nest
 [DeepSeek Harness headless read-only Researcher](deepseek-headless.md), and a
 [cross-runtime model-mix pilot](model-mix-pilot.md). Nested token control records
 an accepted Linux contained qualification; the other fixtures record no passed
-live run. The [manual-distribution comparison](maco-vs-manual.md) is the
+live run. The [manual-distribution comparison](mars-vs-manual.md) is the
 production gate against hand-dispatched leaves. It is not a live fixture and
 records no passed comparison.
 Plan validation is offline and does not assert account access, selector
@@ -30,7 +30,7 @@ In Bash, set exact existing paths and a fresh private evidence directory:
 
 ```bash
 export repo=/path/to/clean/qualification-checkout
-export maco=/path/to/accepted/maco
+export mars=/path/to/accepted/mars
 export config=/path/to/existing/machine-global.json
 export OUT=/path/to/private/new-qualification-evidence
 umask 077
@@ -39,11 +39,11 @@ cd "$repo" || exit 1
 test -z "$(git status --porcelain)" || exit 1
 git rev-parse HEAD > "$OUT/source-commit.txt"
 git status --porcelain > "$OUT/source-status.txt"
-"$maco" --version > "$OUT/maco-version.txt"
-sha256sum "$maco" > "$OUT/maco-sha256.txt"
+"$mars" --version > "$OUT/mars-version.txt"
+sha256sum "$mars" > "$OUT/mars-sha256.txt"
 codex --version > "$OUT/codex-version.txt"
 sha256sum "$(readlink -f "$(command -v codex)")" > "$OUT/codex-sha256.txt"
-"$maco" machine-global status --config "$config" --json > "$OUT/machine-global-status.json" || exit 1
+"$mars" machine-global status --config "$config" --json > "$OUT/machine-global-status.json" || exit 1
 ```
 
 The existing config must admit runtime root id `runtime`; otherwise use its
@@ -80,10 +80,10 @@ preferences are outside the routing declaration and task-bound verification
 contracts, so this correction preserves their hashes and validates replay
 through the ordinary plan loader.
 
-Keep the full private run directory `.maco/o2/runs/<run-id>` and any returned
+Keep the full private run directory `.mars/o2/runs/<run-id>` and any returned
 cascade/follow-up run ids, not just stdout. Capture collection independently of
 the launch status, including expected budget rejection. The final report is
-`.maco/o2/runs/<run-id>/reports/supervisor-final.json` when finalization reaches
+`.mars/o2/runs/<run-id>/reports/supervisor-final.json` when finalization reaches
 that stage. A missing report is a failure needing retained raw evidence.
 Retain authenticated journals, command/result observations, schema bytes and
 digest, native usage, path claims/candidate manifest, budget ledger, containment

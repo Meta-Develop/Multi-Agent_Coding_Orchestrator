@@ -349,7 +349,7 @@ pub fn consultant_prompt(
     };
     let role_prefix = consultant_role_prefix(run_id);
     Ok(format!(
-        r#"{role_prefix}You are a terminal read-only CONSULTANT in a local MACO cross-runtime consultation.
+        r#"{role_prefix}You are a terminal read-only CONSULTANT in a local MARS cross-runtime consultation.
 Do not edit files, create worktrees, claim paths, apply patches, change Git state, or run mutating commands.
 Do not launch further workers, delegate to another agent, or spawn/impersonate O1 or O2 roles.
 Answer the question with concrete references to repository paths, commands, docs, or URLs when useful.
@@ -976,13 +976,13 @@ fn normalize_report(
     append_stdout_truncation_caveat(&mut caveats, external_run);
     if report.runtime != runtime {
         caveats.push(format!(
-            "consultant reported runtime {}; MACO recorded runtime {}",
+            "consultant reported runtime {}; MARS recorded runtime {}",
             report.runtime.as_str(),
             runtime.as_str()
         ));
     }
     if report.run_id != *run_id {
-        caveats.push("consultant reported a different run_id; MACO normalized it".to_string());
+        caveats.push("consultant reported a different run_id; MARS normalized it".to_string());
     }
     if !report.no_further_delegation {
         caveats.push("consultant omitted terminal no-delegation attestation".to_string());
@@ -1617,7 +1617,7 @@ mod tests {
             &run_id,
             "Why is this failing?",
             &[PathBuf::from("README.md")],
-            Path::new(".maco/consult/runs/consult-test/schemas/consultant-report.schema.json"),
+            Path::new(".mars/consult/runs/consult-test/schemas/consultant-report.schema.json"),
         )?;
         assert!(prompt.starts_with(
             "ROLE: CONSULTANT\nAGENT_KIND: consultant\nAGENT_LABEL: consult-test\nPARENT_THREAD_ID: none\nTHREAD_DEPTH: 2\nNO_FURTHER_DELEGATION: true\n"
@@ -1748,11 +1748,11 @@ mod tests {
         })?;
 
         assert!(!report.success);
-        let run_dir = repo.join(".maco/consult/runs").join(run_id.as_str());
+        let run_dir = repo.join(".mars/consult/runs").join(run_id.as_str());
         assert_eq!(fs::read(run_dir.join(RAW_LOG_ARTIFACT))?, raw_bytes);
         assert!(!run_dir.join(EXTERNAL_CAPTURE_SCRATCH).exists());
         assert!(!run_dir.join(EXTERNAL_INCOMING_SCRATCH).exists());
-        assert!(run_dir.join(".maco-artifact-final.json").exists());
+        assert!(run_dir.join(".mars-artifact-final.json").exists());
         artifacts::ArtifactRunReader::open(&repo, RunArtifactFamily::Consult, &run_id)?;
         Ok(())
     }
@@ -1787,11 +1787,11 @@ mod tests {
         .expect_err("attempted target without verified-empty evidence must remain unfinalized");
         assert!(format!("{error:#}").contains("scratch quiescence was not verified"));
 
-        let run_dir = repo.join(".maco/consult/runs").join(run_id.as_str());
+        let run_dir = repo.join(".mars/consult/runs").join(run_id.as_str());
         assert!(run_dir.join(EXTERNAL_CAPTURE_SCRATCH).exists());
         assert!(run_dir.join(EXTERNAL_INCOMING_SCRATCH).exists());
         assert!(!run_dir.join(RAW_LOG_ARTIFACT).exists());
-        assert!(!run_dir.join(".maco-artifact-final.json").exists());
+        assert!(!run_dir.join(".mars-artifact-final.json").exists());
         Ok(())
     }
 
@@ -1815,7 +1815,7 @@ mod tests {
         })?;
 
         assert!(!report.success);
-        let run_dir = repo.join(".maco/consult/runs").join(run_id.as_str());
+        let run_dir = repo.join(".mars/consult/runs").join(run_id.as_str());
         assert!(!run_dir.join(EXTERNAL_CAPTURE_SCRATCH).exists());
         assert!(!run_dir.join(EXTERNAL_INCOMING_SCRATCH).exists());
         assert_eq!(fs::read(run_dir.join(RAW_LOG_ARTIFACT))?, b"");
@@ -1859,14 +1859,14 @@ mod tests {
             "unexpected scratch rebind error: {message}"
         );
 
-        let run_dir = repo.join(".maco/consult/runs").join(run_id.as_str());
+        let run_dir = repo.join(".mars/consult/runs").join(run_id.as_str());
         assert_eq!(
             fs::read(run_dir.join(EXTERNAL_INCOMING_SCRATCH).join("sentinel"))?,
             b"replacement survives"
         );
         assert!(run_dir.join("incoming-moved").exists());
         assert!(!run_dir.join(EXTERNAL_CAPTURE_SCRATCH).exists());
-        assert!(!run_dir.join(".maco-artifact-final.json").exists());
+        assert!(!run_dir.join(".mars-artifact-final.json").exists());
         Ok(())
     }
 
@@ -2151,7 +2151,7 @@ mod tests {
     fn chmod_consult_control_roots(repo: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        for control_root in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
+        for control_root in [".git", ".mars", ".mars-cache", ".codex", ".agents"] {
             let path = repo.join(control_root);
             fs::create_dir_all(&path)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
@@ -2192,7 +2192,7 @@ mod tests {
         command.worker_journal_artifacts.clear();
         command.environment_requirements.clear();
         fs::create_dir_all(&command.cwd).expect("consult sink workspace");
-        for protected_root in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
+        for protected_root in [".git", ".mars", ".mars-cache", ".codex", ".agents"] {
             let path = command.cwd.join(protected_root);
             fs::create_dir_all(&path).expect("create consult sink protected worktree control");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
@@ -2251,7 +2251,7 @@ mod tests {
         let repo = root.join("repo");
         fs::create_dir(&repo)?;
         git2::Repository::init(&repo)?;
-        for control_root in [".maco", ".maco-cache", ".codex", ".agents"] {
+        for control_root in [".mars", ".mars-cache", ".codex", ".agents"] {
             fs::create_dir(repo.join(control_root))?;
         }
         fs::write(repo.join("README.md"), "# Test repository\n")?;

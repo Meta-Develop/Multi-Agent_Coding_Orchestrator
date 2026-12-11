@@ -177,7 +177,7 @@ mod peer_cli_tests {
 
     #[test]
     fn both_binaries_parse_peer_commands_without_literal_routing_or_repo_admission() -> Result<()> {
-        for binary in ["mars", "maco"] {
+        for binary in ["mars", "multi-agent-runtime-system"] {
             for operation in ["pair", "list", "unpair", "rotate", "verify"] {
                 let fingerprint = format!("SHA256:{}", "A".repeat(43));
                 let mut args = vec![
@@ -226,7 +226,7 @@ mod peer_cli_tests {
     #[test]
     fn global_peer_options_work_before_subcommand_and_mutations_require_operands() -> Result<()> {
         let cli = Cli::try_parse_from([
-            "maco",
+            "mars",
             "peer",
             "--registry",
             "peers.json",
@@ -241,7 +241,7 @@ mod peer_cli_tests {
         assert_eq!(peer.owner, "alice");
         assert!(peer.json);
         for command in ["pair", "unpair", "rotate", "verify"] {
-            assert!(Cli::try_parse_from(["maco", "peer", command]).is_err());
+            assert!(Cli::try_parse_from(["mars", "peer", command]).is_err());
         }
         Ok(())
     }
@@ -599,7 +599,7 @@ enum OptimizerPreferenceSubcommand {
 
 #[derive(Debug, Args)]
 struct OptimizerStoreArgs {
-    #[arg(long, default_value = ".maco/optimizer/preferences")]
+    #[arg(long, default_value = ".mars/optimizer/preferences")]
     store: PathBuf,
     #[arg(long)]
     json: bool,
@@ -607,7 +607,7 @@ struct OptimizerStoreArgs {
 
 #[derive(Debug, Args)]
 struct OptimizerPreferenceShowArgs {
-    #[arg(long, default_value = ".maco/optimizer/preferences")]
+    #[arg(long, default_value = ".mars/optimizer/preferences")]
     store: PathBuf,
     #[arg(long)]
     id: String,
@@ -617,7 +617,7 @@ struct OptimizerPreferenceShowArgs {
 
 #[derive(Debug, Args)]
 struct OptimizerPreferenceSetArgs {
-    #[arg(long, default_value = ".maco/optimizer/preferences")]
+    #[arg(long, default_value = ".mars/optimizer/preferences")]
     store: PathBuf,
     #[arg(long)]
     file: PathBuf,
@@ -629,7 +629,7 @@ struct OptimizerPreferenceSetArgs {
 
 #[derive(Debug, Args)]
 struct OptimizerPreferenceDefaultArgs {
-    #[arg(long, default_value = ".maco/optimizer/preferences")]
+    #[arg(long, default_value = ".mars/optimizer/preferences")]
     store: PathBuf,
     #[arg(long)]
     id: Option<String>,
@@ -639,7 +639,7 @@ struct OptimizerPreferenceDefaultArgs {
 
 #[derive(Debug, Args)]
 struct OptimizerPreferenceDiffArgs {
-    #[arg(long, default_value = ".maco/optimizer/preferences")]
+    #[arg(long, default_value = ".mars/optimizer/preferences")]
     store: PathBuf,
     #[arg(long)]
     a: String,
@@ -651,7 +651,7 @@ struct OptimizerPreferenceDiffArgs {
 
 #[derive(Debug, Args)]
 struct OptimizerPreferencePreviewArgs {
-    #[arg(long, default_value = ".maco/optimizer/preferences")]
+    #[arg(long, default_value = ".mars/optimizer/preferences")]
     store: PathBuf,
     #[arg(long)]
     a: String,
@@ -670,7 +670,7 @@ struct OptimizerPreferencePreviewArgs {
 
 #[derive(Debug, Args)]
 struct OptimizerPreferenceSelectArgs {
-    #[arg(long, default_value = ".maco/optimizer/preferences")]
+    #[arg(long, default_value = ".mars/optimizer/preferences")]
     store: PathBuf,
     /// Exact stored profile id. Selection never substitutes catalog order.
     #[arg(long)]
@@ -716,7 +716,7 @@ enum OptimizerReplaySubcommand {
 
 #[derive(Debug, Args)]
 struct OptimizerReplayShowArgs {
-    #[arg(long, default_value = ".maco/optimizer/replay")]
+    #[arg(long, default_value = ".mars/optimizer/replay")]
     store: PathBuf,
     #[arg(long)]
     policy: String,
@@ -779,14 +779,14 @@ struct CreateWorktreeArgs {
     repo: PathBuf,
     /// Stable agent id. Allowed characters: ASCII letters, digits, '.', '_' and '-'.
     agent_id: String,
-    /// Branch to check out in the worktree. Defaults to maco/<agent-id>.
+    /// Branch to check out in the worktree. Defaults to mars/<agent-id>.
     #[arg(long)]
     branch: Option<String>,
     /// Base revision used when creating a new branch. Defaults to HEAD.
     #[arg(long)]
     base: Option<String>,
     /// Parent directory for agent worktrees. Defaults to
-    /// <repo>/.maco/worktrees/<sanitized-repo-name>.
+    /// <repo>/.mars/worktrees/<sanitized-repo-name>.
     #[arg(long)]
     worktree_root: Option<PathBuf>,
     /// Use portable relative links via extensions.relativeWorktrees (requires Git 2.48+).
@@ -822,7 +822,7 @@ struct GcWorktreeArgs {
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Parent directory for agent worktrees. Defaults to
-    /// <repo>/.maco/worktrees/<sanitized-repo-name>.
+    /// <repo>/.mars/worktrees/<sanitized-repo-name>.
     #[arg(long)]
     worktree_root: Option<PathBuf>,
     /// List cleanup actions without removing anything.
@@ -864,7 +864,7 @@ struct GcWorktreeArgs {
 
 #[derive(Debug, Args)]
 struct SweepWorktreeArgs {
-    /// Repository or workspace containing grouped .maco/worktrees roots or manual <repo>/.worktrees
+    /// Repository or workspace containing grouped .mars/worktrees roots or manual <repo>/.worktrees
     /// roots.
     #[arg(long)]
     workspace: PathBuf,
@@ -923,7 +923,7 @@ struct LifecycleWorktreeArgs {
     #[arg(long)]
     o2_launch_retention: bool,
     /// Parent directory for agent worktrees. Defaults to
-    /// <repo>/.maco/worktrees/<sanitized-repo-name>.
+    /// <repo>/.mars/worktrees/<sanitized-repo-name>.
     #[arg(long)]
     worktree_root: Option<PathBuf>,
     /// Remove only eligible clean worktrees older than this many seconds.
@@ -1394,11 +1394,11 @@ enum MergeSubcommand {
 struct MergeLocalGitTimeoutArgs {
     /// Candidate snapshot Git diff deadline in seconds.
     ///
-    /// The CLI value overrides MACO_MERGE_LOCAL_GIT_TIMEOUT_SECONDS; the
+    /// The CLI value overrides MARS_MERGE_LOCAL_GIT_TIMEOUT_SECONDS; the
     /// environment value overrides the 120-second default.
     #[arg(
         long,
-        env = "MACO_MERGE_LOCAL_GIT_TIMEOUT_SECONDS",
+        env = "MARS_MERGE_LOCAL_GIT_TIMEOUT_SECONDS",
         default_value_t = merge::DEFAULT_LOCAL_GIT_PROCESS_TIMEOUT_SECONDS,
         value_parser = merge::parse_local_git_process_timeout_seconds
     )]
@@ -3165,7 +3165,7 @@ fn print_agent_processes(processes: &[AgentProcessRecord], json: bool) -> Result
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if report.agents.is_empty() {
-        println!("No live MACO agents registered.");
+        println!("No live MARS agents registered.");
         println!(
             "observed_coordination_depth\t{}",
             report.observed_coordination_depth
@@ -3197,7 +3197,7 @@ fn print_agent_stop_report(report: &AgentStopReport, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(report)?);
     } else if report.stopped.is_empty() && report.failures.is_empty() {
-        println!("No registered MACO agents matched the selected run.");
+        println!("No registered MARS agents matched the selected run.");
     } else {
         for stopped in &report.stopped {
             println!(

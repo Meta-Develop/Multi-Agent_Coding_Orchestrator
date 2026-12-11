@@ -10,7 +10,7 @@ import {
   type SetupRequest,
   type SetupResult,
   type StorageReport,
-  type WslMacoCandidate,
+  type WslMarsCandidate,
   type WslReadinessResult,
 } from '@/lib/sessions'
 
@@ -24,10 +24,10 @@ const preview: SetupResult = {
   preview_id: 'prepare-' + 'a'.repeat(64),
   repo: '/home/operator/project with spaces',
   github_repo: 'Example/Project',
-  maco: '/usr/local/bin/maco',
-  user_entry: '/home/operator/.local/share/maco/workbench/entry.pyz',
-  config: '/home/operator/.local/share/maco/workbench/machine-global.json',
-  data: '/home/operator/.local/share/maco/workbench',
+  mars: '/usr/local/bin/mars',
+  user_entry: '/home/operator/.local/share/mars/workbench/entry.pyz',
+  config: '/home/operator/.local/share/mars/workbench/machine-global.json',
+  data: '/home/operator/.local/share/mars/workbench',
   runtime: '/home/operator/runtime',
   claims: '/home/operator/claims',
   writes: false,
@@ -35,15 +35,15 @@ const preview: SetupResult = {
   route: binding.route,
   binding: null,
 }
-const physicalMaco =
-  '/nix/store/0m52cdh04q0gaihym0h26bmr6c6b7lqm-maco-0.3.0/bin/maco'
+const physicalMars =
+  '/nix/store/00000000000000000000000000000000-mars-0.3.0/bin/mars'
 const revision = 'e026d157' + '0'.repeat(32)
-const detectedMaco: WslMacoCandidate = {
-  path: '/home/operator/.local/bin/maco',
-  physical_path: physicalMaco,
+const detectedMars: WslMarsCandidate = {
+  path: '/home/operator/.local/bin/mars',
+  physical_path: physicalMars,
   is_symlink: true,
   trusted: true,
-  version: 'maco 0.3.0',
+  version: 'mars 0.3.0',
   source_revision: revision,
   has_supervise: true,
   has_machine_global: true,
@@ -67,8 +67,8 @@ const readyHost: WslReadinessResult = {
     systemd_run: true,
     loginctl: true,
   },
-  recommended_maco: physicalMaco,
-  maco_candidates: [detectedMaco],
+  recommended_mars: physicalMars,
+  mars_candidates: [detectedMars],
   machine_global_tmpfs_warning: false,
   workbench_prepared: false,
   missing: [],
@@ -200,7 +200,7 @@ it.each([String.raw`I:\projects\project`, String.raw`\\?\I:\projects\project`])(
       request: {
         repo: canonicalLinux,
         github_repo: preview.github_repo,
-        maco: preview.maco,
+        mars: preview.mars,
         confirm: preview.preview_id,
       },
     })
@@ -342,7 +342,7 @@ it('requires another preview after project edits or route changes, and refuses m
 })
 it('reviews explicit installed executable and authorization scopes and confirms those exact choices', async () => {
   selected = {
-    maco: '/nix/store/existing/bin/maco',
+    mars: '/nix/store/existing/bin/mars',
     validation_policy: '/home/operator/policies/validation.json',
     apply_branch: 'workbench/integration',
     inbox_project_root: 'C:\\Projects\\Project',
@@ -350,7 +350,7 @@ it('reviews explicit installed executable and authorization scopes and confirms 
   render(<Sessions />)
   const user = await fill()
   for (const [label, key] of [
-    ['Installed MARS executable (optional)', 'maco'],
+    ['Installed MARS executable (optional)', 'mars'],
     ['Trusted validation policy path (optional)', 'validation_policy'],
     ['Authorized apply target (optional)', 'apply_branch'],
     ['Windows Inbox repository coordinate (optional)', 'inbox_project_root'],
@@ -416,7 +416,7 @@ it('shows previous optional bindings in preview and carries them into confirmati
     request: {
       repo: preview.repo,
       github_repo: preview.github_repo,
-      maco: preview.maco,
+      mars: preview.mars,
       ...selected,
       confirm: preview.preview_id,
     },
@@ -427,7 +427,7 @@ it('preserves unresolved start recovery and prevents setup from changing its ins
     { command: 'start', request_id: 'keep-original', task: 'Original task' },
     binding,
   )
-  const before = localStorage.getItem('maco.sessions.v1.pending')
+  const before = localStorage.getItem('mars.sessions.v1.pending')
   render(<Sessions />)
   await screen.findByRole('option', { name: 'Local WSL · Chosen Linux' })
   await userEvent
@@ -439,7 +439,7 @@ it('preserves unresolved start recovery and prevents setup from changing its ins
   expect(
     screen.getByRole('button', { name: 'Preview project setup' }),
   ).toBeDisabled()
-  expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(before)
+  expect(localStorage.getItem('mars.sessions.v1.pending')).toBe(before)
   expect(
     vi.mocked(invoke).mock.calls.some(([name]) => name === 'session_setup'),
   ).toBe(false)
@@ -471,7 +471,7 @@ it('checks WSL readiness only on explicit click and fills the detected physical 
   for (const item of items) expect(item).toHaveTextContent(/: OK$/)
   for (const name of ['systemd', 'Linger', 'bwrap', 'loginctl'])
     expect(checklist).toHaveTextContent(name)
-  expect(within(region).getByText(physicalMaco)).toBeInTheDocument()
+  expect(within(region).getByText(physicalMars)).toBeInTheDocument()
   expect(within(region).getByText(revision)).toBeInTheDocument()
   expect(
     within(region).getByText('Compatible · steer · merge preview'),
@@ -486,7 +486,7 @@ it('checks WSL readiness only on explicit click and fills the detected physical 
   )
   expect(
     screen.getByLabelText('Installed MARS executable (optional)'),
-  ).toHaveValue(physicalMaco)
+  ).toHaveValue(physicalMars)
   // The stale preview is discarded and nothing is submitted automatically.
   expect(
     screen.queryByRole('region', { name: 'Project setup preview' }),
@@ -503,7 +503,7 @@ it('checks WSL readiness only on explicit click and fills the detected physical 
     request: {
       repo: preview.repo,
       github_repo: preview.github_repo,
-      maco: physicalMaco,
+      mars: physicalMars,
     },
   })
 })
@@ -513,16 +513,16 @@ it('shows setup required with the host setup command, missing bwrap and the tmpf
     ready: false,
     linger: false,
     tools: { ...readyHost.tools, bwrap: false },
-    recommended_maco: null,
-    maco_candidates: [
+    recommended_mars: null,
+    mars_candidates: [
       {
-        ...detectedMaco,
+        ...detectedMars,
         has_steer: false,
         compatible: false,
       },
     ],
     machine_global_tmpfs_warning: true,
-    missing: ['linger', 'bwrap', 'maco'],
+    missing: ['linger', 'bwrap', 'mars'],
   }
   render(<Sessions />)
   const user = await fill()

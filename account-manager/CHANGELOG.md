@@ -11,7 +11,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - MACO source integration with a native `--no-default-features` core build;
   the existing desktop application remains the default. Build and integration
-  boundaries are documented in `docs/MACO_SOURCE.md`.
+  boundaries are documented in `docs/MARS_SOURCE.md`.
 - Independently implemented Gemini browser OAuth with PKCE, bounded loopback
   callbacks, one token exchange, and credential-marker-last recovery. The
   excluded previous module and retained notices are documented in

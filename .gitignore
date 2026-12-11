@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 /result
 /result-*
+/.mars
+/.mars-cache
+# Keep runtime data left by earlier releases out of version control.
 /.maco
 /.maco-cache
 /.worktrees/

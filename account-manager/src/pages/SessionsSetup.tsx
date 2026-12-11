@@ -53,7 +53,7 @@ export default function SessionsSetup({
   const [repo, setRepo] = useState('')
   const [scope, setScope] = useState('')
   const [options, setOptions] = useState({
-    maco: '',
+    mars: '',
     validation_policy: '',
     apply_branch: '',
     inbox_project_root: '',
@@ -72,7 +72,7 @@ export default function SessionsSetup({
   const valid =
     isValidRepoPathInput(repo) &&
     /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(scope) &&
-    (!options.maco || options.maco.startsWith('/')) &&
+    (!options.mars || options.mars.startsWith('/')) &&
     (!options.validation_policy || options.validation_policy.startsWith('/')) &&
     (!options.apply_branch ||
       /^workbench\/[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(
@@ -120,8 +120,8 @@ export default function SessionsSetup({
         <WslReadiness
           readiness={readiness}
           disabled={disabled}
-          onUseMaco={(maco) => {
-            setOptions((current) => ({ ...current, maco }))
+          onUseMars={(mars) => {
+            setOptions((current) => ({ ...current, mars }))
             setPreview(null)
             setPrepared(false)
           }}
@@ -183,7 +183,7 @@ export default function SessionsSetup({
         {(
           [
             [
-              'maco',
+              'mars',
               'Installed MARS executable (optional)',
               '/nix/store/.../bin/mars',
             ],
@@ -243,7 +243,7 @@ export default function SessionsSetup({
                   ? [['Windows repository path', preview.windows_repo]]
                   : []),
                 ['GitHub scope', preview.github_repo],
-                ['Installed MARS', preview.maco],
+                ['Installed MARS', preview.mars],
                 ['Validation policy', preview.validation_policy ?? 'Disabled'],
                 ['Authorized apply target', preview.apply_branch ?? 'Disabled'],
                 [
@@ -274,7 +274,7 @@ export default function SessionsSetup({
                   {
                     repo: preview.repo,
                     github_repo: preview.github_repo,
-                    maco: preview.maco,
+                    mars: preview.mars,
                     ...(preview.validation_policy != null && {
                       validation_policy: preview.validation_policy,
                     }),
@@ -310,15 +310,15 @@ export default function SessionsSetup({
 function WslReadiness({
   readiness,
   disabled,
-  onUseMaco,
+  onUseMars,
 }: {
   readiness: WslReadinessResult
   disabled: boolean
-  onUseMaco: (maco: string) => void
+  onUseMars: (mars: string) => void
 }) {
-  const recommended = readiness.recommended_maco
+  const recommended = readiness.recommended_mars
   const detected = recommended
-    ? readiness.maco_candidates.find(
+    ? readiness.mars_candidates.find(
         (candidate) =>
           candidate.compatible && candidate.physical_path === recommended,
       )
@@ -389,8 +389,8 @@ function WslReadiness({
           <p className="mt-2 text-sm">
             No compatible installed MARS with steer and merge preview support
             was detected at the fixed locations
-            {readiness.maco_candidates.length > 0 &&
-              ` (${readiness.maco_candidates.length} inspected)`}
+            {readiness.mars_candidates.length > 0 &&
+              ` (${readiness.mars_candidates.length} inspected)`}
             .
           </p>
         )}
@@ -400,7 +400,7 @@ function WslReadiness({
             className="btn mt-2"
             disabled={disabled}
             onClick={() => {
-              if (!disabled) onUseMaco(recommended)
+              if (!disabled) onUseMars(recommended)
             }}
           >
             Use detected MARS path

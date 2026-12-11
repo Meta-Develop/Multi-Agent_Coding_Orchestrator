@@ -50,17 +50,27 @@ const MAX_TREE_DEPTH: usize = 128;
 #[cfg(unix)]
 const MAX_TREE_ENTRIES: usize = 1_000_000;
 #[cfg(target_os = "linux")]
-const ENTRY_QUARANTINE_PREFIX: &str = ".maco-entry-quarantine-";
+const ENTRY_QUARANTINE_PREFIX: &str = ".mars-entry-quarantine-";
+#[cfg(target_os = "linux")]
+const LEGACY_ENTRY_QUARANTINE_PREFIX: &str = ".maco-entry-quarantine-";
 #[cfg(unix)]
-const TEMP_QUARANTINE_PREFIX: &str = ".maco-temp-quarantine-";
+const TEMP_QUARANTINE_PREFIX: &str = ".mars-temp-quarantine-";
 #[cfg(unix)]
-const TEMP_QUARANTINE_V2_PREFIX: &str = ".maco-temp-quarantine-v2-";
+const LEGACY_TEMP_QUARANTINE_PREFIX: &str = ".maco-temp-quarantine-";
+#[cfg(unix)]
+const TEMP_QUARANTINE_V2_PREFIX: &str = ".mars-temp-quarantine-v2-";
+#[cfg(unix)]
+const LEGACY_TEMP_QUARANTINE_V2_PREFIX: &str = ".maco-temp-quarantine-v2-";
 #[cfg(unix)]
 const TEMP_QUARANTINE_V2_DOMAIN: &[u8] = b"MACO\0temp-quarantine\0v2\0";
 #[cfg(target_os = "linux")]
-const DELETION_QUARANTINE_PREFIX: &str = ".maco-delete-";
+const DELETION_QUARANTINE_PREFIX: &str = ".mars-delete-";
 #[cfg(unix)]
-const DELETION_QUARANTINE_V2_PREFIX: &str = ".maco-delete-v2-";
+const DELETION_QUARANTINE_V2_PREFIX: &str = ".mars-delete-v2-";
+#[cfg(target_os = "linux")]
+const LEGACY_DELETION_QUARANTINE_PREFIX: &str = ".maco-delete-";
+#[cfg(unix)]
+const LEGACY_DELETION_QUARANTINE_V2_PREFIX: &str = ".maco-delete-v2-";
 #[cfg(unix)]
 const DELETION_QUARANTINE_V2_DOMAIN: &[u8] = b"MACO\0deletion-quarantine\0v2\0";
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2615,6 +2625,38 @@ impl BoundedRegularReader {
         Self::read(root.join(relative), max_bytes)
     }
 
+    /// Reads a repository-relative regular file, returning `None` only when
+    /// the initial open reports absence. A directory or a failure after open,
+    /// including a missing path at identity revalidation, is an error.
+    pub(crate) fn read_relative_if_present(
+        root: &Path,
+        relative: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let root = absolute_normalized(root)?;
+        let relative = validated_relative_path(relative.as_ref())?;
+        let path = root.join(&relative);
+        let opened = open_repository_relative_file_if_present(&root, &relative)?;
+        #[cfg(test)]
+        run_after_initial_relative_open_hook(&path);
+        let Some(mut file) = opened else {
+            return Ok(None);
+        };
+        read_bounded_file_with_reopen(&mut file, &path, max_bytes, || {
+            #[cfg(target_os = "linux")]
+            {
+                open_repository_relative_regular_linux(&root, &relative)
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                open_relative_regular_unix_allow_mounts(&root, &relative)
+            }
+            #[cfg(not(unix))]
+            open_regular_no_follow(&path, false)
+        })
+        .map(Some)
+    }
+
     pub fn read_relative_utf8(
         root: impl AsRef<Path>,
         relative: impl AsRef<Path>,
@@ -2685,6 +2727,113 @@ impl BoundedRegularReader {
     }
 }
 
+#[cfg(test)]
+type InitialRelativeOpenHook = Option<(PathBuf, Box<dyn FnOnce()>)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_INITIAL_RELATIVE_OPEN: std::cell::RefCell<InitialRelativeOpenHook> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_initial_relative_open_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
+    let path = absolute_normalized(&path).expect("normalize hook path");
+    AFTER_INITIAL_RELATIVE_OPEN.with(|slot| *slot.borrow_mut() = Some((path, Box::new(hook))));
+}
+
+#[cfg(test)]
+fn run_after_initial_relative_open_hook(path: &Path) {
+    let hook = AFTER_INITIAL_RELATIVE_OPEN.with(|slot| {
+        let mut entry = slot.borrow_mut();
+        if entry.as_ref().is_some_and(|(target, _)| target == path) {
+            entry.take()
+        } else {
+            None
+        }
+    });
+    if let Some((_, hook)) = hook {
+        hook();
+    }
+}
+
+fn open_repository_relative_file_if_present(root: &Path, relative: &Path) -> Result<Option<File>> {
+    #[cfg(unix)]
+    let directory = open_unix_directory(root)?;
+    #[cfg(target_os = "linux")]
+    {
+        let root_fd = directory.as_raw_fd();
+        let opened = match open_relative_openat2(root_fd, relative, libc::O_RDONLY, true) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
+                open_relative_no_follow_components_impl(
+                    root_fd,
+                    relative,
+                    libc::O_RDONLY,
+                    true,
+                    true,
+                )
+            }
+            result => initial_open_if_present(result.map_err(Into::into)),
+        };
+        opened.with_context(|| {
+            format!(
+                "failed to open mount-confined repository-relative path {}",
+                relative.display()
+            )
+        })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        open_relative_no_follow_components_impl(
+            directory.as_raw_fd(),
+            relative,
+            libc::O_RDONLY,
+            false,
+            true,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = fs::metadata(root)
+            .with_context(|| format!("failed to inspect repository root {}", root.display()))?;
+        if !metadata.is_dir() {
+            bail!("repository root {} is not a directory", root.display());
+        }
+        initial_open_if_present(open_without_following(&root.join(relative), false))
+    }
+}
+
+#[cfg(any(target_os = "linux", not(unix)))]
+fn initial_open_if_present(opened: Result<File>) -> Result<Option<File>> {
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        Err(error)
+            if error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn strict_relative_read_propagates_missing_mount_identity() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().canonicalize()?;
+    fs::write(repo.join("config.json"), "{}")?;
+    let _fault = LinuxOpenat2Error::force(libc::ENOSYS);
+    LINUX_STATX_ERROR.with(|slot| slot.set(Some(libc::ENOENT)));
+
+    let error = BoundedRegularReader::read_relative_if_present(&repo, "config.json", 64)
+        .expect_err("failed mount identity check must block fallback");
+    assert!(format!("{error:#}").contains("injected statx error"));
+    Ok(())
+}
+
 #[cfg(not(target_os = "linux"))]
 fn read_relative_optional_portable(
     root: &Path,
@@ -2719,10 +2868,7 @@ impl AtomicStateWriter {
         name: &OsStr,
     ) -> Result<Option<OsString>> {
         #[cfg(target_os = "linux")]
-        if name
-            .as_bytes()
-            .starts_with(EMPTY_CONTAINER_PROOF_PREFIX.as_bytes())
-        {
+        if empty_container_proof_prefix(name).is_some() {
             let proof = inspect_empty_container_proof(
                 root,
                 name,
@@ -2730,20 +2876,14 @@ impl AtomicStateWriter {
             )?
             .context("missing cleanup proof")?;
             let source = OsStr::from_bytes(&proof.sentinel.source);
-            let Some(target) = canonical_random_temp_target(source) else {
+            let Some(target) = bound_temp_source_target(source, &proof.sentinel.expected)? else {
                 return Ok(None);
             };
-            let container = temp_quarantine_name(&target, source, &proof.sentinel.expected);
-            if empty_container_proof_name(&container, &proof.sentinel) != name {
-                bail!("cleanup proof namespace mismatch");
-            }
+            temp_cleanup_coordinate(name, &target, &proof)?;
             return Ok(Some(target));
         }
         #[cfg(target_os = "linux")]
-        if name
-            .as_bytes()
-            .starts_with(PREPARATION_PROOF_PREFIX.as_bytes())
-        {
+        if is_preparation_proof_name(name) {
             let proof = inspect_preparation_proof_with_entries(
                 root,
                 name,
@@ -2751,7 +2891,18 @@ impl AtomicStateWriter {
             )?
             .context("missing preparation proof")?;
             inspect_prepared_slot(root, &proof)?;
-            return preparation_temp_namespace(&proof);
+            let target = preparation_temp_namespace(&proof)?;
+            if target.is_some() {
+                let source = c_string(OsStr::from_bytes(&proof.source))?;
+                let stat = fstatat_no_follow(root.directory.as_raw_fd(), &source)?;
+                validate_private_regular_quarantine(&stat, &proof.expected)?;
+            }
+            return Ok(target);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = canonical_temp_quarantine_binding(name)? {
+            inspect_temp_quarantine(root, name, &binding)?;
+            return Ok(Some(binding.target));
         }
         #[cfg(not(target_os = "linux"))]
         let _ = root;
@@ -2917,12 +3068,10 @@ impl AtomicStateWriter {
             for entry in &entries {
                 if let Some(proof) = inspect_empty_container_proof(root, entry, &entries)? {
                     let source = OsStr::from_bytes(&proof.sentinel.source);
-                    if let Some(target) = canonical_random_temp_target(source) {
-                        let container =
-                            temp_quarantine_name(&target, source, &proof.sentinel.expected);
-                        if empty_container_proof_name(&container, &proof.sentinel) != *entry {
-                            bail!("cleanup proof namespace mismatch");
-                        }
+                    if let Some(target) =
+                        bound_temp_source_target(source, &proof.sentinel.expected)?
+                    {
+                        temp_cleanup_coordinate(entry, &target, &proof)?;
                         protocol_proofs.insert(entry.clone());
                         namespace_entries.push(OsString::from_vec(proof.sentinel.source));
                     } else {
@@ -2954,6 +3103,16 @@ impl AtomicStateWriter {
                 let Some(binding) = canonical_temp_quarantine_binding(entry)? else {
                     continue;
                 };
+                if let Some(suffix) = entry
+                    .as_bytes()
+                    .strip_prefix(LEGACY_TEMP_QUARANTINE_V2_PREFIX.as_bytes())
+                {
+                    let mut current = TEMP_QUARANTINE_V2_PREFIX.as_bytes().to_vec();
+                    current.extend_from_slice(suffix);
+                    if entries.binary_search(&OsString::from_vec(current)).is_ok() {
+                        bail!("ambiguous state temp quarantine coordinates");
+                    }
+                }
                 let stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(entry)?)?;
                 if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
                     continue;
@@ -2977,9 +3136,7 @@ impl AtomicStateWriter {
                         &entries,
                     )?;
                     let source = OsStr::from_bytes(&slot.sentinel.source);
-                    if temp_quarantine_name(&binding.target, source, &binding.identity) != *entry {
-                        bail!("temp container namespace mismatch");
-                    }
+                    validate_temp_container_source(entry, source, &binding)?;
                     if !root.direct_child_exists(source)? {
                         continue;
                     }
@@ -3030,7 +3187,13 @@ impl AtomicStateWriter {
             }
             let mut removed = 0usize;
             let mut completed_entries = BTreeSet::new();
-            for entry in &entries {
+            // Recover preparing wrappers before visiting a live
+            // source they may consume, including a previously isolated file.
+            for entry in paired_containers.iter().chain(
+                entries
+                    .iter()
+                    .filter(|entry| !paired_containers.contains(*entry)),
+            ) {
                 if completed_entries.contains(entry) || !root.direct_child_exists(entry)? {
                     continue;
                 }
@@ -3039,16 +3202,14 @@ impl AtomicStateWriter {
                 }
                 if let Some(proof) = inspect_empty_container_proof(root, entry, &entries)? {
                     let source = OsStr::from_bytes(&proof.sentinel.source);
-                    let Some(target) = canonical_random_temp_target(source) else {
+                    let Some(target) = bound_temp_source_target(source, &proof.sentinel.expected)?
+                    else {
                         continue;
                     };
                     if !file_names.contains(&target) {
                         continue;
                     }
-                    let container = temp_quarantine_name(&target, source, &proof.sentinel.expected);
-                    if empty_container_proof_name(&container, &proof.sentinel) != *entry {
-                        bail!("cleanup proof is outside its state temp namespace");
-                    }
+                    let container = temp_cleanup_coordinate(entry, &target, &proof)?;
                     remove_empty_container_proof(root, entry, &entries)?;
                     completed_entries.insert(container);
                     removed = removed.saturating_add(1);
@@ -3077,17 +3238,8 @@ impl AtomicStateWriter {
                         &binding.identity,
                         &entries,
                     )?;
-                    if temp_quarantine_name(
-                        &binding.target,
-                        OsStr::from_bytes(&slot.sentinel.source),
-                        &binding.identity,
-                    ) != *entry
-                    {
-                        bail!(
-                            "state temp container sentinel does not match its quarantine namespace"
-                        );
-                    }
                     let source = OsStr::from_bytes(&slot.sentinel.source);
+                    validate_temp_container_source(entry, source, binding)?;
                     let source_present = root.direct_child_exists(source)?;
                     if source_present {
                         quarantine_regular_file(root, source, entry, &binding.identity)?;
@@ -3850,7 +4002,15 @@ pub fn quarantined_direct_child_cleanup_name(
     validate_single_component(quarantine_name)?;
     #[cfg(unix)]
     {
-        Ok(deletion_quarantine_name(quarantine_name, expected))
+        if is_legacy_named_deletion_source(quarantine_name) {
+            Ok(deletion_quarantine_name_with_prefix(
+                LEGACY_DELETION_QUARANTINE_V2_PREFIX,
+                quarantine_name,
+                expected,
+            ))
+        } else {
+            Ok(deletion_quarantine_name(quarantine_name, expected))
+        }
     }
     #[cfg(not(unix))]
     {
@@ -4623,21 +4783,25 @@ fn identity_from_file(file: &File, path: &Path) -> Result<FileIdentity> {
     }
 }
 
-#[cfg(unix)]
 fn open_regular_no_follow(path: &Path, writable: bool) -> Result<File> {
+    let file = open_without_following(path, writable)?;
+    identity_from_file(&file, path)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_without_following(path: &Path, writable: bool) -> Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
         .write(writable)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    let file = options.open(path).with_context(|| {
+    options.open(path).with_context(|| {
         format!(
             "failed to open regular file without following links: {}",
             path.display()
         )
-    })?;
-    identity_from_file(&file, path)?;
-    Ok(file)
+    })
 }
 
 #[cfg(unix)]
@@ -4677,25 +4841,23 @@ fn open_regular_file_at(root: &SafeRoot, file_name: &OsStr, _writable: bool) -> 
 }
 
 #[cfg(windows)]
-fn open_regular_no_follow(path: &Path, writable: bool) -> Result<File> {
+fn open_without_following(path: &Path, writable: bool) -> Result<File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let mut options = OpenOptions::new();
     options
         .read(true)
         .write(writable)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    let file = options.open(path).with_context(|| {
+    options.open(path).with_context(|| {
         format!(
             "failed to open regular file without following links: {}",
             path.display()
         )
-    })?;
-    identity_from_file(&file, path)?;
-    Ok(file)
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_regular_no_follow(path: &Path, _writable: bool) -> Result<File> {
+fn open_without_following(path: &Path, _writable: bool) -> Result<File> {
     bail!(
         "no-follow regular file opens are unsupported: {}",
         path.display()
@@ -4883,6 +5045,18 @@ fn open_relative_no_follow_components(
     flags: libc::c_int,
     same_mount: bool,
 ) -> Result<File> {
+    open_relative_no_follow_components_impl(root_fd, relative, flags, same_mount, false)?
+        .context("required repository-relative lookup returned no file")
+}
+
+#[cfg(unix)]
+fn open_relative_no_follow_components_impl(
+    root_fd: RawFd,
+    relative: &Path,
+    flags: libc::c_int,
+    same_mount: bool,
+    allow_missing: bool,
+) -> Result<Option<File>> {
     let components = relative.components().collect::<Vec<_>>();
     if components.is_empty()
         || !components
@@ -4920,7 +5094,11 @@ fn open_relative_no_follow_components(
             )
         };
         if fd < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
+            let error = std::io::Error::last_os_error();
+            if allow_missing && error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error).with_context(|| {
                 format!(
                     "failed to open repository-relative component {} without following links",
                     walked.display()
@@ -4945,7 +5123,7 @@ fn open_relative_no_follow_components(
             }
         }
         if is_final {
-            return Ok(opened);
+            return Ok(Some(opened));
         }
         directory = Some(opened);
     }

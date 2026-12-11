@@ -1621,7 +1621,7 @@ fn generated_plan_file(repo: &Path, plan: &impl Serialize) -> Result<GeneratedPl
     #[cfg(target_os = "linux")]
     let mount = directory.linux_mount_id()?;
     let mut file = tempfile::Builder::new()
-        .prefix("maco-generated-follow-up-")
+        .prefix("mars-generated-follow-up-")
         .suffix(".json")
         .tempfile_in(directory.path())?;
     serde_json::to_writer(file.as_file_mut(), plan)?;
@@ -1922,7 +1922,7 @@ mod external_plan_storage_tests {
             assert!(crate::worktree::install_primary_worktree_guard(worktree).is_err());
             assert!(!repository
                 .commondir()
-                .join("hooks/.maco-worktree-guard")
+                .join("hooks/.mars-worktree-guard")
                 .exists());
             Ok(())
         })

@@ -43,8 +43,8 @@ pub struct PairedSshCapacityTarget {
     pub host_key: String,
     pub ssh_binary: PathBuf,
     pub identity_file: PathBuf,
-    /// Absolute, shell-safe path to the remote MACO binary, not a command line.
-    pub remote_maco_path: String,
+    /// Absolute, shell-safe path to the remote MARS binary, not a command line.
+    pub remote_mars_path: String,
     pub expected_host_name: String,
     /// Optional explicit operator evidence; absent evidence produces zero capacity.
     pub remote_evidence_file: Option<String>,
@@ -72,8 +72,8 @@ impl PairedSshCapacityTarget {
                 identity_file: self.identity_file.clone(),
                 known_hosts_file: PathBuf::new(),
                 // Capacity does not stage or create any remote workspace.
-                remote_root: "/maco-capacity-read-only".into(),
-                helper_path: self.remote_maco_path.clone(),
+                remote_root: "/mars-capacity-read-only".into(),
+                helper_path: self.remote_mars_path.clone(),
                 limits: probe_limits(),
             },
             store,
@@ -115,7 +115,7 @@ fn probe_limits() -> ExecutorLimits {
 /// Explicit opt-in only. Reuses SshConfig::from_peer_registry and
 /// OpenSshTransport::command_arguments, including strict key checking, disabled
 /// ambient config/agents/prompts/proxies/forwarding and an absolute SSH binary.
-/// The sole remote operation is `<pinned maco> peer capacity --json ...`.
+/// The sole remote operation is `<pinned mars> peer capacity --json ...`.
 /// No workspace staging, runtime/provider calls, mutation or local fallback.
 pub fn probe_paired_ssh_capacity(
     store: &PeerRegistryStore,
@@ -177,7 +177,7 @@ pub(crate) fn validate_authenticated_capacity_reply(
     let report: CapacityReport = serde_json::from_slice(bytes).map_err(|_| CapacityProbeError)?;
     if report.source != CapacitySource::Local
         || report.host_name.as_deref() != Some(expected_host_name)
-        || report.maco_version != env!("CARGO_PKG_VERSION")
+        || report.mars_version != env!("CARGO_PKG_VERSION")
         || report.advertisement.ttl_secs() > max_age
     {
         return Err(CapacityProbeError);
@@ -313,7 +313,7 @@ mod tests {
                     .into(),
             ssh_binary: "/nonexistent/ssh".into(),
             identity_file: "/nonexistent/identity".into(),
-            remote_maco_path: "/usr/bin/maco".into(),
+            remote_mars_path: "/usr/bin/mars".into(),
             expected_host_name: "fixture".into(),
             remote_evidence_file: None,
             remote_disk_path: "/".into(),
@@ -416,9 +416,9 @@ mod tests {
     #[test]
     fn remote_paths_cannot_add_shell_commands_options_or_relative_traversal() {
         for path in [
-            "maco",
+            "mars",
             "-V",
-            "/usr/bin/maco;id",
+            "/usr/bin/mars;id",
             "/a/../b",
             "/a//b",
             "/a\nb",
@@ -427,7 +427,7 @@ mod tests {
         ] {
             assert!(!safe_remote_path(path), "{path}");
         }
-        assert!(safe_remote_path("/usr/local/bin/maco"));
+        assert!(safe_remote_path("/usr/local/bin/mars"));
         assert!(safe_remote_path("/"));
     }
 
@@ -437,7 +437,7 @@ mod tests {
             "peer_id":"host", "host":"host.local", "user":"worker", "port":22,
             "expected_generation":1, "host_key":"public material",
             "ssh_binary":"/usr/bin/ssh", "identity_file":"/private/id",
-            "remote_maco_path":"/usr/bin/maco", "expected_host_name":"host",
+            "remote_mars_path":"/usr/bin/mars", "expected_host_name":"host",
             "remote_evidence_file":null, "remote_disk_path":"/"
         });
         assert!(serde_json::from_value::<PairedSshCapacityTarget>(document.clone()).is_ok());

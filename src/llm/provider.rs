@@ -277,7 +277,7 @@ impl ModelPricing {
     }
 }
 
-pub const DEFAULT_MODEL_PRICING_CATALOG_ID: &str = "maco-policy-default";
+pub const DEFAULT_MODEL_PRICING_CATALOG_ID: &str = "mars-policy-default";
 pub const DEFAULT_MODEL_PRICING_CATALOG_VERSION: u32 = 1;
 pub const DEFAULT_MODEL_PRICING_CATALOG_REVISION: &str = "2026-08-26";
 pub const DEFAULT_MODEL_PRICING_CATALOG_EFFECTIVE_DATE: &str = "2026-08-26";

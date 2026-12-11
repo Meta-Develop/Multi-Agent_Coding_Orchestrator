@@ -2,7 +2,7 @@
 
 ## Execution boundary
 
-MACO treats provider-proposed commands, validators, external reviewers, and external model
+MARS treats provider-proposed commands, validators, external reviewers, and external model
 processes as untrusted. A result is publishable only when two independent facts are proven:
 
 1. the owned process tree is empty at return; and
@@ -45,7 +45,7 @@ namespace. Provider-facing profiles exclude AF_UNIX while allowing only the netw
 needed to reach the provider.
 
 Some kernels or user-systemd configurations accept namespace-backed properties but silently ignore
-individual mounts or private namespaces. MACO detects a visible required mask or incorrect mount
+individual mounts or private namespaces. MARS detects a visible required mask or incorrect mount
 mode at the guardian gate, refuses before target execution, cleans the transient unit and runtime
 directory, and reports the backend as unavailable. There is no compatibility downgrade for a run
 that requested verified side-effect confinement.
@@ -54,17 +54,17 @@ that requested verified side-effect confinement.
 
 The default Codex executable is resolved only from fixed system locations and must be root-owned,
 executable, and not group/world writable. An explicitly supplied absolute executable is limited to
-the bounded strict-offline `--version` diagnostic. MACO never starts its requested model target,
+the bounded strict-offline `--version` diagnostic. MARS never starts its requested model target,
 never projects `auth.json` or provider credentials into it, grants it no provider network, and
 never treats its diagnostic result as publishable.
 
-MACO invokes supported Codex versions with strict, ephemeral configuration, a custom permission
+MARS invokes supported Codex versions with strict, ephemeral configuration, a custom permission
 profile, disabled web search/integrations, no inherited shell environment, and model-generated
 network access disabled. The outer Codex process may reach its provider; model-generated commands
 remain constrained by the inner Codex permission profile and the outer unit boundary.
 
 Strict-backend support is a per-host prerequisite. If the host cannot verify the required user
-systemd, cgroup, mount, capability, seccomp, or start-gate evidence, MACO fails closed before the
+systemd, cgroup, mount, capability, seccomp, or start-gate evidence, MARS fails closed before the
 external target starts and the run cannot become publishable. Destination allowlisting against a
 fixed known-hosts set is a later integration boundary and is not claimed by this release. The
 current provider profile restricts the process, filesystem, IPC, and permitted address families,
@@ -72,12 +72,12 @@ but it does not attest a hostname or IP allowlist.
 
 Only a validated `auth.json` is projected into the unit-lifetime private runtime directory. The
 source must be a bounded, no-follow, current-user-owned, single-link regular file with mode 0600
-or stricter. MACO does not expose the rest of `CODEX_HOME`. Prompts are bounded and sent on
+or stricter. MARS does not expose the rest of `CODEX_HOME`. Prompts are bounded and sent on
 standard input. An output schema is exposed as one exact read-only file, while result/log
 destinations are reserved and bounded separately.
 
 External result files are created before target release as owner-owned `0600`, single-link regular
-files under an owner-owned `0700` `incoming` root. MACO retains the read/write descriptor and reads
+files under an owner-owned `0700` `incoming` root. MARS retains the read/write descriptor and reads
 bounded result bytes from that descriptor after execution; it does not reopen the child-writable
 pathname. The parent tee similarly owns the raw-log descriptor, so the log directory is not a
 child-writable artifact root. Consult runs use sibling `trusted/` and `incoming/` roots inside the
@@ -96,7 +96,7 @@ capability across every stage write, uses bounded descriptor reads, and is prote
 path-confusion and link-following attacks. Version 1 and version 2 checkpoints are unauthenticated
 legacy formats and are refused for resume; operators must start a new version 3 run.
 
-A version 3 checkpoint file is only a bounded repository-locator envelope. MACO verifies its
+A version 3 checkpoint file is only a bounded repository-locator envelope. MARS verifies its
 repository binding and MAC before trusting its run ID, plan path, or saved state. The authoritative
 owner-private journal is repository-bound, holds a full-lifecycle exclusive run lock, and consists
 of immutable contiguous records linked by their previous MAC plus an authenticated durable head.
@@ -114,7 +114,7 @@ missing or substituted journals, unbound generations, and stale locator replay f
 Namespace-wide limits bound logical stores, root entries, and retained journals before creating a
 new store or rollover candidate.
 
-Repositories with legacy durable state require the explicit offline migration path. `maco state
+Repositories with legacy durable state require the explicit offline migration path. `mars state
 migrate` is a non-mutating validation by default; `--apply` requires every known consumer lock to
 be idle, validates bounded no-follow entries for each supported legacy schema, verifies checksums
 where that schema carries them, hardens modes, and publishes a signed migration manifest and audit
@@ -140,7 +140,7 @@ lost. Legacy plaintext publication transaction entries are not adopted, overwrit
 still require a dedicated signed migration path.
 
 All local authentication guarantees depend on keeping the owner-private key and state root secret
-from untrusted children. Without an external monotonic anchor, MACO cannot detect coherent rollback
+from untrusted children. Without an external monotonic anchor, MARS cannot detect coherent rollback
 of an entire older valid key/epoch together with every matching locator, journal, head, tombstone,
 and transaction artifact.
 
@@ -149,7 +149,7 @@ digests, and writer-lock identity all verify. It holds the family-root lock, wai
 writer lock, revalidates the run identity and finalization after that wait, moves the exact directory
 into an identity-bound quarantine, and performs bounded no-follow deletion that rejects links and
 special files. Unfinalized, rebound, or tampered runs are retained and reported instead of deleted,
-so cooperating active MACO writers do not require an operator race window. These locks do not make
+so cooperating active MARS writers do not require an operator race window. These locks do not make
 progress under an uncooperative hostile same-UID mutator: such a root must still be quiescent and
 operator-controlled, and a quarantined deletion failure requires manual inspection.
 
@@ -165,12 +165,12 @@ dependency and does not make a previously fetched offline closure current.
 ## Resource limits and residual risk
 
 `MemoryMax`, `TasksMax`, CPU quota, descriptor limits, `LimitCORE`, and
-`LimitFSIZE` are enforced and checked. `LimitFSIZE` is a per-file ceiling. MACO does **not**
+`LimitFSIZE` are enforced and checked. `LimitFSIZE` is a per-file ceiling. MARS does **not**
 currently provide a total workspace disk quota, so a command can consume free space by creating
 many individually bounded files inside an authorized writable root.
 
 Writable workspace and artifact roots are intentional side-effect grants. Linked Git worktrees may
-also require an exact Git administrative-directory write grant for MACO's fixed, trusted
+also require an exact Git administrative-directory write grant for MARS's fixed, trusted
 `git add -N` index operation. That grant is never given to external/model-generated commands: the
 administrative directory and backlink tree are identity/content snapshotted before and after, only
 a bounded single-link index replacement is accepted, and a surviving index lock fails the run.
@@ -182,7 +182,7 @@ compromised root/systemd/kernel remain outside the complete execution boundary.
 Network-provider availability and model correctness are not security evidence. External Claude
 consultation is refused because the current integration cannot enforce an equivalent inner
 read-only permission contract. Verified side-effect confinement is currently Linux-only.
-External Codex uses the fixed `maco_external_codex` inner permission profile in addition to the
+External Codex uses the fixed `mars_external_codex` inner permission profile in addition to the
 outer verified process-tree and side-effect boundary.
 Fixed-network confinement is not a caller-constructible general-purpose profile; it is reserved
 for the validated external-provider launch path. The Fake supervisor runtime is deterministic
@@ -193,7 +193,7 @@ run the requested model target, or produce publishable acceptance.
 
 ## Reporting
 
-Report suspected vulnerabilities privately to the repository owner. Include the MACO version,
+Report suspected vulnerabilities privately to the repository owner. Include the MARS version,
 host/systemd versions, the requested confinement profile, retained process-tree and side-effect
 evidence, and a minimal reproduction. Do not include access tokens, `auth.json`, prompt secrets,
 or private repository contents.

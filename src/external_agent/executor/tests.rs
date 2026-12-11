@@ -131,10 +131,10 @@ fn target() -> SshTargetConfig {
         r#"{
             "host_id":"home-lxc-a",
             "endpoint":"lxc-a.internal",
-            "user":"maco-runner",
+            "user":"mars-runner",
             "port":2222,
-            "helper":"/opt/maco/bin/remote-helper",
-            "root":"/srv/maco/workspaces"
+            "helper":"/opt/mars/bin/remote-helper",
+            "root":"/srv/mars/workspaces"
         }"#,
     )
     .expect("valid target")
@@ -526,19 +526,19 @@ fn config_is_strict_credential_free_and_remote_paths_are_unambiguous() {
     let parsed = target();
     assert_eq!(parsed.host_id.as_str(), "home-lxc-a");
     assert_eq!(parsed.endpoint.as_str(), "lxc-a.internal");
-    assert_eq!(parsed.helper.as_str(), "/opt/maco/bin/remote-helper");
+    assert_eq!(parsed.helper.as_str(), "/opt/mars/bin/remote-helper");
     for extra in ["private_key", "password", "credential", "token"] {
         let value = format!(
-            "{{\"host_id\":\"home-lxc-a\",\"endpoint\":\"lxc-a.internal\",\"user\":\"runner\",\"port\":22,\"helper\":\"/opt/maco/helper\",\"root\":\"/srv/maco/runs\",\"{extra}\":\"secret\"}}"
+            "{{\"host_id\":\"home-lxc-a\",\"endpoint\":\"lxc-a.internal\",\"user\":\"runner\",\"port\":22,\"helper\":\"/opt/mars/helper\",\"root\":\"/srv/mars/runs\",\"{extra}\":\"secret\"}}"
         );
         assert!(serde_json::from_str::<SshTargetConfig>(&value).is_err());
     }
     for remote in [
-        "/srv/maco/%2e%2e/runs",
-        "/srv/maco runs",
+        "/srv/mars/%2e%2e/runs",
+        "/srv/mars runs",
         "/srv//runs",
-        "/srv/maco/../runs",
-        "/srv/maco\\runs",
+        "/srv/mars/../runs",
+        "/srv/mars\\runs",
     ] {
         assert!(
             RemoteAbsolutePath::new(remote).is_err(),
@@ -573,7 +573,7 @@ fn executor_selection_defaults_local_and_requires_an_explicit_strict_ssh_target(
         r#"{"kind":"unknown"}"#,
         r#"{"kind":"local","target":{}}"#,
         r#"{"kind":"local","password":"secret"}"#,
-        r#"{"kind":"ssh","target":{"host_id":"home-lxc-a","endpoint":"lxc-a.internal","user":"runner","port":22,"helper":"/opt/maco/helper","root":"/srv/maco/runs","private_key":"/secret/key"}}"#,
+        r#"{"kind":"ssh","target":{"host_id":"home-lxc-a","endpoint":"lxc-a.internal","user":"runner","port":22,"helper":"/opt/mars/helper","root":"/srv/mars/runs","private_key":"/secret/key"}}"#,
     ] {
         assert!(
             serde_json::from_str::<ExecutorSelection>(invalid).is_err(),

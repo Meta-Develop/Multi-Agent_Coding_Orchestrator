@@ -1618,9 +1618,9 @@ fn merge_apply_refuses_symlink_repository_state_directory() -> Result<()> {
         "README.md",
         "--json",
     ])?;
-    let maco_dir = repo_path.join(".git/maco");
-    fs::create_dir_all(&maco_dir).context("create maco dir")?;
-    let state_dir = maco_dir.join("state");
+    let mars_dir = repo_path.join(".git/maco");
+    fs::create_dir_all(&mars_dir).context("create mars dir")?;
+    let state_dir = mars_dir.join("state");
     if state_dir.exists() {
         fs::remove_dir_all(&state_dir).context("remove prior state dir")?;
     }
@@ -2412,7 +2412,7 @@ fn merge_preview_ignores_ambient_git_repository_and_index_overrides() -> Result<
     let unexpected_runtime_file = fs::read_dir(&repo_path)
         .context("list primary repo")?
         .filter_map(std::result::Result::ok)
-        .any(|entry| entry.file_name().to_string_lossy().starts_with("maco-"));
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("mars-"));
     assert!(!unexpected_runtime_file);
     assert_eq!(git_status_porcelain(&repo_path)?, "");
     Ok(())
@@ -2730,7 +2730,7 @@ fn candidate_validation_runtime_root() -> Result<PathBuf> {
                 user_runtime.display()
             );
         }
-        Ok(user_runtime.join(format!("maco-runtime-{uid}")))
+        Ok(user_runtime.join(format!("mars-runtime-{uid}")))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -2800,7 +2800,7 @@ fn wait_for_candidate_validation_ready(
     budget: Duration,
 ) -> Result<PathBuf> {
     let apply_pid = apply.id();
-    let prefix = format!("maco-candidate-validation-{apply_pid}-");
+    let prefix = format!("mars-candidate-validation-{apply_pid}-");
     let result = wait_for_candidate_validation_ready_with_clock(
         apply_pid,
         budget,
@@ -2950,10 +2950,10 @@ fn candidate_validation_readiness_wait_obeys_absolute_adaptive_deadline() -> Res
 
 fn run_success_json(args: &[&str]) -> Result<Value> {
     let (args, _review_directory) = bind_reviewed_preview_if_needed(args)?;
-    let output = Command::new(BIN).args(&args).output().context("run maco")?;
+    let output = Command::new(BIN).args(&args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -2963,9 +2963,9 @@ fn run_success_json(args: &[&str]) -> Result<Value> {
 
 fn run_failure_json(args: &[&str]) -> Result<Value> {
     let (args, _review_directory) = bind_reviewed_preview_if_needed(args)?;
-    let output = Command::new(BIN).args(&args).output().context("run maco")?;
+    let output = Command::new(BIN).args(&args).output().context("run mars")?;
     if output.status.success() {
-        anyhow::bail!("maco command unexpectedly succeeded");
+        anyhow::bail!("mars command unexpectedly succeeded");
     }
     serde_json::from_slice(&output.stdout).context("parse failure json")
 }
@@ -3272,7 +3272,7 @@ fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     let tree_id = index.write_tree().context("write tree")?;
     let tree = repo.find_tree(tree_id).context("find tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(

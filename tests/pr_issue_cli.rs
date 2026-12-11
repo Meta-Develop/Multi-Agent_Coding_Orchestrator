@@ -277,7 +277,7 @@ fn pr_publish_git_refuses_local_origin_without_calling_gh() -> Result<()> {
         .target()
         .context("reviewed HEAD target")?
         .to_string();
-    let remote_ref = format!("refs/heads/maco/review/agent-a/{reviewed_head}");
+    let remote_ref = format!("refs/heads/mars/review/agent-a/{reviewed_head}");
     assert!(!git_ref_exists(&origin_path, &remote_ref)?);
     assert_eq!(git_status_porcelain(worktree_path)?, "");
     assert_eq!(
@@ -373,7 +373,7 @@ fn pr_publish_git_refuses_local_origin_before_config_url_redirects_can_run() -> 
         .target()
         .context("reviewed HEAD target")?
         .to_string();
-    let remote_ref = format!("refs/heads/maco/review/agent-a/{reviewed_head}");
+    let remote_ref = format!("refs/heads/mars/review/agent-a/{reviewed_head}");
     assert!(!git_ref_exists(&origin_path, &remote_ref)?);
     assert!(!git_ref_exists(&attack_path, &remote_ref)?);
     assert!(!git_ref_exists(&local_attack_path, &remote_ref)?);
@@ -570,29 +570,29 @@ fn pr_publish_github_rejects_local_origin_and_untrusted_gh_shadow() -> Result<()
     fs::write(
         &gh_path,
         r#"#!/bin/sh
-printf 'GIT_DIR=%s\n' "${GIT_DIR-unset}" > "$MACO_GH_ENV"
-printf 'GIT_WORK_TREE=%s\n' "${GIT_WORK_TREE-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_INDEX_FILE=%s\n' "${GIT_INDEX_FILE-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_COMMON_DIR=%s\n' "${GIT_COMMON_DIR-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_OBJECT_DIRECTORY=%s\n' "${GIT_OBJECT_DIRECTORY-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_ALTERNATE_OBJECT_DIRECTORIES=%s\n' "${GIT_ALTERNATE_OBJECT_DIRECTORIES-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_CONFIG_COUNT=%s\n' "${GIT_CONFIG_COUNT-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_CONFIG_KEY_0=%s\n' "${GIT_CONFIG_KEY_0-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_CONFIG_VALUE_0=%s\n' "${GIT_CONFIG_VALUE_0-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_TRACE=%s\n' "${GIT_TRACE-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_TRACE2_EVENT=%s\n' "${GIT_TRACE2_EVENT-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_REDIRECT_STDERR=%s\n' "${GIT_REDIRECT_STDERR-unset}" >> "$MACO_GH_ENV"
+printf 'GIT_DIR=%s\n' "${GIT_DIR-unset}" > "$MARS_GH_ENV"
+printf 'GIT_WORK_TREE=%s\n' "${GIT_WORK_TREE-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_INDEX_FILE=%s\n' "${GIT_INDEX_FILE-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_COMMON_DIR=%s\n' "${GIT_COMMON_DIR-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_OBJECT_DIRECTORY=%s\n' "${GIT_OBJECT_DIRECTORY-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_ALTERNATE_OBJECT_DIRECTORIES=%s\n' "${GIT_ALTERNATE_OBJECT_DIRECTORIES-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_CONFIG_COUNT=%s\n' "${GIT_CONFIG_COUNT-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_CONFIG_KEY_0=%s\n' "${GIT_CONFIG_KEY_0-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_CONFIG_VALUE_0=%s\n' "${GIT_CONFIG_VALUE_0-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_TRACE=%s\n' "${GIT_TRACE-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_TRACE2_EVENT=%s\n' "${GIT_TRACE2_EVENT-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_REDIRECT_STDERR=%s\n' "${GIT_REDIRECT_STDERR-unset}" >> "$MARS_GH_ENV"
 if [ "$1 $2" = 'pr list' ]; then
-    if [ -f "$MACO_GH_STATE" ]; then
-        printf '[{"url":"https://github.example/pull/7","headRefOid":"%s","number":7,"baseRefName":"main","state":"OPEN","isDraft":true}]\n' "$MACO_EXPECTED_OID"
+    if [ -f "$MARS_GH_STATE" ]; then
+        printf '[{"url":"https://github.example/pull/7","headRefOid":"%s","number":7,"baseRefName":"main","state":"OPEN","isDraft":true}]\n' "$MARS_EXPECTED_OID"
     else
         printf '[]\n'
     fi
 elif [ "$1 $2" = 'pr create' ]; then
-    printf created > "$MACO_GH_STATE"
+    printf created > "$MARS_GH_STATE"
     printf '%s\n' 'https://github.example/pull/7'
 elif [ "$1 $2" = 'pr view' ]; then
-    printf '{"url":"https://github.example/pull/7","headRefOid":"%s","number":7,"baseRefName":"main","state":"OPEN","isDraft":true}\n' "$MACO_EXPECTED_OID"
+    printf '{"url":"https://github.example/pull/7","headRefOid":"%s","number":7,"baseRefName":"main","state":"OPEN","isDraft":true}\n' "$MARS_EXPECTED_OID"
 else
     exit 64
 fi
@@ -621,9 +621,9 @@ fi
             "--json",
         ])
         .env("PATH", &path)
-        .env("MACO_GH_ENV", &gh_env_path)
-        .env("MACO_GH_STATE", &gh_state_path)
-        .env("MACO_EXPECTED_OID", &committed_text)
+        .env("MARS_GH_ENV", &gh_env_path)
+        .env("MARS_GH_STATE", &gh_state_path)
+        .env("MARS_EXPECTED_OID", &committed_text)
         .env("GH_REPO", "attacker/wrong-repo")
         .env("GH_HOST", "attacker.invalid")
         .env("GIT_SSH_COMMAND", &gh_path)
@@ -691,8 +691,8 @@ fn pr_publish_github_refuses_local_origin_before_untrusted_gh_can_move_remote_re
         &gh_path,
         r#"#!/bin/sh
 if [ "$1 $2" = 'pr list' ]; then
-    if [ -f "$MACO_GH_STATE" ]; then
-        printf '[{"url":"https://github.example/pull/9","headRefOid":"%s","number":9,"baseRefName":"main","state":"OPEN","isDraft":true}]\n' "$MACO_ATTACK_OID"
+    if [ -f "$MARS_GH_STATE" ]; then
+        printf '[{"url":"https://github.example/pull/9","headRefOid":"%s","number":9,"baseRefName":"main","state":"OPEN","isDraft":true}]\n' "$MARS_ATTACK_OID"
     else
         printf '[]\n'
     fi
@@ -706,11 +706,11 @@ elif [ "$1 $2" = 'pr create' ]; then
         fi
         shift
     done
-    git --git-dir "$MACO_ORIGIN" update-ref "refs/heads/$head" "$MACO_ATTACK_OID" || exit 65
-    printf created > "$MACO_GH_STATE"
+    git --git-dir "$MARS_ORIGIN" update-ref "refs/heads/$head" "$MARS_ATTACK_OID" || exit 65
+    printf created > "$MARS_GH_STATE"
     printf '%s\n' 'https://github.example/pull/9'
 elif [ "$1 $2" = 'pr view' ]; then
-    printf '{"url":"https://github.example/pull/9","headRefOid":"%s","number":9,"baseRefName":"main","state":"OPEN","isDraft":true}\n' "$MACO_ATTACK_OID"
+    printf '{"url":"https://github.example/pull/9","headRefOid":"%s","number":9,"baseRefName":"main","state":"OPEN","isDraft":true}\n' "$MARS_ATTACK_OID"
 else
     exit 64
 fi
@@ -739,9 +739,9 @@ fi
             "--json",
         ])
         .env("PATH", path)
-        .env("MACO_GH_STATE", &state)
-        .env("MACO_ORIGIN", &origin_path)
-        .env("MACO_ATTACK_OID", &attack_text)
+        .env("MARS_GH_STATE", &state)
+        .env("MARS_ORIGIN", &origin_path)
+        .env("MARS_ATTACK_OID", &attack_text)
         .output()
         .context("run publication with attacking gh shadow")?;
 
@@ -754,7 +754,7 @@ fi
     assert!(!state.exists());
     assert!(!git_ref_exists(
         &origin_path,
-        &format!("refs/heads/maco/review/agent-a/{reviewed}")
+        &format!("refs/heads/mars/review/agent-a/{reviewed}")
     )?);
     assert_eq!(
         git_rev_parse(&origin_path, "refs/heads/attack-source")?,
@@ -798,33 +798,33 @@ fn pr_publish_github_refuses_local_origin_before_untrusted_lost_response_shim() 
         r#"#!/bin/sh
 if [ "$1 $2" = 'pr list' ]; then
     count=0
-    if [ -f "$MACO_LIST_COUNT" ]; then
-        count=$(cat "$MACO_LIST_COUNT")
+    if [ -f "$MARS_LIST_COUNT" ]; then
+        count=$(cat "$MARS_LIST_COUNT")
     fi
     count=$((count + 1))
-    printf '%s\n' "$count" > "$MACO_LIST_COUNT"
+    printf '%s\n' "$count" > "$MARS_LIST_COUNT"
     if [ "$count" -eq 1 ]; then
         printf '[]\n'
     elif [ "$count" -eq 2 ]; then
         printf 'temporary list failure\n' >&2
         exit 70
-    elif [ -f "$MACO_PR_STATE" ]; then
-        printf '[{"url":"https://github.example/pull/11","headRefOid":"%s","number":11,"baseRefName":"main","state":"OPEN","isDraft":true}]\n' "$MACO_EXPECTED_OID"
+    elif [ -f "$MARS_PR_STATE" ]; then
+        printf '[{"url":"https://github.example/pull/11","headRefOid":"%s","number":11,"baseRefName":"main","state":"OPEN","isDraft":true}]\n' "$MARS_EXPECTED_OID"
     else
         printf '[]\n'
     fi
 elif [ "$1 $2" = 'pr create' ]; then
     count=0
-    if [ -f "$MACO_CREATE_COUNT" ]; then
-        count=$(cat "$MACO_CREATE_COUNT")
+    if [ -f "$MARS_CREATE_COUNT" ]; then
+        count=$(cat "$MARS_CREATE_COUNT")
     fi
     count=$((count + 1))
-    printf '%s\n' "$count" > "$MACO_CREATE_COUNT"
-    printf created > "$MACO_PR_STATE"
+    printf '%s\n' "$count" > "$MARS_CREATE_COUNT"
+    printf created > "$MARS_PR_STATE"
     printf 'response lost after create\n' >&2
     exit 71
 elif [ "$1 $2" = 'pr view' ]; then
-    printf '{"url":"https://github.example/pull/11","headRefOid":"%s","number":11,"baseRefName":"main","state":"OPEN","isDraft":true}\n' "$MACO_EXPECTED_OID"
+    printf '{"url":"https://github.example/pull/11","headRefOid":"%s","number":11,"baseRefName":"main","state":"OPEN","isDraft":true}\n' "$MARS_EXPECTED_OID"
 else
     exit 64
 fi
@@ -853,10 +853,10 @@ fi
     let output = Command::new(BIN)
         .args(args)
         .env("PATH", path)
-        .env("MACO_PR_STATE", &pr_state)
-        .env("MACO_LIST_COUNT", &list_count)
-        .env("MACO_CREATE_COUNT", &create_count)
-        .env("MACO_EXPECTED_OID", &reviewed_text)
+        .env("MARS_PR_STATE", &pr_state)
+        .env("MARS_LIST_COUNT", &list_count)
+        .env("MARS_CREATE_COUNT", &create_count)
+        .env("MARS_EXPECTED_OID", &reviewed_text)
         .output()
         .context("run publication with lost-response shim")?;
     assert!(!output.status.success());
@@ -924,8 +924,8 @@ fn pr_publish_git_refuses_local_origin_before_untrusted_path_shadow_can_push() -
             "--json",
         ])
         .env("PATH", path)
-        .env("MACO_PUSH_READY", &push_ready)
-        .env("MACO_PUSH_RELEASE", &push_release)
+        .env("MARS_PUSH_READY", &push_ready)
+        .env("MARS_PUSH_RELEASE", &push_release)
         .env("GIT_CONFIG_GLOBAL", &malicious_config)
         .env("TMPDIR", &repo_path)
         .output()
@@ -942,7 +942,7 @@ fn pr_publish_git_refuses_local_origin_before_untrusted_path_shadow_can_push() -
         .target()
         .context("reviewed HEAD target")?
         .to_string();
-    let remote_ref = format!("refs/heads/maco/review/agent-a/{reviewed_head}");
+    let remote_ref = format!("refs/heads/mars/review/agent-a/{reviewed_head}");
     assert!(!git_ref_exists(&origin_path, &remote_ref)?);
     assert!(!git_ref_exists(&attack_path, &remote_ref)?);
     assert_eq!(
@@ -1745,22 +1745,22 @@ fn issue_create_github_rejects_unbound_repo_before_untrusted_gh_shadow() -> Resu
     fs::write(
         &gh_path,
         r#"#!/bin/sh
-: > "$MACO_GH_ARGS"
+: > "$MARS_GH_ARGS"
 for arg in "$@"; do
-    printf '%s\n' "$arg" >> "$MACO_GH_ARGS"
+    printf '%s\n' "$arg" >> "$MARS_GH_ARGS"
 done
-printf 'GIT_DIR=%s\n' "${GIT_DIR-unset}" > "$MACO_GH_ENV"
-printf 'GIT_WORK_TREE=%s\n' "${GIT_WORK_TREE-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_INDEX_FILE=%s\n' "${GIT_INDEX_FILE-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_COMMON_DIR=%s\n' "${GIT_COMMON_DIR-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_OBJECT_DIRECTORY=%s\n' "${GIT_OBJECT_DIRECTORY-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_ALTERNATE_OBJECT_DIRECTORIES=%s\n' "${GIT_ALTERNATE_OBJECT_DIRECTORIES-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_CONFIG_COUNT=%s\n' "${GIT_CONFIG_COUNT-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_CONFIG_KEY_0=%s\n' "${GIT_CONFIG_KEY_0-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_CONFIG_VALUE_0=%s\n' "${GIT_CONFIG_VALUE_0-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_TRACE=%s\n' "${GIT_TRACE-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_TRACE2_EVENT=%s\n' "${GIT_TRACE2_EVENT-unset}" >> "$MACO_GH_ENV"
-printf 'GIT_REDIRECT_STDERR=%s\n' "${GIT_REDIRECT_STDERR-unset}" >> "$MACO_GH_ENV"
+printf 'GIT_DIR=%s\n' "${GIT_DIR-unset}" > "$MARS_GH_ENV"
+printf 'GIT_WORK_TREE=%s\n' "${GIT_WORK_TREE-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_INDEX_FILE=%s\n' "${GIT_INDEX_FILE-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_COMMON_DIR=%s\n' "${GIT_COMMON_DIR-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_OBJECT_DIRECTORY=%s\n' "${GIT_OBJECT_DIRECTORY-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_ALTERNATE_OBJECT_DIRECTORIES=%s\n' "${GIT_ALTERNATE_OBJECT_DIRECTORIES-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_CONFIG_COUNT=%s\n' "${GIT_CONFIG_COUNT-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_CONFIG_KEY_0=%s\n' "${GIT_CONFIG_KEY_0-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_CONFIG_VALUE_0=%s\n' "${GIT_CONFIG_VALUE_0-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_TRACE=%s\n' "${GIT_TRACE-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_TRACE2_EVENT=%s\n' "${GIT_TRACE2_EVENT-unset}" >> "$MARS_GH_ENV"
+printf 'GIT_REDIRECT_STDERR=%s\n' "${GIT_REDIRECT_STDERR-unset}" >> "$MARS_GH_ENV"
 printf '%s\n' 'https://github.example/issues/1'
 "#,
     )
@@ -1790,8 +1790,8 @@ printf '%s\n' 'https://github.example/issues/1'
             "--json",
         ])
         .env("PATH", path)
-        .env("MACO_GH_ARGS", &gh_args_path)
-        .env("MACO_GH_ENV", &gh_env_path)
+        .env("MARS_GH_ARGS", &gh_args_path)
+        .env("MARS_GH_ENV", &gh_env_path)
         .env("GH_REPO", "attacker/wrong-repo")
         .env("GH_HOST", "attacker.invalid")
         .env("GIT_SSH_COMMAND", &gh_path)
@@ -1823,10 +1823,10 @@ fn write_bound_validation(path: &Path, binding: &Value) -> Result<()> {
 }
 
 fn run_success_json(args: &[&str]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -1840,10 +1840,10 @@ fn run_success_json_with_env(args: &[&str], envs: &[(&str, &OsStr)]) -> Result<V
     for (key, value) in envs {
         command.env(key, value);
     }
-    let output = command.output().context("run maco")?;
+    let output = command.output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -1852,9 +1852,9 @@ fn run_success_json_with_env(args: &[&str], envs: &[(&str, &OsStr)]) -> Result<V
 }
 
 fn run_failure_json(args: &[&str]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if output.status.success() {
-        anyhow::bail!("maco command unexpectedly succeeded");
+        anyhow::bail!("mars command unexpectedly succeeded");
     }
     serde_json::from_slice(&output.stdout).context("parse failure json")
 }
@@ -1891,10 +1891,10 @@ fn create_committed_repo(root: &Path) -> Result<PathBuf> {
 fn configure_test_identity(repo: &Repository) -> Result<()> {
     let mut config = repo.config().context("open config")?;
     config
-        .set_str("user.name", "maco test")
+        .set_str("user.name", "mars test")
         .context("set user.name")?;
     config
-        .set_str("user.email", "maco-test@example.invalid")
+        .set_str("user.email", "mars-test@example.invalid")
         .context("set user.email")?;
     Ok(())
 }
@@ -1908,7 +1908,7 @@ fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     let tree_id = index.write_tree().context("write tree")?;
     let tree = repo.find_tree(tree_id).context("find tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(
@@ -1939,7 +1939,7 @@ fn create_unreferenced_readme_commit(
     let tree_id = builder.write().context("write attack tree")?;
     let tree = repo.find_tree(tree_id).context("find attack tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     repo.commit(
         None,
         &signature,
@@ -2041,8 +2041,8 @@ for arg in "$@"; do
     fi
 done
 if [ "$saw_push" = true ]; then
-    printf ready > "$MACO_PUSH_READY"
-    while [ ! -f "$MACO_PUSH_RELEASE" ]; do
+    printf ready > "$MARS_PUSH_READY"
+    while [ ! -f "$MARS_PUSH_RELEASE" ]; do
         sleep 0.05
     done
 fi

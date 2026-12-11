@@ -111,7 +111,7 @@ impl ParentValidationAuthority {
         }
     }
 
-    /// Includes every MACO child/auditor dispatch and every held-out command;
+    /// Includes every MARS child/auditor dispatch and every held-out command;
     /// local Git preparation is part of the same elapsed-time budget.
     pub(crate) fn admit(&self, node: &str, cancellation: &ProcessCancellation) -> Result<Duration> {
         let mut state = self

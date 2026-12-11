@@ -17,7 +17,7 @@ waits for the first outcome and suppresses stage two when that outcome fails.
 The parent reports technical completion using only its own checks; unavailable
 future Auditor acceptance is never a validation prerequisite. In the current
 report protocol, `status=succeeded, accepted=true, rejected=false` means provisional
-technical success; only MACO's subsequent independent review can accept it.
+technical success; only MARS's subsequent independent review can accept it.
 Actual technical or evidence failures remain failed, including after a positive
 Auditor verdict. The second parent queues
 `settlement-worker` and `refusal-worker`; the former starts the real settlement
@@ -103,15 +103,15 @@ included. A `local_auth` route must not be relabelled as a selected account.
 fixture=examples/supervise/nested-codex-budget-qualification.json
 run_id=qualification-nested-budget-ct101-02
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$maco" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
-  --working-directory="$repo" -- "$maco" supervise run "$fixture" \
+  --working-directory="$repo" -- "$mars" supervise run "$fixture" \
   --runtime codex --repo "$repo" --run-id "$run_id" --codex-bin codex \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$maco" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" supervise collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```
@@ -227,14 +227,14 @@ in the admitted Linux environment. Providerless tests do not satisfy this gate.
 Keep #692 settlement-order evidence separate. Closure requires the real
 exhaustion evidence above and independent acceptance, not fixture preparation.
 
-Before accepting a fresh attempt, map each direct MACO launch (target, version
+Before accepting a fresh attempt, map each direct MARS launch (target, version
 probe and catalog probe) to its owner and typed containment/quiescence receipt. An
 empty process-group watchdog alone does not certify all helpers. The old -01
 run lacks that complete mapping and has no accepted candidate; preserve it as
 positive stop/refusal evidence with those explicit limits. Preparation and
 providerless regressions do not close the real-qualification criterion.
 
-MACO retains `logs/catalog.helper-inventory.json` for its local Codex catalog
+MARS retains `logs/catalog.helper-inventory.json` for its local Codex catalog
 process, including a failed catalog return, and a `*.helper-inventory.json`
 beside each private command summary for its target and fixed version probe.
 Each inventory identifies the run/owner/attempt and embeds the typed process
@@ -242,12 +242,12 @@ tree and side-effect receipts. A missing receipt refuses collection; an
 unverified receipt is retained as unverified and cannot establish quiescence.
 These are historical diagnostics, never restored launch or cleanup authority.
 
-This inventory covers direct MACO catalog, version-probe and target launches.
+This inventory covers direct MARS catalog, version-probe and target launches.
 The owner's final decision (2026-11-02) accepts provider-spawned runtime-internal
 processes (Codex journal wrappers and the commands they run) inside the target's
 owned systemd unit/cgroup. The typed target containment/quiescence receipt,
 verifying the owned cgroup is empty after termination, is sufficient ownership
-evidence; no per-wrapper launch instrumentation is required. MACO does not
+evidence; no per-wrapper launch instrumentation is required. MARS does not
 observe each wrapper launch separately, including one that fails before appending
 a journal record. This is an accepted scope limit, not a complete per-wrapper
 inventory claim. CAM service internals and operator build/launcher/watchdog

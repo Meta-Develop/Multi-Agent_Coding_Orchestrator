@@ -37,7 +37,7 @@ pub enum EscapeSource {
     GateFinding,
     RegressionBreakage,
     FollowUpIssue { requirement_id: RequirementId },
-    HumanEditToMacoHunk,
+    HumanEditToMarsHunk,
     SamplingReaudit,
 }
 
@@ -550,7 +550,7 @@ mod tests {
                 "d-scope",
                 "exec-4",
                 MissingConditionClass::ScopeConstraintMissing,
-                EscapeSource::HumanEditToMacoHunk,
+                EscapeSource::HumanEditToMarsHunk,
             ),
             (
                 "d-oracle",

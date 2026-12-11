@@ -1335,7 +1335,7 @@ fn validate_initialize_response(response: &Value) -> Result<(), GrokAcpError> {
         return Err(GrokAcpError::Remote {
             phase: "initialize",
             message: format!(
-                "agent protocolVersion {:?} is not supported (MACO requires {})",
+                "agent protocolVersion {:?} is not supported (MARS requires {})",
                 version, SUPPORTED_ACP_PROTOCOL_VERSION
             ),
         });
@@ -1384,8 +1384,8 @@ where
             "params": {
                 "protocolVersion": SUPPORTED_ACP_PROTOCOL_VERSION,
                 "clientInfo": {
-                    "name": "maco",
-                    "title": "Multi-Agent Coding Orchestrator",
+                    "name": "mars",
+                    "title": "Multi-Agent Runtime System",
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "clientCapabilities": {}

@@ -347,10 +347,10 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
                 // refuse any overlap with the strict canonical store before mkdir.
                 let normalized = Self::normalize_log_parent(parent)?;
                 let candidate = normalized.join(remote_execution::CANDIDATE_DIRECTORY);
-                let canonical_maco = canonical_candidate_dir.parent();
+                let canonical_mars = canonical_candidate_dir.parent();
                 if normalized.starts_with(canonical_candidate_dir)
                     || candidate.starts_with(canonical_candidate_dir)
-                    || canonical_maco.is_some_and(|maco| normalized == maco)
+                    || canonical_mars.is_some_and(|mars| normalized == mars)
                 {
                     return Ok(None);
                 }
@@ -707,7 +707,7 @@ mod tests {
             let target = serde_json::from_value(serde_json::json!({
                 "host_id": "workstation", "endpoint": "workstation.local",
                 "user": "runner", "port": 22,
-                "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+                "root": "/srv/mars", "helper": "/usr/bin/mars-helper",
             }))
             .unwrap();
             Some(Self {
@@ -1352,7 +1352,7 @@ mod tests {
 
         let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
             "host_id": "offline", "endpoint": "offline.invalid", "user": "runner",
-            "port": 22, "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+            "port": 22, "root": "/srv/mars", "helper": "/usr/bin/mars-helper",
         }))
         .unwrap();
         let executor = SshExecutor::new(target.clone(), OfflineTransport);
@@ -1506,7 +1506,7 @@ mod tests {
         let manifest = inputs.manifest.clone();
         let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
             "host_id": "offline", "endpoint": "offline.invalid", "user": "runner",
-            "port": 22, "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+            "port": 22, "root": "/srv/mars", "helper": "/usr/bin/mars-helper",
         }))?;
         let executor = SshExecutor::new(target.clone(), OfflineTransport);
         let stage = StageRequest::new(

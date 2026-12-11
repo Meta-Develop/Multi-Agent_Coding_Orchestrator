@@ -17,8 +17,9 @@ use crate::safe_state::BoundedRegularReader;
 use serde::{Deserialize, Serialize};
 
 pub(super) const PRECLAIM_DECISIONS_RELATIVE: &str = "preclaim/decisions.jsonl";
-const PRECLAIM_RESERVED_NAMESPACE: &str = "maco-preclaim";
-const PRECLAIM_DIRECTIVE_PREFIX: &str = "maco-preclaim-v1:";
+const PRECLAIM_RESERVED_NAMESPACE: &str = "mars-preclaim";
+const LEGACY_PRECLAIM_RESERVED_NAMESPACE: &str = "maco-preclaim";
+const PRECLAIM_DIRECTIVE_PREFIX: &str = "mars-preclaim-v1:";
 const MAX_DETERMINISTIC_SCOPE_PATHS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1245,7 +1246,7 @@ fn safe_existing_requested_contract_path(value: &str) -> Option<PathBuf> {
         || components.iter().any(|component| {
             !matches!(component, std::path::Component::Normal(_))
                 || component.as_os_str() == ".git"
-                || component.as_os_str() == ".maco"
+                || component.as_os_str() == ".mars"
         })
     {
         return None;
@@ -1517,9 +1518,10 @@ fn reserved_preclaim_input_location(assignment: &OrchestratorAssignment) -> Opti
 }
 
 fn contains_reserved_preclaim_namespace(value: &str) -> bool {
-    value
-        .to_ascii_lowercase()
-        .contains(PRECLAIM_RESERVED_NAMESPACE)
+    let lowered = value.to_ascii_lowercase();
+    // Legacy directives must reach the fail-closed policy instead of defaulting.
+    lowered.contains(PRECLAIM_RESERVED_NAMESPACE)
+        || lowered.contains(LEGACY_PRECLAIM_RESERVED_NAMESPACE)
 }
 
 fn resolve_preclaim_policy(
@@ -1738,7 +1740,7 @@ fn invalid_requested_directive(assignment: &OrchestratorAssignment) -> PreclaimP
     fail_closed_policy(
         PreclaimDecisionAuthority::DeterministicPolicy,
         format!(
-            "assignment '{}' has an invalid requested-plan maco-preclaim-v1 directive",
+            "assignment '{}' has an invalid requested-plan mars-preclaim-v1 directive",
             assignment.id
         ),
     )
@@ -2535,7 +2537,7 @@ mod tests {
             index.write().expect("write repository index");
             let tree_id = index.write_tree().expect("write repository tree");
             let tree = repository.find_tree(tree_id).expect("find repository tree");
-            let signature = git2::Signature::now("maco test", "maco-test@example.invalid")
+            let signature = git2::Signature::now("mars test", "mars-test@example.invalid")
                 .expect("repository signature");
             repository
                 .commit(Some("HEAD"), &signature, &signature, "baseline", &tree, &[])
@@ -2565,7 +2567,7 @@ mod tests {
         assert_eq!(contents.lines().count(), 399);
         assert_eq!(
             crate::artifacts::state_auth::sha256_hex(contents.as_bytes()),
-            "096d156e861183c0a7bcfc497ec20c254eaeb26fa7565f3902689d3da1b09ce0"
+            "084abd78aca5b9b6a2563392a5ca098d094dc3c66a2e170442cef9a29853f19b"
         );
         let path = "src/runtime_adapter/gemini.rs";
         let (temp, map) = repository_map_for_file(path, &contents, true);
@@ -3211,6 +3213,50 @@ mod tests {
     }
 
     #[test]
+    fn legacy_requested_park_blocks_an_otherwise_claimable_assignment() {
+        let current = assignment();
+        assert!(evaluate(&current).allows_path_claim());
+
+        let mut requested = current.clone();
+        requested.notes = Some(
+            r#"maco-preclaim-v1:{"operator_override":{"disposition":"park","rationale":"Operator requests a pause"}}"#
+                .to_string(),
+        );
+        for effective in [&current, &requested] {
+            let decision = evaluate_with_requested(effective, std::slice::from_ref(&requested));
+            assert!(!decision.allows_path_claim(), "{}", decision.reason);
+            assert_eq!(decision.disposition, PreclaimDisposition::Park);
+            assert!(decision.parking_reversible);
+            assert!(decision.reason.contains("invalid requested-plan"));
+        }
+    }
+
+    #[test]
+    fn legacy_reserved_namespace_is_untrusted_outside_requested_notes() {
+        let requested = assignment();
+        assert!(evaluate(&requested).allows_path_claim());
+
+        let mut current = requested.clone();
+        current.notes = Some(r#"MACO-preclaim-v2:{"ambiguity_bias":"reject"}"#.to_string());
+        let decision = evaluate_with_requested(&current, std::slice::from_ref(&requested));
+        assert!(!decision.allows_path_claim(), "{}", decision.reason);
+        assert_eq!(
+            decision.authority,
+            PreclaimDecisionAuthority::UntrustedAssignmentInput
+        );
+
+        let mut misplaced = requested;
+        misplaced.task = Some(format!(
+            "{}\n{}",
+            misplaced.task.as_deref().unwrap(),
+            r#"maco-preclaim-v1:{"ambiguity_bias":"reject"}"#
+        ));
+        let decision = evaluate(&misplaced);
+        assert!(!decision.allows_path_claim(), "{}", decision.reason);
+        assert!(decision.reason.contains("outside requested-plan notes"));
+    }
+
+    #[test]
     fn current_assignment_only_directives_are_untrusted_and_park() {
         let requested = assignment();
         let mut candidate = assignment();
@@ -3478,12 +3524,12 @@ mod tests {
     #[test]
     fn malformed_unknown_or_empty_requested_directives_fail_closed() {
         for notes in [
-            r#"maco-preclaim-v2:{"ambiguity_bias":"reject"}"#,
-            r#"maco-preclaim-v1:{"#,
-            r#"maco-preclaim-v1:{}"#,
-            r#"maco-preclaim-v1:{"unknown":true}"#,
-            r#"maco-preclaim-v1:{"operator_override":{"disposition":"claim","rationale":"  "}}"#,
-            r#"maco-preclaim-v1:{"operator_override":{"disposition":"launch","rationale":"invalid disposition"}}"#,
+            r#"mars-preclaim-v2:{"ambiguity_bias":"reject"}"#,
+            r#"mars-preclaim-v1:{"#,
+            r#"mars-preclaim-v1:{}"#,
+            r#"mars-preclaim-v1:{"unknown":true}"#,
+            r#"mars-preclaim-v1:{"operator_override":{"disposition":"claim","rationale":"  "}}"#,
+            r#"mars-preclaim-v1:{"operator_override":{"disposition":"launch","rationale":"invalid disposition"}}"#,
         ] {
             let mut candidate = assignment();
             candidate.notes = Some(notes.to_string());
@@ -3583,7 +3629,7 @@ mod tests {
 
     #[test]
     fn requested_plan_bound_explicit_new_file_contract_verifies_both_lowered_assignments() {
-        let task = "Create a new file named LITERAL_E2E.md containing exactly one line: MACO literal routing reached the terminal worker.";
+        let task = "Create a new file named LITERAL_E2E.md containing exactly one line: MARS literal routing reached the terminal worker.";
         let assignments = explicit_new_file_assignments("LITERAL_E2E.md", task);
         for assignment in &assignments {
             let decision = evaluate_preclaim_viability(
@@ -3616,8 +3662,8 @@ mod tests {
         for directory in [
             ".GIT",
             ".Git",
-            ".MACO",
-            ".Maco-Cache",
+            ".MARS",
+            ".Mars-Cache",
             "TARGET",
             ".Codex",
             ".Worktrees",
@@ -3718,8 +3764,8 @@ mod tests {
 
     #[test]
     fn new_file_at_repository_root_contracts_pass_preclaim_for_direct_and_paired_routes() {
-        let task = "Add a new file `hello.txt` at the repository root containing exactly one line:\n`Hello from MACO`\nDo not change any other file.\n";
-        let lowered_task = "Add a new file `hello.txt` at the repository root containing exactly one line: `Hello from MACO` Do not change any other file.";
+        let task = "Add a new file `hello.txt` at the repository root containing exactly one line:\n`Hello from MARS`\nDo not change any other file.\n";
+        let lowered_task = "Add a new file `hello.txt` at the repository root containing exactly one line: `Hello from MARS` Do not change any other file.";
         let (_temp, repo_map) =
             repository_map_with_test_inventory_for_file("README.md", "# Scratch\n", true);
         let session = crate::planning::task_planning_session_with_test_inventory(
@@ -3864,7 +3910,7 @@ mod tests {
     fn documented_mixed_plan_has_bound_existing_file_verification_without_overrides() {
         let (_temp, repo_map) = repository_map_with_test_inventory_for_file(
             "README.md",
-            "# MACO E2E scratch\n\nScratch repository for one supervised task.\n",
+            "# MARS E2E scratch\n\nScratch repository for one supervised task.\n",
             true,
         );
         let loaded = super::super::super::plan_api::parse_supervisor_plan_with_consultant_in_repo(
@@ -3924,7 +3970,7 @@ mod tests {
                     .task
                     .as_ref()
                     .unwrap()
-                    .replace("Hello from MACO", "Different line"),
+                    .replace("Hello from MARS", "Different line"),
             ),
         ] {
             let mut changed = assignment.clone();
@@ -3942,16 +3988,16 @@ mod tests {
     #[test]
     fn literal_existing_file_contracts_pass_preclaim_for_direct_and_paired_routes() {
         for (path, task) in [
-            ("README.md", "Update README.md: append one final line that reads exactly\n`Hello from MACO`\nDo not change any other file."),
-            ("README.md", "Append one final line that reads exactly `Hello from MACO` to README.md. Do not change any other file."),
-            ("README.md", "In README.md, add one line: `Hello from MACO`."),
-            ("docs/x.md", "Update `docs/x.md` to append exactly one line: `Hello from MACO`."),
-            ("README.md", "Append `Hello from MACO` to README.md."),
-            ("README.md", "In README.md, add 'Hello from MACO'."),
-            ("docs/x.md", "Update `docs/x.md` to append \"Hello from MACO\"."),
-            ("README.md", "In README.md, add 'Hello  from MACO'."),
+            ("README.md", "Update README.md: append one final line that reads exactly\n`Hello from MARS`\nDo not change any other file."),
+            ("README.md", "Append one final line that reads exactly `Hello from MARS` to README.md. Do not change any other file."),
+            ("README.md", "In README.md, add one line: `Hello from MARS`."),
+            ("docs/x.md", "Update `docs/x.md` to append exactly one line: `Hello from MARS`."),
+            ("README.md", "Append `Hello from MARS` to README.md."),
+            ("README.md", "In README.md, add 'Hello from MARS'."),
+            ("docs/x.md", "Update `docs/x.md` to append \"Hello from MARS\"."),
+            ("README.md", "In README.md, add 'Hello  from MARS'."),
         ] {
-            let (_temp, repo_map) = repository_map_with_test_inventory_for_file(path, "# MACO E2E scratch\n\nScratch repository for one supervised task.\n", true);
+            let (_temp, repo_map) = repository_map_with_test_inventory_for_file(path, "# MARS E2E scratch\n\nScratch repository for one supervised task.\n", true);
             let session = crate::planning::task_planning_session_with_test_inventory(
                 &repo_map.root, "", task, vec![PathBuf::from(path)],
             ).expect("decompose literal goal with fixture inventory");
@@ -4029,14 +4075,14 @@ mod tests {
         let risk = risk_for_path("README.md");
         for task in [
             "Update README.md.",
-            "Update README.md: append one line: Hello from MACO.",
-            "Update README.md: append one line: `Hello\nfrom MACO`.",
-            "Update README.md: append one line: `Hello\u{2028}from MACO`.",
-            "Update README.md: append one line: `Hello\u{2029}from MACO`.",
-            "Update README.md: append one line: `Hello\u{0085}from MACO`.",
-            "Update README.md: append one line: `Hello\u{000b}from MACO`.",
-            "Update README.md: append one line: `Hello\u{000c}from MACO`.",
-            "In README.md, add `Hello from MACO` unless it is already there.",
+            "Update README.md: append one line: Hello from MARS.",
+            "Update README.md: append one line: `Hello\nfrom MARS`.",
+            "Update README.md: append one line: `Hello\u{2028}from MARS`.",
+            "Update README.md: append one line: `Hello\u{2029}from MARS`.",
+            "Update README.md: append one line: `Hello\u{0085}from MARS`.",
+            "Update README.md: append one line: `Hello\u{000b}from MARS`.",
+            "Update README.md: append one line: `Hello\u{000c}from MARS`.",
+            "In README.md, add `Hello from MARS` unless it is already there.",
         ] {
             let session = crate::planning::task_planning_session_with_test_inventory(
                 &repo_map.root,
@@ -4256,7 +4302,7 @@ mod tests {
 
     #[test]
     fn missing_paths_and_unbound_or_unsafe_creation_evidence_remain_fail_closed() {
-        let literal_task = "Create a new file named LITERAL_E2E.md containing exactly one line: MACO literal routing reached the terminal worker.";
+        let literal_task = "Create a new file named LITERAL_E2E.md containing exactly one line: MARS literal routing reached the terminal worker.";
         for task in [
             literal_task,
             "Update LITERAL_E2E.md with the corrected text.",

@@ -72,8 +72,8 @@ target, for example:
 {
   "peer_capacity_probe": {
     "expected_host_name": "reviewed-host",
-    "remote_disk_path": "/srv/maco",
-    "remote_evidence_file": "/srv/maco-private/capacity-evidence.json"
+    "remote_disk_path": "/srv/mars",
+    "remote_evidence_file": "/srv/mars-private/capacity-evidence.json"
   }
 }
 ```
@@ -161,7 +161,7 @@ trusted account observer to reconcile.
 
 An assignment may explicitly select `{"kind":"ssh","target":{...}}`. Omission
 keeps local execution. Plan data cannot load trust, install a transport, or change
-credentials. `maco supervise run PLAN --ssh-trust TRUST.json` explicitly loads
+credentials. `mars supervise run PLAN --ssh-trust TRUST.json` explicitly loads
 operator capabilities before parsing the plan. Unknown/mismatched targets refuse
 without Local fallback. Attached messaging, hosted pre-action review, non-Codex
 adapters, and additional native runtime capabilities remain unsupported.
@@ -182,8 +182,8 @@ qualification. Example shape (replace all example values with reviewed values):
       "endpoint": "reviewed.example.invalid",
       "user": "reviewed-user",
       "port": 22,
-      "helper": "/opt/maco/bin/maco",
-      "root": "/srv/maco/candidates"
+      "helper": "/opt/mars/bin/mars",
+      "root": "/srv/mars/candidates"
     },
     "identity_file": "/operator/ssh/identity",
     "known_hosts_file": "/operator/ssh/known_hosts",
@@ -267,8 +267,8 @@ private `bin` directory; otherwise the helper uses the fixed system PATH.
 
 ## Lifecycle contract
 
-The fixed command is `maco __supervised-ssh-helper ROOT HOST_ID`. It accepts one
-frame and emits one frame: eight magic bytes `MACOLC01`, an unsigned big-endian
+The fixed command is `mars __supervised-ssh-helper ROOT HOST_ID`. It accepts one
+frame and emits one frame: eight magic bytes `MARSLC01`, an unsigned big-endian
 64-bit JSON length, and exactly that many UTF-8 JSON bytes. Trailing bytes, unknown
 fields, invalid scalar types, and over-limit frames are rejected. The global
 frame ceiling is 64 MiB; the client further restricts request/reply sizes from
@@ -332,18 +332,18 @@ safe prelaunch discard and admission expiry across launch reconciliation.
 ## Live operator gate (not yet qualified)
 
 Use only an already trusted second host and a disposable repository. No live
-commands are part of deterministic testing. `MACO_BIN`, `SSH_PLAN`, `SSH_TRUST`,
+commands are part of deterministic testing. `MARS_BIN`, `SSH_PLAN`, `SSH_TRUST`,
 `COORD_REPO`, `EVIDENCE`, `RUN_ID`, and machine-global binding values below are
 reviewed operator inputs. The current candidate-only route cannot pass the full
 live acceptance gate; these commands exercise the available dispatch boundary:
 
 ```sh
-"$MACO_BIN" supervise plan "$SSH_PLAN" --repo "$COORD_REPO" --json > "$EVIDENCE/plan.json"
-systemd-run --user --scope --quiet -p Delegate=yes "$MACO_BIN" supervise run "$SSH_PLAN" --repo "$COORD_REPO" --run-id "$RUN_ID" \
+"$MARS_BIN" supervise plan "$SSH_PLAN" --repo "$COORD_REPO" --json > "$EVIDENCE/plan.json"
+systemd-run --user --scope --quiet -p Delegate=yes "$MARS_BIN" supervise run "$SSH_PLAN" --repo "$COORD_REPO" --run-id "$RUN_ID" \
   --ssh-trust "$SSH_TRUST" --runtime codex --codex-bin codex \
   --machine-global-config "$MACHINE_GLOBAL_CONFIG" \
   --machine-global-runtime-root-id "$RUNTIME_ROOT_ID" --json > "$EVIDENCE/run.json"
-"$MACO_BIN" supervise collect "$RUN_ID" --repo "$COORD_REPO" --json > "$EVIDENCE/collect.json"
+"$MARS_BIN" supervise collect "$RUN_ID" --repo "$COORD_REPO" --json > "$EVIDENCE/collect.json"
 ```
 
 The fixture must already be installed and emit bounded candidate data without
@@ -352,9 +352,9 @@ remote workspace, and still ends at the native acceptance refusal. For
 cancellation, use an operator-authored typed request bound to the live assignment:
 
 ```sh
-"$MACO_BIN" steer submit "$CANCEL_REQUEST" --repo "$COORD_REPO" --json > "$EVIDENCE/cancel-first.json"
-"$MACO_BIN" steer submit "$CANCEL_REQUEST" --repo "$COORD_REPO" --json > "$EVIDENCE/cancel-retry.json"
-"$MACO_BIN" steer evidence "$RUN_ID" --repo "$COORD_REPO" --json > "$EVIDENCE/steering.json"
+"$MARS_BIN" steer submit "$CANCEL_REQUEST" --repo "$COORD_REPO" --json > "$EVIDENCE/cancel-first.json"
+"$MARS_BIN" steer submit "$CANCEL_REQUEST" --repo "$COORD_REPO" --json > "$EVIDENCE/cancel-retry.json"
+"$MARS_BIN" steer evidence "$RUN_ID" --repo "$COORD_REPO" --json > "$EVIDENCE/steering.json"
 ```
 
 Lost-reply qualification currently has exact offline commands only:

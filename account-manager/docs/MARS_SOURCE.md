@@ -38,7 +38,7 @@ cargo test --locked -p coding-agent-manager --no-default-features
 The resulting library exposes the existing provider, storage, launch, quota,
 relay, and router modules without compiling Tauri. There is no headless account
 service or MARS invocation adapter in this unit. The proposed manual authority
-contract in [MACO_INTEGRATION.md](MACO_INTEGRATION.md) remains future work.
+contract in [MARS_INTEGRATION.md](MARS_INTEGRATION.md) remains future work.
 
 Release packaging verifies headless tarballs with
 `cargo package --locked --workspace --no-default-features` at the repository
@@ -103,7 +103,7 @@ or lease alive while the owner logs in.
 
 Completeness is the adapter's structural check, not online token validity or
 provider E2E acceptance. This setup utility is not automatically installed by
-the existing `maco` package and does not activate a provider run.
+the existing `mars` package and does not activate a provider run.
 
 ## Existing desktop build
 

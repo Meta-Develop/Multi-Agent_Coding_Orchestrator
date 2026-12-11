@@ -1,5 +1,9 @@
 # Release Notes
 
+## Unreleased
+
+- Multi-Agent Runtime System (MARS) ships the `mars` CLI. Configuration, environment variables, runtime paths, services, and protocol identifiers use the MARS names. Update scripts and configuration before switching binaries.
+
 ## 0.3.0
 
 Release-readiness memo for the current 0.3.0 local-first CLI release line of

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Variables a MACO-managed Worker exports for its own private Git storage. A test that runs
+/// Variables a MARS-managed Worker exports for its own private Git storage. A test that runs
 /// `git` against a fixture repository must not inherit them, or the child acts on the Worker's
 /// repository instead of the fixture.
 pub(crate) const INHERITED_GIT_REPOSITORY_VARIABLES: [&str; 9] = [

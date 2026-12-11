@@ -195,12 +195,14 @@ impl<'a> LegacyCutover<'a> {
         key: &'a RepositoryAuthenticator,
         (marker_bytes, physical): (&mut u64, &mut MarkerReadBudget),
     ) -> Result<Self> {
-        let marker_lock = lock_existing(run, FINALIZATION_MARKER)?
-            .context("legacy artifact marker disappeared")?;
+        let marker_name =
+            finalization_marker_name(run)?.context("legacy artifact marker disappeared")?;
+        let marker_lock =
+            lock_existing(run, marker_name)?.context("legacy artifact marker disappeared")?;
         let run_lock =
             lock_existing(run, RUN_LOCK_FILE)?.context("legacy artifact writer lock is missing")?;
         let (bytes, marker_identity) =
-            read_artifact_control_file(run, FINALIZATION_MARKER, MAX_FINALIZATION_BYTES)?;
+            read_artifact_control_file(run, marker_name, MAX_FINALIZATION_BYTES)?;
         charge_finalization_marker_bytes(marker_bytes, bytes.len() as u64)?;
         physical.charge(bytes.len() as u64)?;
         if &marker_identity != marker_lock.identity() {
@@ -224,7 +226,7 @@ impl<'a> LegacyCutover<'a> {
         verify_manifest_paths_with_marker(&finalization.files, &audited.files)?;
         finalization.legacy_residue = Some(LegacyArtifactResidue {
             version: 1,
-            marker: LegacyControlFile::from_bytes(FINALIZATION_MARKER, marker_identity, &bytes),
+            marker: LegacyControlFile::from_bytes(marker_name, marker_identity, &bytes),
             lock: LegacyControlFile::from_bytes(RUN_LOCK_FILE, lock_identity, &lock_bytes),
             directories_sha256: audited.directory_digest()?,
         });
@@ -291,7 +293,7 @@ impl<'a> LegacyCutover<'a> {
         let lock = KernelStateLock::try_acquire_exclusive_direct(&control.run, RUN_LOCK_FILE)?;
         let lock_identity = lock.identity().clone();
         let lock = BoundStateLock::from_lock(&control.run, lock)?;
-        if control.run.direct_child_exists(FINALIZATION_MARKER)? {
+        if finalization_marker_name(&control.run)?.is_some() {
             bail!("private artifact marker appeared before migration publication; retry existing-only verification");
         }
         hook(ArtifactMigrationStep::ControlLockReady)?;

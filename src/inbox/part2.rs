@@ -43,16 +43,19 @@ fn load_config(repo: &Path) -> Result<LoadedConfig> {
     let root = SafeRoot::open_existing(repo).context("failed to bind inbox repository root")?;
     let (config, config_path) = if root.direct_child_exists(CONFIG_FILE)? {
         let contents = BoundedRegularReader::read_direct(&root, CONFIG_FILE, MAX_CONFIG_BYTES)
-            .context("failed to read bounded no-follow inbox config maco-inbox.json")?;
+            .context("failed to read bounded no-follow inbox config mars-inbox.json")?;
         root.verify()
             .context("inbox repository root changed during config read")?;
         let contents = String::from_utf8(contents).context("inbox config is not valid UTF-8")?;
         (
             serde_json::from_str::<InboxConfig>(&contents)
-                .context("failed to parse inbox config maco-inbox.json")?,
+                .context("failed to parse inbox config mars-inbox.json")?,
             Some(PathBuf::from(CONFIG_FILE)),
         )
     } else {
+        if root.direct_child_exists("maco-inbox.json")? {
+            bail!("legacy inbox config found: rename or migrate maco-inbox.json to {CONFIG_FILE}");
+        }
         (InboxConfig::default(), None)
     };
     Ok(LoadedConfig {
@@ -417,50 +420,20 @@ fn artifact_status(reader: &ArtifactRunReader) -> InboxArtifactStatus {
 
 enum ArtifactRunState {
     Missing,
-    Active(PathBuf),
+    Active(Box<crate::artifacts::ArtifactStatusRun>),
     Finalized(Box<ArtifactRunReader>),
 }
 
 fn inbox_artifact_run_state(repo: &Path, run_id: &RunId) -> Result<ArtifactRunState> {
     let Some(run_dir) =
-        verified_unfinalized_run_dir(repo, &[".maco", "inbox", "runs", run_id.as_str()])?
+        crate::artifacts::ArtifactStatusRun::resolve(repo, RunArtifactFamily::Inbox, run_id)?
     else {
         return Ok(ArtifactRunState::Missing);
     };
-    if !known_regular_file_exists(&run_dir, ARTIFACT_FINAL_MARKER)? {
-        return Ok(ArtifactRunState::Active(run_dir));
+    match run_dir.open_finalized()? {
+        Some(reader) => Ok(ArtifactRunState::Finalized(Box::new(reader))),
+        None => Ok(ArtifactRunState::Active(Box::new(run_dir))),
     }
-    let reader =
-        ArtifactRunReader::open(repo, RunArtifactFamily::Inbox, run_id).with_context(|| {
-            format!(
-                "inbox run '{}' has corrupt or unverifiable finalized artifacts",
-                run_id.as_str()
-            )
-        })?;
-    Ok(ArtifactRunState::Finalized(Box::new(reader)))
-}
-
-fn verified_unfinalized_run_dir(repo: &Path, components: &[&str]) -> Result<Option<PathBuf>> {
-    let mut current = repo.to_path_buf();
-    for component in components {
-        current.push(component);
-        let metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to inspect artifact directory {}", current.display())
-                })
-            }
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            bail!(
-                "artifact directory is not a direct non-link directory: {}",
-                current.display()
-            );
-        }
-    }
-    Ok(Some(current))
 }
 
 fn known_regular_file_exists(run_dir: &Path, name: &str) -> Result<bool> {
@@ -490,7 +463,10 @@ fn empty_artifact_status() -> InboxArtifactStatus {
     }
 }
 
-fn unfinalized_artifact_status(run_dir: &Path) -> Result<InboxArtifactStatus> {
+fn unfinalized_artifact_status(
+    run: &crate::artifacts::ArtifactStatusRun,
+) -> Result<InboxArtifactStatus> {
+    let run_dir = run.path();
     let status = InboxArtifactStatus {
         scan_report: known_regular_file_exists(run_dir, "scan-report.json")?,
         selected_items: known_regular_file_exists(run_dir, "selected-items.json")?,
@@ -504,6 +480,7 @@ fn unfinalized_artifact_status(run_dir: &Path) -> Result<InboxArtifactStatus> {
     if known_regular_file_exists(run_dir, ARTIFACT_FINAL_MARKER)? {
         bail!("artifact run finalized while active status was being inspected; retry status");
     }
+    run.verify_unfinalized()?;
     Ok(status)
 }
 
@@ -555,7 +532,7 @@ fn discover_repo_root(repo_path: &Path) -> Result<PathBuf> {
 }
 
 fn public_run_dir() -> PathBuf {
-    PathBuf::from(".maco").join("inbox").join("runs")
+    PathBuf::from(".mars").join("inbox").join("runs")
 }
 
 fn public_repo_path() -> PathBuf {
@@ -609,7 +586,9 @@ fn permission_mode_label(mode: InboxPermissionMode) -> &'static str {
 }
 
 fn is_ignored_runtime_path(path: &Path) -> bool {
-    path.starts_with(".maco")
+    path.starts_with(".mars")
+        || path.starts_with(".mars-cache")
+        || path.starts_with(".maco")
         || path.starts_with(".maco-cache")
         || path.starts_with(".agents/live")
         || path.starts_with(".agents/temp")

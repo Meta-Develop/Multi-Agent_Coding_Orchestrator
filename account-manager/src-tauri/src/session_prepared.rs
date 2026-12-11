@@ -27,7 +27,7 @@ pub struct SetupRequest {
     pub repo: String,
     pub github_repo: String,
     pub confirm: Option<String>,
-    pub maco: Option<String>,
+    pub mars: Option<String>,
     pub validation_policy: Option<String>,
     pub apply_branch: Option<String>,
     pub inbox_project_root: Option<String>,
@@ -71,7 +71,7 @@ impl SetupRequest {
     fn valid(&self) -> bool {
         let scope: Vec<_> = self.github_repo.split('/').collect();
         crate::wsl_path::parse_declared_repo_input(&self.repo).is_ok()
-            && self.maco.as_deref().is_none_or(linux_path)
+            && self.mars.as_deref().is_none_or(linux_path)
             && self.validation_policy.as_deref().is_none_or(linux_path)
             && self.apply_branch.as_deref().is_none_or(apply_branch)
             && self.inbox_project_root.as_deref().is_none_or(inbox_path)
@@ -93,7 +93,7 @@ pub struct SetupResult {
     #[serde(skip_deserializing, default, skip_serializing_if = "Option::is_none")]
     pub windows_repo: Option<String>,
     pub github_repo: String,
-    pub maco: String,
+    pub mars: String,
     pub validation_policy: Option<String>,
     pub apply_branch: Option<String>,
     pub inbox_project_root: Option<String>,
@@ -159,13 +159,13 @@ fn decode(
             "already_bound" | "setup_conflict" => ("already_bound", "This Linux user already has different preparation. Its private installation and data were retained; reconnect the original project or reconcile with operator tools."),
             "legacy_route_active" => ("legacy_route_active", "This WSL route already uses a legacy Sessions wrapper. Connect that route; its installation was retained."),
             "stale_preview" | "stale_identity" => ("stale_preview", "The verified setup changed. Preserve existing data, preview the same project again, and review before confirming."),
-            "installed_maco_required" => ("installed_maco_required", "Select an existing absolute physical executable named mars or maco, for example /nix/store/.../bin/mars, or use an existing supported fixed location. Setup does not install, relink or search PATH."),
-            "symlink_refused" | "unsafe_executable" => ("installed_path_required", "Select the absolute physical installed mars or maco executable (for example /nix/store/.../bin/mars). Symlink paths and ancestors are refused; setup does not resolve or relink them."),
-            "native_unsupported" => ("native_unsupported", "The selected installation does not advertise the required supervise run and machine-global contract in its live help. Select a compatible existing physical mars or maco executable; setup cannot install or upgrade it."),
+            "installed_mars_required" => ("installed_mars_required", "Select an existing absolute physical executable named mars, for example /nix/store/.../bin/mars, or use an existing supported fixed location. Setup does not install, relink or search PATH."),
+            "symlink_refused" | "unsafe_executable" => ("installed_path_required", "Select the absolute physical installed mars executable (for example /nix/store/.../bin/mars). Symlink paths and ancestors are refused; setup does not resolve or relink them."),
+            "native_unsupported" => ("native_unsupported", "The selected installation does not advertise the required supervise run and machine-global contract in its live help. Select a compatible existing physical mars executable; setup cannot install or upgrade it."),
             "invalid_config" => ("invalid_config", "Review the existing trusted validation JSON policy, explicit workbench/<branch> target and absolute Windows Inbox coordinate. Setup executes no validation commands."),
             "existing_config_requires_selection" => ("existing_config_requires_selection", "The installed configuration needs explicit operator selection. Preserve it and use the documented first-party package preparation command."),
             "operator_required" => ("operator_required", "Use the existing non-root Linux operator in the chosen WSL distribution."),
-            "persistence_unavailable" | "user_manager_unavailable" | "prerequisite_failed" | "prerequisite_unavailable" | "path_missing" => ("setup_prerequisite", "Setup needs an existing compatible mars or maco executable, fixed distro tools, private runtime directory, systemd user manager and Linger=yes. No prerequisite was installed or changed."),
+            "persistence_unavailable" | "user_manager_unavailable" | "prerequisite_failed" | "prerequisite_unavailable" | "path_missing" => ("setup_prerequisite", "Setup needs an existing compatible mars executable, fixed distro tools, private runtime directory, systemd user manager and Linger=yes. No prerequisite was installed or changed."),
             _ => ("setup_refused", "Setup could not verify safe existing paths, configuration or private state. Preserve existing data and inspect the documented operator prerequisites."),
         };
         return Err(failure(code, message, request.confirm.is_some()));
@@ -174,7 +174,7 @@ fn decode(
     if exit != Some(0)
         || !token(&result.preview_id)
         || result.repo != request.repo
-        || request.maco.as_ref().is_some_and(|v| v != &result.maco)
+        || request.mars.as_ref().is_some_and(|v| v != &result.mars)
         || request
             .validation_policy
             .as_ref()
@@ -203,7 +203,7 @@ fn decode(
             .github_repo
             .eq_ignore_ascii_case(&request.github_repo)
         || [
-            &result.maco,
+            &result.mars,
             &result.user_entry,
             &result.config,
             &result.data,
@@ -296,7 +296,7 @@ pub struct WslToolsStatus {
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct WslMacoCandidate {
+pub struct WslMarsCandidate {
     pub path: String,
     pub physical_path: Option<String>,
     pub is_symlink: bool,
@@ -320,8 +320,8 @@ pub struct WslReadinessResult {
     pub linger: bool,
     pub runtime_dir_private: bool,
     pub tools: WslToolsStatus,
-    pub recommended_maco: Option<String>,
-    pub maco_candidates: Vec<WslMacoCandidate>,
+    pub recommended_mars: Option<String>,
+    pub mars_candidates: Vec<WslMarsCandidate>,
     pub machine_global_tmpfs_warning: bool,
     pub workbench_prepared: bool,
     pub missing: Vec<String>,
@@ -567,7 +567,7 @@ fn missing_item(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
-impl WslMacoCandidate {
+impl WslMarsCandidate {
     fn valid(&self) -> bool {
         linux_path(&self.path)
             && self.physical_path.as_deref().is_none_or(linux_path)
@@ -585,23 +585,23 @@ impl WslMacoCandidate {
 impl WslReadinessResult {
     fn valid(&self) -> bool {
         let compatible = |path: &str| {
-            self.maco_candidates
+            self.mars_candidates
                 .iter()
                 .any(|c| c.compatible && c.physical_path.as_deref() == Some(path))
         };
         text(&self.user, 256)
             && self.uid != 0
-            && self.maco_candidates.len() <= MAX_CANDIDATES
+            && self.mars_candidates.len() <= MAX_CANDIDATES
             && self.missing.len() <= MAX_MISSING
-            && self.maco_candidates.iter().all(WslMacoCandidate::valid)
+            && self.mars_candidates.iter().all(WslMarsCandidate::valid)
             && self.missing.iter().all(|m| missing_item(m))
             && self.ready == self.missing.is_empty()
             && self
-                .recommended_maco
+                .recommended_mars
                 .as_deref()
                 .is_none_or(|p| linux_path(p) && compatible(p))
-            && self.recommended_maco.is_some() == self.maco_candidates.iter().any(|c| c.compatible)
-            && (self.recommended_maco.is_some() || self.missing.iter().any(|m| m == "maco"))
+            && self.recommended_mars.is_some() == self.mars_candidates.iter().any(|c| c.compatible)
+            && (self.recommended_mars.is_some() || self.missing.iter().any(|m| m == "mars"))
     }
 }
 fn readiness_invalid() -> SessionError {
@@ -804,7 +804,7 @@ mod setup_tests {
             repo: "/home/operator/project with spaces".into(),
             github_repo: "Example/Project".into(),
             confirm: None,
-            maco: None,
+            mars: None,
             validation_policy: None,
             apply_branch: None,
             inbox_project_root: None,
@@ -814,9 +814,9 @@ mod setup_tests {
         json!({"version": 1, "ok": true, "result": {
             "preview_id": format!("prepare-{}", "a".repeat(64)),
             "repo": request().repo, "github_repo": request().github_repo,
-            "maco": "/usr/local/bin/maco", "user_entry": "/home/operator/.local/share/maco/workbench/entry.pyz",
-            "config": "/home/operator/.local/share/maco/workbench/machine-global.json",
-            "data": "/home/operator/.local/share/maco/workbench", "runtime": "/home/operator/runtime", "claims": "/home/operator/claims", "writes": false
+            "mars": "/usr/local/bin/mars", "user_entry": "/home/operator/.local/share/mars/workbench/entry.pyz",
+            "config": "/home/operator/.local/share/mars/workbench/machine-global.json",
+            "data": "/home/operator/.local/share/mars/workbench", "runtime": "/home/operator/runtime", "claims": "/home/operator/claims", "writes": false
         }})
     }
     fn route() -> Identity {
@@ -944,15 +944,15 @@ mod setup_tests {
     #[test]
     fn explicit_choices_are_bounded_and_must_match_returned_preview() {
         let mut req = request();
-        req.maco = Some("/nix/store/existing/bin/maco".into());
+        req.mars = Some("/nix/store/existing/bin/mars".into());
         req.validation_policy = Some("/home/operator/policies/validation.json".into());
         req.apply_branch = Some("workbench/integration".into());
         req.inbox_project_root = Some(r"C:\Projects\Project".into());
         assert!(req.valid());
         let envelope: serde_json::Value = serde_json::from_slice(&input(&req).unwrap()).unwrap();
-        assert_eq!(envelope["request"]["maco"], req.maco.as_deref().unwrap());
+        assert_eq!(envelope["request"]["mars"], req.mars.as_deref().unwrap());
         let mut value = result();
-        value["result"]["maco"] = req.maco.clone().unwrap().into();
+        value["result"]["mars"] = req.mars.clone().unwrap().into();
         value["result"]["validation_policy"] = req.validation_policy.clone().unwrap().into();
         value["result"]["apply_branch"] = req.apply_branch.clone().unwrap().into();
         value["result"]["inbox_project_root"] = req.inbox_project_root.clone().unwrap().into();
@@ -961,7 +961,7 @@ mod setup_tests {
         // An omitted choice can return a previously reviewed binding in preview.
         assert!(decode(&bytes, Some(0), &request(), route()).is_ok());
         for (field, different) in [
-            ("maco", "/usr/bin/maco"),
+            ("mars", "/usr/bin/mars"),
             ("validation_policy", "/home/operator/other.json"),
             ("apply_branch", "workbench/other"),
             ("inbox_project_root", r"D:\Other"),
@@ -976,9 +976,9 @@ mod setup_tests {
             )
             .is_err());
         }
-        req.maco = Some("relative/maco".into());
+        req.mars = Some("relative/mars".into());
         assert!(!req.valid());
-        req.maco = None;
+        req.mars = None;
         req.apply_branch = Some("main".into());
         assert!(!req.valid());
         req.apply_branch = None;
@@ -996,8 +996,8 @@ mod setup_tests {
     fn unsupported_and_symlink_installations_give_actionable_selection_errors() {
         for (code, expected, text) in [
             (
-                "installed_maco_required",
-                "installed_maco_required",
+                "installed_mars_required",
+                "installed_mars_required",
                 "/nix/store/",
             ),
             ("symlink_refused", "installed_path_required", "physical"),
@@ -1034,11 +1034,11 @@ mod setup_tests {
         );
     }
 
-    const STORE: &str = "/nix/store/0m52cdh04q0gaihym0h26bmr6c6b7lqm-maco-0.3.0/bin/maco";
+    const STORE: &str = "/nix/store/00000000000000000000000000000000-mars-0.3.0/bin/mars";
     fn candidate(path: &str, physical: &str, symlink: bool) -> serde_json::Value {
         json!({
             "path": path, "physical_path": physical, "is_symlink": symlink, "trusted": true,
-            "version": "maco 0.3.0", "source_revision": "e026d157".to_string() + &"0".repeat(32),
+            "version": "mars 0.3.0", "source_revision": "e026d157".to_string() + &"0".repeat(32),
             "has_supervise": true, "has_machine_global": true, "has_steer": true,
             "has_merge_preview": true, "compatible": true
         })
@@ -1049,8 +1049,8 @@ mod setup_tests {
             "systemd_user_manager": true, "linger": true, "runtime_dir_private": true,
             "tools": {"python3": true, "git": true, "bwrap": true, "systemctl": true,
                       "systemd_run": true, "loginctl": true},
-            "recommended_maco": STORE,
-            "maco_candidates": [candidate(STORE, STORE, false)],
+            "recommended_mars": STORE,
+            "mars_candidates": [candidate(STORE, STORE, false)],
             "machine_global_tmpfs_warning": false, "workbench_prepared": false, "missing": []
         }})
     }
@@ -1082,14 +1082,14 @@ mod setup_tests {
         let result = decode_value(&readiness_value(), Some(0)).unwrap();
         assert!(result.ready && result.tools.bwrap && result.missing.is_empty());
         assert_eq!((result.user.as_str(), result.uid), ("testuser", 1000));
-        assert_eq!(result.recommended_maco.as_deref(), Some(STORE));
+        assert_eq!(result.recommended_mars.as_deref(), Some(STORE));
         assert_eq!(result.route, Some(route()));
         let projected = serde_json::to_value(&result).unwrap();
         assert_eq!(
             projected["route"],
             json!({"kind": "wsl", "distribution": "Chosen Guest"})
         );
-        assert_eq!(projected["maco_candidates"][0]["physical_path"], STORE);
+        assert_eq!(projected["mars_candidates"][0]["physical_path"], STORE);
         // Not ready is still valid evidence when every gap is named.
         let mut value = readiness_value();
         value["result"]["ready"] = false.into();
@@ -1102,17 +1102,17 @@ mod setup_tests {
     }
     #[test]
     fn readiness_symlink_candidates_and_recommendation_must_agree() {
-        let link = "/home/testuser/.local/bin/maco";
+        let link = "/home/testuser/.local/bin/mars";
         let mut value = readiness_value();
         let mut incompatible = candidate(
-            "/usr/local/bin/maco",
-            "/nix/store/old-maco-0.2.0/bin/maco",
+            "/usr/local/bin/mars",
+            "/nix/store/old-mars-0.2.0/bin/mars",
             true,
         );
         incompatible["has_steer"] = false.into();
         incompatible["compatible"] = false.into();
         incompatible["source_revision"] = serde_json::Value::Null;
-        let mut dangling = candidate("/usr/bin/maco", STORE, true);
+        let mut dangling = candidate("/usr/bin/mars", STORE, true);
         for field in ["physical_path", "version", "source_revision"] {
             dangling[field] = serde_json::Value::Null;
         }
@@ -1126,44 +1126,44 @@ mod setup_tests {
         ] {
             dangling[field] = false.into();
         }
-        value["result"]["maco_candidates"] =
+        value["result"]["mars_candidates"] =
             json!([candidate(link, STORE, true), incompatible, dangling]);
         let result = decode_value(&value, Some(0)).unwrap();
-        let first = &result.maco_candidates[0];
+        let first = &result.mars_candidates[0];
         assert!(first.is_symlink && first.compatible);
         assert_eq!(
             (first.path.as_str(), first.physical_path.as_deref()),
             (link, Some(STORE))
         );
-        assert!(result.maco_candidates[2].physical_path.is_none());
+        assert!(result.mars_candidates[2].physical_path.is_none());
         // The recommendation must be the physical path of a compatible candidate.
         for recommended in [
             json!(link),
-            json!("/nix/store/old-maco-0.2.0/bin/maco"),
-            json!("/elsewhere/maco"),
+            json!("/nix/store/old-mars-0.2.0/bin/mars"),
+            json!("/elsewhere/mars"),
             json!(null),
         ] {
             let mut changed = value.clone();
-            changed["result"]["recommended_maco"] = recommended;
+            changed["result"]["recommended_mars"] = recommended;
             assert!(decode_value(&changed, Some(0)).is_err());
         }
-        // No compatible candidate: no recommendation and an explicit maco gap.
+        // No compatible candidate: no recommendation and an explicit mars gap.
         let mut none = value.clone();
-        none["result"]["maco_candidates"] = json!([value["result"]["maco_candidates"][1].clone()]);
-        none["result"]["recommended_maco"] = serde_json::Value::Null;
+        none["result"]["mars_candidates"] = json!([value["result"]["mars_candidates"][1].clone()]);
+        none["result"]["recommended_mars"] = serde_json::Value::Null;
         none["result"]["ready"] = false.into();
         assert!(decode_value(&none, Some(0)).is_err());
-        none["result"]["missing"] = json!(["maco"]);
+        none["result"]["missing"] = json!(["mars"]);
         assert!(decode_value(&none, Some(0))
             .unwrap()
-            .recommended_maco
+            .recommended_mars
             .is_none());
         // A trusted entry needs a physical path; claimed compatibility must match facts.
         let mut inconsistent = value.clone();
-        inconsistent["result"]["maco_candidates"][1]["compatible"] = true.into();
+        inconsistent["result"]["mars_candidates"][1]["compatible"] = true.into();
         assert!(decode_value(&inconsistent, Some(0)).is_err());
         let mut unresolved = value.clone();
-        unresolved["result"]["maco_candidates"][2]["trusted"] = true.into();
+        unresolved["result"]["mars_candidates"][2]["trusted"] = true.into();
         assert!(decode_value(&unresolved, Some(0)).is_err());
     }
     #[test]
@@ -1187,7 +1187,7 @@ mod setup_tests {
             ),
             (
                 "candidate field",
-                Box::new(|v| v["result"]["maco_candidates"][0]["args"] = json!(["--x"])),
+                Box::new(|v| v["result"]["mars_candidates"][0]["args"] = json!(["--x"])),
             ),
             (
                 "missing tool",
@@ -1230,23 +1230,23 @@ mod setup_tests {
             ),
             (
                 "relative path",
-                Box::new(|v| v["result"]["maco_candidates"][0]["path"] = "maco".into()),
+                Box::new(|v| v["result"]["mars_candidates"][0]["path"] = "mars".into()),
             ),
             (
                 "control path",
                 Box::new(|v| {
-                    v["result"]["maco_candidates"][0]["path"] = "/usr/bin/\u{7}maco".into()
+                    v["result"]["mars_candidates"][0]["path"] = "/usr/bin/\u{7}mars".into()
                 }),
             ),
             (
                 "revision",
                 Box::new(|v| {
-                    v["result"]["maco_candidates"][0]["source_revision"] = "E026D157".into()
+                    v["result"]["mars_candidates"][0]["source_revision"] = "E026D157".into()
                 }),
             ),
             (
                 "version text",
-                Box::new(|v| v["result"]["maco_candidates"][0]["version"] = "x".repeat(129).into()),
+                Box::new(|v| v["result"]["mars_candidates"][0]["version"] = "x".repeat(129).into()),
             ),
             (
                 "bool type",
@@ -1266,16 +1266,16 @@ mod setup_tests {
     fn readiness_rejects_oversized_candidate_or_missing_lists() {
         let mut value = readiness_value();
         let many: Vec<_> = (0..MAX_CANDIDATES)
-            .map(|i| candidate(&format!("/nix/store/{i}-maco-0.3.0/bin/maco"), STORE, false))
+            .map(|i| candidate(&format!("/nix/store/{i}-mars-0.3.0/bin/mars"), STORE, false))
             .collect();
-        value["result"]["maco_candidates"] = many.clone().into();
+        value["result"]["mars_candidates"] = many.clone().into();
         assert_eq!(
-            decode_value(&value, Some(0)).unwrap().maco_candidates.len(),
+            decode_value(&value, Some(0)).unwrap().mars_candidates.len(),
             MAX_CANDIDATES
         );
         let mut oversized = many;
         oversized.push(candidate(STORE, STORE, false));
-        value["result"]["maco_candidates"] = oversized.into();
+        value["result"]["mars_candidates"] = oversized.into();
         assert!(decode_value(&value, Some(0)).is_err());
         let mut value = readiness_value();
         value["result"]["ready"] = false.into();
@@ -1352,7 +1352,7 @@ mod setup_tests {
             "drvfs_permissions": {"mounts": [{"mount_id": 1, "metadata": false, "uid": null,
                 "gid": null, "umask": null, "fmask": null, "dmask": null}],
                 "modes": [{"path": "/mnt/project", "mode": 511, "error": null}]},
-            "repo_state_location": {"path": "/mnt/project/.git/maco", "exists": true,
+            "repo_state_location": {"path": "/mnt/project/.git/maco/state", "exists": true,
                 "mount": mount, "error": null, "selection": "repository_local",
                 "external_state_path": null, "authoritative_on_drvfs": true},
             "root_budget": {"budget_bytes": 5368709120u64, "used_bytes": 6000000000u64,

@@ -177,14 +177,11 @@ pub(crate) fn bind_resume(
     let reader = match ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, run_id) {
         Ok(reader) => reader,
         Err(error) => {
-            let marker = repo
-                .join(RunArtifactFamily::Supervise.run_root())
-                .join(run_id.as_str())
-                .join(ARTIFACT);
-            let marker_present = match std::fs::symlink_metadata(&marker) {
-                Ok(_) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error).context("cannot inspect runtime binding marker"),
+            let marker_present = match super::resolve_supervisor_run(&repo, run_id)? {
+                Some(run) if run.direct_child_exists("runtime_executables")? => run
+                    .open_direct_child_directory("runtime_executables")?
+                    .direct_child_exists("binding.json")?,
+                _ => false,
             };
             if marker_present || !supplied_additional.is_empty() {
                 bail!("cannot resume explicit runtime bindings from an unfinalized or unauthenticated run: {error:#}");
@@ -809,6 +806,8 @@ mod tests {
         )?;
         archive_current(&mut writer, &repo, &run)?;
         drop(writer);
+        assert!(bind_resume(&repo, &run, SupervisorRuntime::Codex, None, &[]).is_err());
+        std::fs::rename(repo.join(".mars"), repo.join(".maco"))?;
         assert!(bind_resume(&repo, &run, SupervisorRuntime::Codex, None, &[]).is_err());
         Ok(())
     }

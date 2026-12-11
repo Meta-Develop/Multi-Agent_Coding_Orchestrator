@@ -31,6 +31,8 @@ Thumbs.db
 .agents/temp/
 .agents/storage/
 .agents/research/local/
+.mars/
+# Retained private state from pre-rename installations.
 .maco/
 
 # --- Local secrets and captures (never tracked) ---

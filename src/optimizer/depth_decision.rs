@@ -24,7 +24,7 @@ use super::evaluation_fn::{EvaluatedPolicy, EvaluationFunction, EvaluationOutcom
 use super::ids::PolicyId;
 
 /// Schema tag for serialized depth decision records.
-pub const DEPTH_DECISION_SCHEMA: &str = "maco.depth_decision.v1";
+pub const DEPTH_DECISION_SCHEMA: &str = "mars.depth_decision.v1";
 
 /// Emergency backstop that mirrors `MAX_SUPERVISOR_DEPTH` in src/supervise.rs.
 pub const ABSOLUTE_DEPTH_CAP: u8 = 32;
@@ -733,7 +733,7 @@ mod tests {
         )
         .expect("decision succeeds");
         let value = serde_json::to_value(&record).expect("serializes");
-        assert_eq!(value["schema"], "maco.depth_decision.v1");
+        assert_eq!(value["schema"], "mars.depth_decision.v1");
         assert_eq!(value["decision"]["kind"], "selected");
         let round_tripped: DepthDecisionRecord =
             serde_json::from_value(value).expect("deserializes");

@@ -1842,7 +1842,7 @@ fn verify_agent_worktrees_after_repo_validation(
 fn internal_repo_validation_failure(name: &str, message: &str) -> ValidationRunSummary {
     ValidationRunSummary {
         name: Some(name.to_string()),
-        command: "maco internal combined-candidate gate".to_string(),
+        command: "mars internal combined-candidate gate".to_string(),
         working_directory: None,
         timeout_seconds: None,
         status: AgentRunStatus::Failed,
@@ -2316,7 +2316,7 @@ fn prepare_run_checkpoint_writer(
     let name = checkpoint_file_name(run_id);
     let slot = root.reserve(OsStr::new(&name)).with_context(|| {
         format!(
-            "checkpoint '{}' already exists or cannot be reserved for a fresh run; use `maco orchestrate resume --checkpoint {}` for an existing run",
+            "checkpoint '{}' already exists or cannot be reserved for a fresh run; use `mars orchestrate resume --checkpoint {}` for an existing run",
             run_id.as_str(),
             root.path().join(&name).display()
         )

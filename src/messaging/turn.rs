@@ -21,6 +21,7 @@ use crate::{
 
 pub const TURN_PROTOCOL_STATE_VERSION: u32 = 1;
 
+// MACO and MARS use the same v1 turn store and must serialize access with one lock.
 const TURN_PROTOCOL_LOCK_FILE: &str = ".maco-turn-protocol.lock";
 const TURN_STATE_CHECKSUM_DOMAIN: &[u8] = b"MACO\0turn-protocol-state\0v1\0";
 const HARD_MAX_PARTICIPANTS: usize = 4_096;
@@ -1967,11 +1968,63 @@ mod tests {
             Err(TurnProtocolError::CorruptState { .. })
         ));
 
-        let reserved = temp.path().join(TURN_PROTOCOL_LOCK_FILE);
+        let reserved = temp.path().join(".maco-turn-protocol.lock");
         assert!(matches!(
             TurnProtocolStore::create(reserved, definition),
             Err(TurnProtocolError::InvalidStorePath { .. })
         ));
+    }
+
+    #[test]
+    fn legacy_lock_blocks_v1_store_access_until_released() {
+        let temp = TempDir::new().expect("temp");
+        let root_path = temp
+            .path()
+            .canonicalize()
+            .expect("canonical store directory");
+        let path = root_path.join("turn-state.json");
+        let definition = definition(TurnPolicy::RoundRobin, 2);
+
+        // SafeRoot currently refuses store opens on platforms without no-follow directory handles.
+        if cfg!(not(unix)) {
+            assert!(matches!(
+                TurnProtocolStore::open(root_path.join(".maco-turn-protocol.lock"), &definition),
+                Err(TurnProtocolError::InvalidStorePath { .. })
+            ));
+            assert!(matches!(
+                TurnProtocolStore::open(&path, &definition),
+                Err(TurnProtocolError::Persistence {
+                    operation: "binding state directory",
+                    ..
+                })
+            ));
+            return;
+        }
+
+        let store = TurnProtocolStore::create(&path, definition.clone()).expect("create v1 store");
+        let production_lock = acquire_lock(&store.root).expect("acquire production lock");
+        let production_path = production_lock.path().to_path_buf();
+        drop(production_lock);
+
+        let legacy_holder =
+            KernelStateLock::acquire_direct(&store.root, ".maco-turn-protocol.lock")
+                .expect("hold literal legacy lock");
+        let production_name = production_path
+            .file_name()
+            .expect("production lock filename");
+        let busy = KernelStateLock::acquire_direct_with_timeout(
+            &store.root,
+            production_name,
+            std::time::Duration::ZERO,
+        )
+        .expect_err("legacy holder must block the production lock");
+        assert!(busy
+            .to_string()
+            .starts_with("timed out after 0 seconds waiting for kernel state lock "));
+
+        drop(legacy_holder);
+        let reopened = TurnProtocolStore::open(&path, &definition).expect("open after release");
+        assert_eq!(reopened.state(), store.state());
     }
 
     #[test]

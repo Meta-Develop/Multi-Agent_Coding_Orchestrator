@@ -3,6 +3,7 @@
 //! namespaces and the registration key are equally private.
 
 use super::*;
+use crate::machine_global::REPOSITORY_STATE_REGISTRY_BASENAME;
 use crate::process_runner::StrictOfflineWorkspaceProfile;
 
 #[derive(Debug)]
@@ -64,7 +65,7 @@ impl DirectoryPin {
         // instead of masking that parent or creating the missing registry.
         cfg!(target_os = "linux")
             && matches!(self, Self::Absent { child, .. }
-                if child == Path::new(".maco-repository-state-registrations-v1"))
+                if child == Path::new(REPOSITORY_STATE_REGISTRY_BASENAME))
     }
 }
 
@@ -92,11 +93,11 @@ impl ConfinementStateBinding {
         let context = RepositoryStateContext::open_existing(repo, selection.as_ref())?;
         // Preserve the legacy review boundary's same-device child checks.
         if common.direct_child_exists("maco")? {
-            let maco = common.bind_existing_managed_direct_child_directory("maco")?;
-            let maco = SafeRoot::open_existing(maco.path())?;
-            if maco.direct_child_exists("state")? {
-                maco.bind_existing_managed_direct_child_directory("state")?
-                    .verify(&maco)?;
+            let mars = common.bind_existing_managed_direct_child_directory("maco")?;
+            let mars = SafeRoot::open_existing(mars.path())?;
+            if mars.direct_child_exists("state")? {
+                mars.bind_existing_managed_direct_child_directory("state")?
+                    .verify(&mars)?;
             }
         }
         let mut hidden = vec![

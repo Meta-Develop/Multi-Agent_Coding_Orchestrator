@@ -37,12 +37,12 @@ PROBE = load()
 UID = 1000
 HOME = "/home/testuser"
 REVISION = "e026d157" + "0" * 32
-MACO_STORE = "/nix/store/" + "a" * 32 + "-maco-0.3.0"
-MACO = MACO_STORE + "/bin/maco"
-OLD_STORE = "/nix/store/" + "b" * 32 + "-maco-0.2.0"
-OLD = OLD_STORE + "/bin/maco"
+MARS_STORE = "/nix/store/" + "a" * 32 + "-mars-0.3.0"
+MARS = MARS_STORE + "/bin/mars"
+OLD_STORE = "/nix/store/" + "b" * 32 + "-mars-0.2.0"
+OLD = OLD_STORE + "/bin/mars"
 USER_ENV = "/nix/store/" + "c" * 32 + "-user-environment"
-MAIN_HELP = """Usage: maco <COMMAND>
+MAIN_HELP = """Usage: mars <COMMAND>
 
 Commands:
   supervise       Run supervised work
@@ -74,18 +74,18 @@ class FakeHost(object):
         self.directory("/nix/store", mode=0o1775)
         self.directory("/run/user/1000", mode=0o700, uid=UID)
         self.directory(HOME, uid=UID)
-        for path in (".config", ".config/maco", ".local", ".local/bin", ".local/share",
-                     ".local/share/maco", ".local/share/maco/workbench"):
+        for path in (".config", ".config/mars", ".local", ".local/bin", ".local/share",
+                     ".local/share/mars", ".local/share/mars/workbench"):
             self.directory(posixpath.join(HOME, path), uid=UID, mode=0o700)
         self.file("/etc/wsl.conf", b"[boot]\nsystemd = true  # enabled by setup\n", mode=0o644)
         self.file("/usr/bin/python3.12", mode=0o755)
         self.link("/usr/bin/python3", "python3.12")
         for name in ("git", "bwrap", "systemctl", "systemd-run", "loginctl"):
             self.file("/usr/bin/" + name, mode=0o755)
-        self.install_maco(MACO_STORE, "maco 0.3.0", REVISION)
+        self.install_mars(MARS_STORE, "mars 0.3.0", REVISION)
         self.directory(USER_ENV, mode=0o555)
         self.directory(USER_ENV + "/bin", mode=0o555)
-        self.link(USER_ENV + "/bin/maco", MACO)
+        self.link(USER_ENV + "/bin/mars", MARS)
         self.link("/nix/var/nix/profiles/default", USER_ENV)
         self.link(HOME + "/.nix-profile", "/nix/var/nix/profiles/default", uid=UID)
         self.outputs[("/usr/bin/systemctl", "--user", "show", "--property=Version")] = (0, "Version=255.4\n")
@@ -105,10 +105,10 @@ class FakeHost(object):
     def link(self, path, target, uid=0):
         self.node(path, stat.S_IFLNK | 0o777, uid, target=target)
 
-    def install_maco(self, store, version, revision, help_text=MAIN_HELP, mode=0o555, uid=0):
+    def install_mars(self, store, version, revision, help_text=MAIN_HELP, mode=0o555, uid=0):
         self.directory(store, mode=0o555)
         self.directory(store + "/bin", mode=0o555)
-        physical = store + "/bin/maco"
+        physical = store + "/bin/mars"
         self.file(physical, mode=mode, uid=uid)
         self.outputs[(physical, "--version")] = (
             0, "%s\npackage_version=%s\nsource_revision=%s\nsource_state=clean\n"
@@ -213,7 +213,7 @@ class ReadyTests(unittest.TestCase):
                     valid + ' ' * PROBE.MAX_OUTPUT, '[]', 'null', 'false', '1'):
             with self.subTest(raw=repr(raw)[:80]):
                 host = FakeHost()
-                host.outputs[(MACO, 'doctor', '--json', '--repo', HOME)] = (0, raw)
+                host.outputs[(MARS, 'doctor', '--json', '--repo', HOME)] = (0, raw)
                 result = PROBE.probe(host)
                 self.assertTrue(result['ready'])
                 self.assertIsNone(result['storage'])
@@ -221,7 +221,7 @@ class ReadyTests(unittest.TestCase):
 
     def test_v1_cannot_supply_v2_storage_evidence(self):
         host = FakeHost()
-        host.outputs[(MACO, 'doctor', '--json', '--repo', HOME)] = (0, json.dumps({
+        host.outputs[(MARS, 'doctor', '--json', '--repo', HOME)] = (0, json.dumps({
             'schema_version': 1, 'checks': [],
             'storage': {'has_failures': False, 'checks': [], 'observations': {}}}))
         self.assertIsNone(PROBE.probe(host)['storage'])
@@ -243,10 +243,10 @@ class ReadyTests(unittest.TestCase):
 
     def test_json_recursion_failure_is_caught_at_stdin_and_doctor_boundaries(self):
         host, stdout = FakeHost(), io.StringIO()
-        host.outputs[(MACO, 'doctor', '--json', '--repo', HOME)] = (0, '{}')
+        host.outputs[(MARS, 'doctor', '--json', '--repo', HOME)] = (0, '{}')
         with mock.patch.object(PROBE.json, 'loads', side_effect=RecursionError) as loads:
             code = PROBE.main(host, stdout, stdin=io.BytesIO(b'{}'))
-            self.assertEqual(PROBE.inspect_doctor(host, MACO, {}, HOME), {
+            self.assertEqual(PROBE.inspect_doctor(host, MARS, {}, HOME), {
                 'storage': None, 'doctor_checks': None})
             self.assertEqual(loads.call_count, 2)
         self.assertEqual(code, 1)
@@ -267,7 +267,7 @@ class ReadyTests(unittest.TestCase):
             "observations": {"wsl_detected": True, "root_budget": {"budget_bytes": 5368709120,
                 "used_bytes": 6000000000, "total_bytes": None, "available_bytes": None,
                 "exceeds_budget": True, "error": None}}}
-        host.outputs[(MACO, "doctor", "--json", "--repo", "/project space")] = (
+        host.outputs[(MARS, "doctor", "--json", "--repo", "/project space")] = (
             1, json.dumps({"schema_version": 2, "storage": storage, "checks": []}))
         with mock.patch.object(os, 'chmod', side_effect=AssertionError('mutation')), \
                 mock.patch.object(os, 'mkdir', side_effect=AssertionError('mutation')):
@@ -290,13 +290,13 @@ class ReadyTests(unittest.TestCase):
                        (1, 'older binary has no doctor'),
                        (0, '{"schema_version":2,"storage":{}}'), None):
             host = FakeHost()
-            host.outputs[(MACO, 'doctor', '--json', '--repo', HOME)] = output
+            host.outputs[(MARS, 'doctor', '--json', '--repo', HOME)] = output
             result = PROBE.probe(host)
             self.assertTrue(result['ready'])
             self.assertIsNone(result['storage'])
             self.assertEqual(result['live_execution']['status'], 'unknown')
 
-    def test_ready_host_emits_one_strict_json_line_and_recommends_physical_maco(self):
+    def test_ready_host_emits_one_strict_json_line_and_recommends_physical_mars(self):
         host = FakeHost()
         code, raw, envelope = run(host)
         self.assertEqual(code, 0)
@@ -307,7 +307,7 @@ class ReadyTests(unittest.TestCase):
         result = envelope["result"]
         self.assertEqual(set(result), {
             "ready", "user", "uid", "wsl_conf_systemd", "systemd_user_manager", "linger",
-            "runtime_dir_private", "tools", "recommended_maco", "maco_candidates",
+            "runtime_dir_private", "tools", "recommended_mars", "mars_candidates",
             "machine_global_tmpfs_warning", "workbench_prepared", "missing",
             "storage", "storage_repo", "doctor_checks", "live_execution"})
         self.assertTrue(result["ready"])
@@ -316,28 +316,28 @@ class ReadyTests(unittest.TestCase):
         self.assertTrue(all(result["tools"].values()))
         self.assertEqual(set(result["tools"]),
                          {"python3", "git", "bwrap", "systemctl", "systemd_run", "loginctl"})
-        self.assertEqual(result["recommended_maco"], MACO)
+        self.assertEqual(result["recommended_mars"], MARS)
         self.assertFalse(result["machine_global_tmpfs_warning"])
         self.assertFalse(result["workbench_prepared"])
 
     def test_symlinked_profiles_resolve_to_one_physical_store_executable_inspected_once(self):
         host = FakeHost()
         result = PROBE.probe(host)
-        by_path = {c["path"]: c for c in result["maco_candidates"]}
-        self.assertEqual(set(by_path), {HOME + "/.nix-profile/bin/maco",
-                                        "/nix/var/nix/profiles/default/bin/maco", MACO})
-        profile = by_path[HOME + "/.nix-profile/bin/maco"]
-        self.assertTrue(profile["is_symlink"])  # user-environment/bin/maco is itself a link
-        self.assertEqual(profile["physical_path"], MACO)
-        self.assertFalse(by_path[MACO]["is_symlink"])
+        by_path = {c["path"]: c for c in result["mars_candidates"]}
+        self.assertEqual(set(by_path), {HOME + "/.nix-profile/bin/mars",
+                                        "/nix/var/nix/profiles/default/bin/mars", MARS})
+        profile = by_path[HOME + "/.nix-profile/bin/mars"]
+        self.assertTrue(profile["is_symlink"])  # user-environment/bin/mars is itself a link
+        self.assertEqual(profile["physical_path"], MARS)
+        self.assertFalse(by_path[MARS]["is_symlink"])
         for candidate in by_path.values():
             self.assertTrue(candidate["compatible"])
             self.assertTrue(candidate["trusted"])
-            self.assertEqual(candidate["version"], "maco 0.3.0")
+            self.assertEqual(candidate["version"], "mars 0.3.0")
             self.assertEqual(candidate["source_revision"], REVISION)
             self.assertTrue(candidate["has_steer"] and candidate["has_merge_preview"])
         # Identity/help probes and doctor run once for the selected physical file.
-        self.assertEqual(sorted(c[0][1:] for c in host.executed(MACO)),
+        self.assertEqual(sorted(c[0][1:] for c in host.executed(MARS)),
                          sorted([("--version",), ("--help",), ("supervise", "run", "--help"),
                                  ("merge", "apply", "--help"), ("doctor", "--json", "--repo", HOME)]))
         for argv, env, timeout in host.calls:
@@ -348,34 +348,34 @@ class ReadyTests(unittest.TestCase):
 
     def test_final_symlink_is_reported_and_resolved(self):
         host = FakeHost()
-        host.link(HOME + "/.local/bin/maco", "../../.nix-profile/bin/maco", uid=UID)
-        candidate = PROBE.probe(host)["maco_candidates"][0]
-        self.assertEqual(candidate["path"], HOME + "/.local/bin/maco")
+        host.link(HOME + "/.local/bin/mars", "../../.nix-profile/bin/mars", uid=UID)
+        candidate = PROBE.probe(host)["mars_candidates"][0]
+        self.assertEqual(candidate["path"], HOME + "/.local/bin/mars")
         self.assertTrue(candidate["is_symlink"])
-        self.assertEqual(candidate["physical_path"], MACO)
+        self.assertEqual(candidate["physical_path"], MARS)
         self.assertTrue(candidate["compatible"])
 
     def test_prepared_entry_is_reported_without_changing_readiness(self):
         host = FakeHost()
-        host.file(HOME + "/.local/share/maco/workbench/prepared.json", b"{}", mode=0o600, uid=UID)
+        host.file(HOME + "/.local/share/mars/workbench/prepared.json", b"{}", mode=0o600, uid=UID)
         result = PROBE.probe(host)
         self.assertTrue(result["workbench_prepared"] and result["ready"])
 
     def test_prepared_entry_with_group_or_world_access_is_ignored(self):
         host = FakeHost()
-        host.file(HOME + "/.local/share/maco/workbench/prepared.json", b"{}", mode=0o644, uid=UID)
+        host.file(HOME + "/.local/share/mars/workbench/prepared.json", b"{}", mode=0o644, uid=UID)
         result = PROBE.probe(host)
         self.assertFalse(result["workbench_prepared"])
         self.assertTrue(result["ready"])
 
     def test_highest_compatible_version_is_recommended(self):
         host = FakeHost()
-        host.install_maco(OLD_STORE, "maco 0.2.0", "f" * 40)
-        host.link(HOME + "/.local/bin/maco", OLD, uid=UID)
+        host.install_mars(OLD_STORE, "mars 0.2.0", "f" * 40)
+        host.link(HOME + "/.local/bin/mars", OLD, uid=UID)
         result = PROBE.probe(host)
-        self.assertEqual(result["maco_candidates"][0]["physical_path"], OLD)
-        self.assertTrue(result["maco_candidates"][0]["compatible"])
-        self.assertEqual(result["recommended_maco"], MACO)
+        self.assertEqual(result["mars_candidates"][0]["physical_path"], OLD)
+        self.assertTrue(result["mars_candidates"][0]["compatible"])
+        self.assertEqual(result["recommended_mars"], MARS)
 
 
 class NotReadyTests(unittest.TestCase):
@@ -396,7 +396,7 @@ class NotReadyTests(unittest.TestCase):
         self.assertFalse(result["ready"])
         self.assertFalse(result["tools"]["bwrap"])
         self.assertEqual(result["missing"], ["bwrap"])
-        self.assertEqual(result["recommended_maco"], MACO)
+        self.assertEqual(result["recommended_mars"], MARS)
 
     def test_root_private_tool_blocks_readiness(self):
         host = FakeHost()
@@ -465,13 +465,13 @@ class NotReadyTests(unittest.TestCase):
                     self.assertIn(name, result["missing"])
                     self.assertEqual(host.executed(physical), [])
 
-    def test_no_compatible_maco_is_missing(self):
+    def test_no_compatible_mars_is_missing(self):
         host = FakeHost()
-        host.outputs[(MACO, "--help")] = (0, MAIN_HELP.replace("  steer ", "  other "))
+        host.outputs[(MARS, "--help")] = (0, MAIN_HELP.replace("  steer ", "  other "))
         result = PROBE.probe(host)
-        self.assertIsNone(result["recommended_maco"])
-        self.assertEqual(result["missing"], ["maco"])
-        candidate = result["maco_candidates"][-1]
+        self.assertIsNone(result["recommended_mars"])
+        self.assertEqual(result["missing"], ["mars"])
+        candidate = result["mars_candidates"][-1]
         self.assertTrue(candidate["trusted"] and candidate["has_supervise"])
         self.assertFalse(candidate["has_steer"] or candidate["compatible"])
 
@@ -481,14 +481,14 @@ class NotReadyTests(unittest.TestCase):
             if path.startswith(("/nix/store/", "/nix/var/nix/profiles/default", HOME + "/.nix-profile")):
                 del host.nodes[path]
         result = PROBE.probe(host)
-        self.assertEqual(result["maco_candidates"], [])
-        self.assertIsNone(result["recommended_maco"])
-        self.assertIn("maco", result["missing"])
+        self.assertEqual(result["mars_candidates"], [])
+        self.assertIsNone(result["recommended_mars"])
+        self.assertIn("mars", result["missing"])
 
     def test_failed_or_timed_out_help_is_incompatible(self):
         host = FakeHost()
-        del host.outputs[(MACO, "supervise", "run", "--help")]
-        candidate = PROBE.probe(host)["maco_candidates"][-1]
+        del host.outputs[(MARS, "supervise", "run", "--help")]
+        candidate = PROBE.probe(host)["mars_candidates"][-1]
         self.assertFalse(candidate["has_supervise"] or candidate["has_machine_global"]
                          or candidate["compatible"])
 
@@ -496,12 +496,12 @@ class NotReadyTests(unittest.TestCase):
 class TrustTests(unittest.TestCase):
     def assert_untrusted(self, host, physical):
         result = PROBE.probe(host)
-        candidate = [c for c in result["maco_candidates"] if c["path"] == MACO][0]
+        candidate = [c for c in result["mars_candidates"] if c["path"] == MARS][0]
         self.assertFalse(candidate["trusted"] or candidate["compatible"])
         self.assertIsNone(candidate["version"])
         self.assertEqual(host.executed(physical), [])
-        self.assertIsNone(result["recommended_maco"])
-        self.assertIn("maco", result["missing"])
+        self.assertIsNone(result["recommended_mars"])
+        self.assertIn("mars", result["missing"])
 
     def test_execute_permission_uses_owner_then_group_then_other(self):
         for uid, gid, mode, allowed in ((UID, 0, 0o701, True),
@@ -510,235 +510,179 @@ class TrustTests(unittest.TestCase):
                                         (0, UID, 0o701, False),
                                         (0, 0, 0o750, False),
                                         (0, 0, 0o701, True)):
-            for path in (MACO, MACO_STORE + "/bin"):
+            for path in (MARS, MARS_STORE + "/bin"):
                 with self.subTest(uid=uid, gid=gid, mode=oct(mode), path=path):
                     host = FakeHost()
-                    if path == MACO:
+                    if path == MARS:
                         host.file(path, mode=mode, uid=uid)
                     else:
                         host.directory(path, mode=mode, uid=uid)
                     host.nodes[path]["gid"] = gid
-                    self.assertEqual(PROBE.trusted_executable(host, MACO, UID), allowed)
+                    self.assertEqual(PROBE.trusted_executable(host, MARS, UID), allowed)
 
     def test_host_access_denial_blocks_file_and_ancestor(self):
-        for denied in (MACO, MACO_STORE + "/bin", "/"):
+        for denied in (MARS, MARS_STORE + "/bin", "/"):
             with self.subTest(denied=denied):
                 host = FakeHost()
                 host.accessible = lambda path, mode: path != denied
-                self.assert_untrusted(host, MACO)
+                self.assert_untrusted(host, MARS)
 
     def test_group_or_world_writable_executable_is_never_run(self):
         for mode in (0o575, 0o557, 0o777):
             host = FakeHost()
-            host.file(MACO, mode=mode)
-            self.assert_untrusted(host, MACO)
+            host.file(MARS, mode=mode)
+            self.assert_untrusted(host, MARS)
 
     def test_setuid_or_setgid_executable_is_never_run(self):
         for mode in (0o104755, 0o102755):
             with self.subTest(mode=oct(mode)):
                 host = FakeHost()
-                host.file(MACO, mode=mode)
-                self.assert_untrusted(host, MACO)
+                host.file(MARS, mode=mode)
+                self.assert_untrusted(host, MARS)
 
     def test_capability_executable_is_never_run(self):
         host = FakeHost()
-        host.xattrs = lambda path: ["security.capability"] if path == MACO else []
-        self.assert_untrusted(host, MACO)
+        host.xattrs = lambda path: ["security.capability"] if path == MARS else []
+        self.assert_untrusted(host, MARS)
 
     def test_foreign_owner_non_executable_hardlinked_or_misnamed_is_never_run(self):
         for change in ({"uid": 1001}, {"mode": 0o444}, {"nlink": 2}):
             host = FakeHost()
-            host.file(MACO, **dict({"mode": 0o555}, **change))
-            self.assert_untrusted(host, MACO)
+            host.file(MARS, **dict({"mode": 0o555}, **change))
+            self.assert_untrusted(host, MARS)
         host = FakeHost()
-        host.file(MACO_STORE + "/bin/maco-real", mode=0o555)
-        host.link(MACO, "maco-real")
-        self.assert_untrusted(host, MACO_STORE + "/bin/maco-real")
+        host.file(MARS_STORE + "/bin/mars-real", mode=0o555)
+        host.link(MARS, "mars-real")
+        self.assert_untrusted(host, MARS_STORE + "/bin/mars-real")
 
     def test_writable_non_sticky_ancestor_is_refused_but_sticky_store_is_trusted(self):
         host = FakeHost()
-        host.directory(MACO_STORE + "/bin", mode=0o777)
-        self.assert_untrusted(host, MACO)
+        host.directory(MARS_STORE + "/bin", mode=0o777)
+        self.assert_untrusted(host, MARS)
         host = FakeHost()
         host.directory("/nix/store", mode=0o775)
-        self.assert_untrusted(host, MACO)
+        self.assert_untrusted(host, MARS)
         host = FakeHost()
         host.directory(HOME + "/.local/bin", mode=0o1777, uid=UID)  # sticky only trusted for root
-        host.file(HOME + "/.local/bin/maco", mode=0o700, uid=UID)
-        candidate = PROBE.probe(host)["maco_candidates"][0]
+        host.file(HOME + "/.local/bin/mars", mode=0o700, uid=UID)
+        candidate = PROBE.probe(host)["mars_candidates"][0]
         self.assertFalse(candidate["trusted"])
-        self.assertEqual(host.executed(HOME + "/.local/bin/maco"), [])
+        self.assertEqual(host.executed(HOME + "/.local/bin/mars"), [])
 
     def test_user_owned_private_install_is_trusted(self):
         host = FakeHost()
-        host.file(HOME + "/.local/bin/maco", mode=0o700, uid=UID)
+        host.file(HOME + "/.local/bin/mars", mode=0o700, uid=UID)
         for args in (("--version",), ("--help",), ("supervise", "run", "--help"), ("merge", "apply", "--help")):
-            host.outputs[(HOME + "/.local/bin/maco",) + args] = host.outputs[(MACO,) + args]
-        candidate = PROBE.probe(host)["maco_candidates"][0]
+            host.outputs[(HOME + "/.local/bin/mars",) + args] = host.outputs[(MARS,) + args]
+        candidate = PROBE.probe(host)["mars_candidates"][0]
         self.assertTrue(candidate["trusted"] and candidate["compatible"])
         self.assertFalse(candidate["is_symlink"])
 
     def test_dangling_looping_and_relative_links_resolve_to_none(self):
         host = FakeHost()
-        host.link(HOME + "/.local/bin/maco", "/opt/missing/maco", uid=UID)
-        self.assertIsNone(PROBE.resolve(host, HOME + "/.local/bin/maco"))
+        host.link(HOME + "/.local/bin/mars", "/opt/missing/mars", uid=UID)
+        self.assertIsNone(PROBE.resolve(host, HOME + "/.local/bin/mars"))
         host.link("/usr/bin/loop-a", "loop-b")
         host.link("/usr/bin/loop-b", "loop-a")
         self.assertIsNone(PROBE.resolve(host, "/usr/bin/loop-a"))
-        self.assertIsNone(PROBE.resolve(host, "relative/maco"))
-        self.assertIsNone(PROBE.resolve(host, "/usr/bin/\nmaco"))
-        candidate = PROBE.probe(host)["maco_candidates"][0]
+        self.assertIsNone(PROBE.resolve(host, "relative/mars"))
+        self.assertIsNone(PROBE.resolve(host, "/usr/bin/\nmars"))
+        candidate = PROBE.probe(host)["mars_candidates"][0]
         self.assertEqual((candidate["path"], candidate["physical_path"], candidate["is_symlink"],
-                          candidate["trusted"]), (HOME + "/.local/bin/maco", None, True, False))
+                          candidate["trusted"]), (HOME + "/.local/bin/mars", None, True, False))
 
     def test_parent_components_resolve_physically(self):
         host = FakeHost()
-        host.link("/usr/bin/tool", "../../nix/store/" + posixpath.basename(MACO_STORE) + "/bin/./maco")
-        self.assertEqual(PROBE.resolve(host, "/usr/bin/tool"), MACO)
+        host.link("/usr/bin/tool", "../../nix/store/" + posixpath.basename(MARS_STORE) + "/bin/./mars")
+        self.assertEqual(PROBE.resolve(host, "/usr/bin/tool"), MARS)
         self.assertEqual(PROBE.resolve(host, "/usr/bin/python3"), "/usr/bin/python3.12")
 
     def test_store_scan_is_bounded_ordered_and_ignores_foreign_names(self):
         host = FakeHost()
         for index in range(40):
-            host.directory("/nix/store/%032d-maco-0.1.%d" % (index, index), mode=0o555)
-        host.directory("/nix/store/" + "d" * 32 + "-maco", mode=0o555)
-        host.directory("/nix/store/" + "e" * 32 + "-not-maco-9.9.9", mode=0o555)
-        host.directory("/nix/store/" + "f" * 32 + "-maco-unified-da96110f0f64", mode=0o555)
+            host.install_mars("/nix/store/%032d-mars-0.1.%d" % (index, index), 'mars 0.1.%d' % index, REVISION)
+        host.directory("/nix/store/" + "d" * 32 + "-mars", mode=0o555)
+        host.directory("/nix/store/" + "e" * 32 + "-not-mars-9.9.9", mode=0o555)
+        host.directory("/nix/store/" + "f" * 32 + "-mars-unified-da96110f0f64", mode=0o555)
         self.assertEqual(PROBE.version_key("unified-da96110f0f64"), ())
-        self.assertEqual(PROBE.version_key("maco 0.3.0"), (0, 3, 0))
+        self.assertEqual(PROBE.version_key("mars 0.3.0"), (0, 3, 0))
         paths = PROBE.store_candidates(host)
         self.assertEqual(len(paths), PROBE.MAX_STORE_CANDIDATES)
-        self.assertEqual(paths[:2], [MACO, "/nix/store/%032d-maco-0.1.39/bin/maco" % 39])
-        self.assertTrue(all("-maco-" in p and "not-maco" not in p for p in paths))
-
-    def test_mars_store_binary_is_preferred_and_trusted_with_legacy_present(self):
-        host = FakeHost()
-        mars = MACO_STORE + '/bin/mars'
-        host.file(mars, mode=0o555)
-        host.link(USER_ENV + '/bin/mars', mars)
-        for argv, output in list(host.outputs.items()):
-            if argv[0] == MACO:
-                host.outputs[(mars,) + argv[1:]] = output
-        self.assertEqual(PROBE.store_candidates(host), [mars, MACO])
-        result = PROBE.probe(host)
-        self.assertEqual(result['recommended_maco'], mars)
-        candidate = next(c for c in result['maco_candidates'] if c['path'] == mars)
-        self.assertTrue(candidate['trusted'] and candidate['compatible'])
+        self.assertEqual(paths[:2], [MARS, "/nix/store/%032d-mars-0.1.39/bin/mars" % 39])
+        self.assertTrue(all("-mars-" in p and "not-mars" not in p for p in paths))
 
     def test_store_derivation_files_and_non_directories_do_not_consume_candidate_cap(self):
-        for binary in ('mars', 'maco'):
-            with self.subTest(binary=binary):
-                host = FakeHost()
-                del host.nodes[USER_ENV + '/bin/maco']
-                valid = MACO_STORE + '/bin/' + binary
-                if binary == 'mars':
-                    host.nodes[valid] = host.nodes.pop(MACO)
-                    for argv, output in list(host.outputs.items()):
-                        if argv[0] == MACO:
-                            host.outputs[(valid,) + argv[1:]] = output
-                for index in range(40):
-                    host.file('/nix/store/%032d-mars-9.%d.drv' % (index, index), mode=0o644)
-                    host.file('/nix/store/%032d-maco-9.%d' % (index, index), mode=0o644)
-                self.assertEqual(PROBE.store_candidates(host), [valid])
-                self.assertEqual(PROBE.probe(host)['recommended_maco'], valid)
-
-    def test_store_legacy_binary_survives_unusable_mars_sibling(self):
-        for failure in ('non-executable', 'untrusted', 'loop', 'incompatible'):
-            with self.subTest(failure=failure):
-                host = FakeHost()
-                del host.nodes[USER_ENV + '/bin/maco']
-                mars = MACO_STORE + '/bin/mars'
-                host.file(mars, mode=0o644 if failure == 'non-executable' else
-                          0o777 if failure == 'untrusted' else 0o555)
-                if failure == 'loop':
-                    host.link(mars, 'mars')
-                if failure == 'incompatible':
-                    host.outputs[(mars, '--version')] = (0, 'mars 9.0.0')
-                    host.outputs[(mars, '--help')] = (0, 'incompatible commands')
-                self.assertEqual(PROBE.store_candidates(host), [mars, MACO])
-                result = PROBE.probe(host)
-                self.assertEqual(result['recommended_maco'], MACO)
-                primary = next(c for c in result['maco_candidates'] if c['path'] == mars)
-                self.assertFalse(primary['compatible'])
-                if failure != 'incompatible':
-                    self.assertEqual(host.executed(mars), [])
-
-    def test_store_candidate_cap_counts_both_sibling_binaries(self):
         host = FakeHost()
-        for index in range(20):
-            package = '/nix/store/%032d-mars-1.%d' % (index, index)
-            host.install_maco(package, 'maco 1.%d' % index, REVISION)
-            host.file(package + '/bin/mars', mode=0o555)
-        paths = PROBE.store_candidates(host)
-        self.assertEqual(len(paths), 32)
-        self.assertEqual(paths[:2], ['/nix/store/%032d-mars-1.19/bin/%s' % (19, binary)
-                                    for binary in ('mars', 'maco')])
-        self.assertLessEqual(len(PROBE.candidate_paths(host, HOME)), 42)
+        del host.nodes[USER_ENV + '/bin/mars']
+        for index in range(40):
+            host.file('/nix/store/%032d-mars-9.%d.drv' % (index, index), mode=0o644)
+            host.file('/nix/store/%032d-mars-9.%d' % (index, index), mode=0o644)
+        self.assertEqual(PROBE.store_candidates(host), [MARS])
+        self.assertEqual(PROBE.probe(host)['recommended_mars'], MARS)
 
-    def test_fixed_mars_candidates_precede_all_legacy_paths(self):
+    def test_fixed_mars_candidates_precede_store(self):
         paths = PROBE.candidate_paths(FakeHost(), HOME)
         primary = [HOME + '/.local/bin/mars', HOME + '/.nix-profile/bin/mars',
                    '/usr/local/bin/mars', '/usr/bin/mars',
                    '/nix/var/nix/profiles/default/bin/mars']
         self.assertEqual(paths[:5], primary)
-        self.assertEqual(paths[5:10], [p.replace('/mars', '/maco') for p in primary])
-        self.assertLessEqual(len(paths), 64)
+        self.assertEqual(paths[5:], [MARS])
 
-    def test_store_scan_finds_mars_only_package_compatibility_binary(self):
+    def test_store_scan_finds_mars_package(self):
         host = FakeHost()
         host.nodes = {path: node for path, node in host.nodes.items()
-                      if not path.startswith(MACO_STORE)}
+                      if not path.startswith(MARS_STORE)}
         mars_store = "/nix/store/" + "d" * 32 + "-mars-0.4.0"
-        host.install_maco(mars_store, "maco 0.4.0", REVISION)
-        self.assertEqual(PROBE.store_candidates(host), [mars_store + "/bin/maco"])
-        self.assertEqual(PROBE.probe(host)["recommended_maco"], mars_store + "/bin/maco")
+        host.install_mars(mars_store, "mars 0.4.0", REVISION)
+        self.assertEqual(PROBE.store_candidates(host), [mars_store + "/bin/mars"])
+        self.assertEqual(PROBE.probe(host)["recommended_mars"], mars_store + "/bin/mars")
 
-    def test_store_scan_sorts_mixed_package_names_by_numeric_version_then_name(self):
+    def test_store_scan_sorts_package_names_by_numeric_version_then_name(self):
         host = FakeHost()
-        names = ["d" * 32 + "-mars-0.9.0", "e" * 32 + "-maco-0.10.0",
+        names = ["d" * 32 + "-mars-0.9.0", "e" * 32 + "-mars-0.10.0",
                  "f" * 32 + "-mars-0.10.0", "9" * 32 + "-mars-unified-da96110f0f64"]
         for name in names:
-            host.directory("/nix/store/" + name, mode=0o555)
-        expected = [names[2], names[1], names[0], posixpath.basename(MACO_STORE), names[3]]
+            host.install_mars("/nix/store/" + name, "mars 0.3.0", REVISION)
+        expected = [names[2], names[1], names[0], posixpath.basename(MARS_STORE), names[3]]
         self.assertEqual(PROBE.store_candidates(host),
-                         ["/nix/store/" + name + "/bin/maco" for name in expected])
+                         ["/nix/store/" + name + "/bin/mars" for name in expected])
 
 
 class TmpfsTests(unittest.TestCase):
     def config(self, host, state_root, mode=0o600, uid=UID, nlink=1):
-        host.file(HOME + "/.config/maco/machine-global.json",
+        host.file(HOME + "/.config/mars/machine-global.json",
                   json.dumps({"version": 1, "state_root": state_root, "roots": []}).encode(),
                   mode=mode, uid=uid, nlink=nlink)
 
     def test_run_user_state_root_warns(self):
         host = FakeHost()
-        self.config(host, "/run/user/1000/maco/state")
+        self.config(host, "/run/user/1000/mars/state")
         result = PROBE.probe(host)
         self.assertTrue(result["machine_global_tmpfs_warning"])
         self.assertTrue(result["ready"])
 
     def test_owned_single_link_readable_config_with_0644_warns(self):
         host = FakeHost()
-        self.config(host, "/run/user/1000/maco-state", mode=0o644)
+        self.config(host, "/run/user/1000/mars-state", mode=0o644)
         self.assertTrue(PROBE.probe(host)["machine_global_tmpfs_warning"])
 
     def test_tmpfs_mount_warns_and_disk_does_not(self):
         host = FakeHost()
-        host.mount_table.append(("/var/tmp/maco state", "tmpfs"))
-        self.config(host, "/var/tmp/maco state/root")
+        host.mount_table.append(("/var/tmp/mars state", "tmpfs"))
+        self.config(host, "/var/tmp/mars state/root")
         self.assertTrue(PROBE.probe(host)["machine_global_tmpfs_warning"])
-        self.config(host, HOME + "/.local/state/maco")
+        self.config(host, HOME + "/.local/state/mars")
         self.assertFalse(PROBE.probe(host)["machine_global_tmpfs_warning"])
 
     def test_untrusted_config_is_ignored(self):
         for change in ({"mode": 0o664}, {"uid": 1001}, {"nlink": 2}, {"mode": 0o244}):
             with self.subTest(change=change):
                 host = FakeHost()
-                self.config(host, "/run/user/1000/maco-state", **change)
+                self.config(host, "/run/user/1000/mars-state", **change)
                 self.assertFalse(PROBE.probe(host)["machine_global_tmpfs_warning"])
         host = FakeHost()
-        self.config(host, "/run/user/1000/maco-state")
-        path = HOME + "/.config/maco/machine-global.json"
+        self.config(host, "/run/user/1000/mars-state")
+        path = HOME + "/.config/mars/machine-global.json"
         host.file(path + ".target", host.read(path), mode=0o600, uid=UID)
         host.link(path, "machine-global.json.target", uid=UID)
         self.assertFalse(PROBE.probe(host)["machine_global_tmpfs_warning"])
@@ -748,13 +692,13 @@ class TmpfsTests(unittest.TestCase):
                        {"mode": 0o600, "uid": UID}):
             with self.subTest(change=change):
                 host = FakeHost()
-                self.config(host, "/run/user/1000/maco-state", mode=0o644)
-                host.directory(HOME + "/.config/maco", **change)
+                self.config(host, "/run/user/1000/mars-state", mode=0o644)
+                host.directory(HOME + "/.config/mars", **change)
                 self.assertFalse(PROBE.probe(host)["machine_global_tmpfs_warning"])
 
     def test_malformed_config_is_ignored(self):
         host = FakeHost()
-        host.file(HOME + "/.config/maco/machine-global.json", b"{not json", mode=0o600, uid=UID)
+        host.file(HOME + "/.config/mars/machine-global.json", b"{not json", mode=0o600, uid=UID)
         self.assertFalse(PROBE.probe(host)["machine_global_tmpfs_warning"])
         self.config(host, "relative/state")
         self.assertFalse(PROBE.probe(host)["machine_global_tmpfs_warning"])
@@ -762,10 +706,10 @@ class TmpfsTests(unittest.TestCase):
     def test_mountinfo_parsing_unescapes_and_picks_longest_prefix(self):
         text = ("22 1 8:1 / / rw - ext4 /dev/sdc rw\n"
                 "40 22 0:5 / /run/user/1000 rw shared:9 - tmpfs tmpfs rw\n"
-                "41 22 0:6 / /var/tmp/maco\\040state rw - tmpfs tmpfs rw\n"
+                "41 22 0:6 / /var/tmp/mars\\040state rw - tmpfs tmpfs rw\n"
                 "garbage\n")
         mounts = PROBE.parse_mountinfo(text)
-        self.assertIn(("/var/tmp/maco state", "tmpfs"), mounts)
+        self.assertIn(("/var/tmp/mars state", "tmpfs"), mounts)
         self.assertEqual(PROBE.filesystem_type(mounts, "/run/user/1000/x"), "tmpfs")
         self.assertEqual(PROBE.filesystem_type(mounts, "/run/user/10000"), "ext4")
         self.assertEqual(PROBE.filesystem_type(mounts, "/home/testuser"), "ext4")
@@ -835,25 +779,25 @@ class HostXattrTests(unittest.TestCase):
     def test_lists_attributes_without_following_symlinks(self):
         with mock.patch.object(PROBE.os, "listxattr", create=True,
                                return_value=("user.note", "security.capability")) as listing:
-            self.assertEqual(PROBE.Host().xattrs(MACO), ["user.note", "security.capability"])
-            listing.assert_called_once_with(MACO, follow_symlinks=False)
+            self.assertEqual(PROBE.Host().xattrs(MARS), ["user.note", "security.capability"])
+            listing.assert_called_once_with(MARS, follow_symlinks=False)
 
     def test_missing_listxattr_returns_empty_list(self):
         with mock.patch.object(PROBE, "os", types.SimpleNamespace()):
-            self.assertEqual(PROBE.Host().xattrs(MACO), [])
+            self.assertEqual(PROBE.Host().xattrs(MARS), [])
 
     def test_unsupported_xattrs_return_empty_list(self):
         for code in {PROBE.errno.ENOTSUP, PROBE.errno.EOPNOTSUPP, PROBE.errno.ENOSYS}:
             with self.subTest(errno=code):
                 with mock.patch.object(PROBE.os, "listxattr", create=True,
                                        side_effect=OSError(code, "unsupported")):
-                    self.assertEqual(PROBE.Host().xattrs(MACO), [])
+                    self.assertEqual(PROBE.Host().xattrs(MARS), [])
 
     def test_other_xattr_errors_are_not_ignored(self):
         with mock.patch.object(PROBE.os, "listxattr", create=True,
                                side_effect=OSError(PROBE.errno.EACCES, "denied")):
             with self.assertRaises(OSError):
-                PROBE.Host().xattrs(MACO)
+                PROBE.Host().xattrs(MARS)
 
 
 @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "getuid") and os.getuid() != 0,
@@ -875,16 +819,16 @@ class RealHostTests(unittest.TestCase):
     def test_real_symlinks_resolve_and_trust_checks_use_lstat(self):
         bin_dir = self.base / "bin"
         bin_dir.mkdir(mode=0o700)
-        maco = self.script("bin/maco", "print('maco 9.9.9')")
-        (self.base / "link").symlink_to("bin/maco")
+        mars = self.script("bin/mars", "print('mars 9.9.9')")
+        (self.base / "link").symlink_to("bin/mars")
         physical = PROBE.resolve(self.host, str(self.base / "link"))
-        self.assertEqual(physical, str(maco))
+        self.assertEqual(physical, str(mars))
         self.assertTrue(stat.S_ISLNK(self.host.lstat(str(self.base / "link")).st_mode))
         own = (0, os.getuid())
         # Disposable ancestors such as /tmp are sticky world-writable root dirs.
         self.assertEqual(PROBE.trusted_executable(self.host, physical, os.getuid(), own),
                          PROBE.trusted_directories(self.host, physical, os.getuid()))
-        maco.chmod(0o770)
+        mars.chmod(0o770)
         self.assertFalse(PROBE.trusted_executable(self.host, physical, os.getuid(), own))
 
     def test_bounded_runner_scrubs_environment_and_enforces_limits(self):

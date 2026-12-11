@@ -324,7 +324,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     let tree_id = index.write_tree()?;
                     let tree = repo.find_tree(tree_id)?;
                     let signature = git2::Signature::new(
-                        "maco lifecycle",
+                        "mars lifecycle",
                         "lifecycle@invalid",
                         &git2::Time::new(0, 0),
                     )?;

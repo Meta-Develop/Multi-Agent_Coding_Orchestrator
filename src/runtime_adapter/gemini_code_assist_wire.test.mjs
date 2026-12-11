@@ -450,7 +450,7 @@ test("exact source fingerprint is required and unknown client shapes cannot inst
   const unit = createCodeAssistWireUnit({ parent: { admit: async () => true, record: async () => true } });
   assert.throws(() => attachCodeAssist0412({}, unit, Buffer.from("wrong bundle")), /source_binding/);
   // Only public text is read; the CLI/module is NEVER imported or executed.
-  const sourcePath = process.env.MACO_CODE_ASSIST_PUBLIC_SOURCE;
+  const sourcePath = process.env.MARS_CODE_ASSIST_PUBLIC_SOURCE;
   assert.ok(sourcePath, "Verification must supply the pinned public source path (no skipped binding test)");
   const bytes = await readFile(sourcePath);
   assert.equal(createHash("sha256").update(bytes).digest("hex"), CODE_ASSIST_SOURCE.sha256);

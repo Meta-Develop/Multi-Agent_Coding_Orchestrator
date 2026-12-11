@@ -54,7 +54,7 @@ impl Fixture {
         let root = temp.path().join("remote");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let helper = PathBuf::from(env!("CARGO_BIN_EXE_maco"));
+        let helper = PathBuf::from(env!("CARGO_BIN_EXE_mars"));
         let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
             "host_id":"offline", "endpoint":"offline.invalid", "user":"runner", "port":2222,
             "helper":helper, "root":root,
@@ -919,7 +919,7 @@ fn review_absent_delegation_is_actionable_and_retryable() {
     if skip_without_host_ownership("review_absent_delegation_is_actionable_and_retryable") {
         return;
     }
-    if std::env::var_os("MACO_I717L_DELEGATION_PROBE").is_none() {
+    if std::env::var_os("MARS_I717L_DELEGATION_PROBE").is_none() {
         let status = std::process::Command::new("systemd-run")
             .args(["--user", "--scope", "--quiet", "-p", "Delegate=no"])
             .arg(std::env::current_exe().unwrap())
@@ -929,7 +929,7 @@ fn review_absent_delegation_is_actionable_and_retryable() {
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env("MACO_I717L_DELEGATION_PROBE", "1")
+            .env("MARS_I717L_DELEGATION_PROBE", "1")
             .status()
             .unwrap();
         assert!(

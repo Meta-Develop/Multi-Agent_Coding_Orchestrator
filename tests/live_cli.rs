@@ -713,10 +713,10 @@ fn claim_path(repo: &Path, claim_id: &str) -> PathBuf {
 }
 
 fn run_success_json(args: &[&str]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -724,9 +724,9 @@ fn run_success_json(args: &[&str]) -> Result<Value> {
 }
 
 fn run_failure_output(args: &[&str]) -> Result<std::process::Output> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if output.status.success() {
-        anyhow::bail!("maco command succeeded unexpectedly");
+        anyhow::bail!("mars command succeeded unexpectedly");
     }
     Ok(output)
 }

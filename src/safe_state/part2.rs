@@ -323,10 +323,60 @@ fn component_checksum(name: &OsStr) -> String {
 
 #[cfg(unix)]
 fn deletion_quarantine_name(name: &OsStr, identity: &FileIdentity) -> OsString {
+    deletion_quarantine_name_with_prefix(DELETION_QUARANTINE_V2_PREFIX, name, identity)
+}
+
+#[cfg(unix)]
+fn is_legacy_named_deletion_source(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let canonical_hex = |text: &str, width| {
+        text.len() == width
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let fingerprint = if let Some(rest) = name.strip_prefix(".maco-quarantine-v1-") {
+        let Some((id, fingerprint)) = rest.split_once('-') else {
+            return false;
+        };
+        if !canonical_hex(id, 16) {
+            return false;
+        }
+        fingerprint
+    } else if let Some(fingerprint) = name
+        .strip_prefix(".maco-remove-worktree-")
+        .or_else(|| name.strip_prefix(".maco-remove-metadata-"))
+    {
+        fingerprint
+    } else {
+        return false;
+    };
+    fingerprint
+        .strip_prefix("maco-v1-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(hash, bytes)| canonical_hex(hash, 32) && is_canonical_decimal_u64(bytes))
+}
+
+#[cfg(target_os = "linux")]
+fn deletion_quarantine_coordinates(name: &OsStr, identity: &FileIdentity) -> [OsString; 2] {
+    [
+        deletion_quarantine_name(name, identity),
+        deletion_quarantine_name_with_prefix(LEGACY_DELETION_QUARANTINE_V2_PREFIX, name, identity),
+    ]
+}
+
+#[cfg(unix)]
+fn deletion_quarantine_name_with_prefix(
+    prefix: &str,
+    name: &OsStr,
+    identity: &FileIdentity,
+) -> OsString {
     let source = base64url_encode(name.as_bytes());
     let tag = deletion_quarantine_tag(name, identity);
     OsString::from(format!(
-        "{DELETION_QUARANTINE_V2_PREFIX}{source}-{tag}-{:016x}-{:016x}",
+        "{prefix}{source}-{tag}-{:016x}-{:016x}",
         identity.device, identity.file
     ))
 }
@@ -456,6 +506,7 @@ fn scavenge_private_random_directories_linux(
     let mut identities = BTreeMap::new();
     let mut proofs = Vec::new();
     let mut preparations = Vec::new();
+    let mut deletion_coordinates = BTreeMap::<OsString, BTreeSet<OsString>>::new();
 
     for name in &names {
         ensure_before_deadline(Some(deadline), "during private residue root scan")?;
@@ -472,17 +523,27 @@ fn scavenge_private_random_directories_linux(
             if !is_canonical_random_temp_name(random_name_seed, source) {
                 bail!("private residue cleanup proof has a noncanonical source");
             }
-            let container = deletion_quarantine_name(source, &proof.sentinel.expected);
-            if empty_container_proof_name(&container, &proof.sentinel) != *name {
-                bail!("private residue cleanup proof namespace mismatch");
+            let container = deletion_quarantine_coordinates(source, &proof.sentinel.expected)
+                .into_iter()
+                .find(|container| empty_container_proof_name(container, &proof.sentinel) == *name)
+                .context("private residue cleanup proof namespace mismatch")?;
+            if root.direct_child_exists(source)? {
+                bail!("private residue cleanup proof has an occupied source");
             }
+            deletion_coordinates
+                .entry(source.to_owned())
+                .or_default()
+                .insert(container);
             proofs.push(name.clone());
             continue;
         }
         if let Some(proof) = inspect_preparation_proof_with_entries(root, name, &names)? {
             let source = OsStr::from_bytes(&proof.source);
+            let container = OsStr::from_bytes(&proof.container);
             if !is_canonical_random_temp_name(random_name_seed, source)
-                || deletion_quarantine_name(source, &proof.expected).as_bytes() != proof.container
+                || !deletion_quarantine_coordinates(source, &proof.expected)
+                    .iter()
+                    .any(|coordinate| coordinate.as_os_str() == container)
             {
                 bail!("private residue preparation proof namespace mismatch");
             }
@@ -494,6 +555,10 @@ fn scavenge_private_random_directories_linux(
                 &source_stat,
                 &proof.expected,
             )?;
+            deletion_coordinates
+                .entry(source.to_owned())
+                .or_default()
+                .insert(container.to_owned());
             preparations.push((name.clone(), proof));
             continue;
         }
@@ -515,6 +580,10 @@ fn scavenge_private_random_directories_linux(
                     root.path().join(name).display()
                 );
             }
+            deletion_coordinates
+                .entry(encoded.source.clone())
+                .or_default()
+                .insert(name.clone());
             if encoded.identity != identity {
                 let preparation = preparation_proof_name(name);
                 if root.direct_child_exists(&preparation)? {
@@ -561,6 +630,24 @@ fn scavenge_private_random_directories_linux(
 
     if !saw_lock {
         bail!("private residue root is missing its held stable lock file");
+    }
+    if deletion_coordinates.values().any(|names| names.len() > 1) {
+        bail!("private residue has conflicting deletion coordinates");
+    }
+    for residue in residues
+        .iter()
+        .filter(|residue| !residue.already_quarantined)
+    {
+        if let Some(coordinate) = deletion_coordinates
+            .get(&residue.name)
+            .and_then(|names| names.first())
+        {
+            if !deletion_quarantine_coordinates(&residue.name, &residue.identity)
+                .contains(coordinate)
+            {
+                bail!("private residue deletion coordinate does not match its live source");
+            }
+        }
     }
     // A verified empty prepared wrapper and its still-live source represent
     // one residue. Permit only one such in-flight pair in the recovery headroom.
@@ -693,7 +780,11 @@ fn scavenge_private_random_directories_linux(
         let cleanup_name = if residue.already_quarantined {
             residue.name
         } else {
-            let cleanup_name = deletion_quarantine_name(&residue.name, &residue.identity);
+            let cleanup_name = deletion_coordinates
+                .get(&residue.name)
+                .and_then(|names| names.first())
+                .cloned()
+                .unwrap_or_else(|| deletion_quarantine_name(&residue.name, &residue.identity));
             quarantine_direct_child_directory_linux(
                 root,
                 &residue.name,
@@ -832,15 +923,23 @@ fn canonical_decimal_u64(bytes: &[u8]) -> bool {
 #[cfg(target_os = "linux")]
 fn deletion_quarantine_binding(name: &OsStr) -> Result<Option<DeletionQuarantineBinding>> {
     let bytes = name.as_bytes();
-    let prefix = DELETION_QUARANTINE_PREFIX.as_bytes();
-    if !bytes.starts_with(prefix) {
+    let Some((prefix, body)) = [
+        DELETION_QUARANTINE_V2_PREFIX,
+        LEGACY_DELETION_QUARANTINE_V2_PREFIX,
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        bytes
+            .strip_prefix(prefix.as_bytes())
+            .map(|body| (prefix, body))
+    }) else {
+        if bytes.starts_with(DELETION_QUARANTINE_PREFIX.as_bytes())
+            || bytes.starts_with(LEGACY_DELETION_QUARANTINE_PREFIX.as_bytes())
+        {
+            bail!("private residue deletion quarantine version is unsupported");
+        }
         return Ok(None);
-    }
-    let v2_prefix = DELETION_QUARANTINE_V2_PREFIX.as_bytes();
-    if !bytes.starts_with(v2_prefix) {
-        bail!("private residue deletion quarantine version is unsupported");
-    }
-    let body = &bytes[v2_prefix.len()..];
+    };
     if body.len() < 2 + 32 + 1 + 16 + 1 + 16 {
         bail!("private residue deletion quarantine name is malformed");
     }
@@ -876,8 +975,7 @@ fn deletion_quarantine_binding(name: &OsStr) -> Result<Option<DeletionQuarantine
     let device = parse_fixed_lower_hex_u64(&body[device_separator + 1..inode_separator])?;
     let file = parse_fixed_lower_hex_u64(&body[inode_separator + 1..])?;
     let identity = FileIdentity { device, file };
-    let expected = deletion_quarantine_name(&source, &identity);
-    if expected.as_bytes() != bytes {
+    if deletion_quarantine_name_with_prefix(prefix, &source, &identity).as_bytes() != bytes {
         bail!("private residue deletion quarantine authentication tag does not match");
     }
     Ok(Some(DeletionQuarantineBinding { source, identity }))
@@ -1029,10 +1127,7 @@ fn audit_private_residue_tree(
 
 #[cfg(target_os = "linux")]
 fn entry_quarantine_identity(name: &OsStr) -> Result<Option<FileIdentity>> {
-    let Some(suffix) = name
-        .as_bytes()
-        .strip_prefix(ENTRY_QUARANTINE_PREFIX.as_bytes())
-    else {
+    let Some(suffix) = entry_quarantine_suffix(name) else {
         return Ok(None);
     };
     let fields: Vec<_> = suffix.split(|byte| *byte == b'-').collect();
@@ -1054,6 +1149,14 @@ fn entry_quarantine_identity(name: &OsStr) -> Result<Option<FileIdentity>> {
         device: parse_fixed_lower_hex_u64(fields[4])?,
         file: parse_fixed_lower_hex_u64(fields[5])?,
     }))
+}
+
+#[cfg(target_os = "linux")]
+fn entry_quarantine_suffix(name: &OsStr) -> Option<&[u8]> {
+    let bytes = name.as_bytes();
+    bytes
+        .strip_prefix(ENTRY_QUARANTINE_PREFIX.as_bytes())
+        .or_else(|| bytes.strip_prefix(LEGACY_ENTRY_QUARANTINE_PREFIX.as_bytes()))
 }
 
 #[cfg(target_os = "linux")]
@@ -1080,11 +1183,31 @@ fn entry_quarantine_name(name: &OsStr, identity: &FileIdentity) -> OsString {
 
 #[cfg(target_os = "linux")]
 fn temp_quarantine_name(file_name: &OsStr, source: &OsStr, identity: &FileIdentity) -> OsString {
+    temp_quarantine_name_with_prefix(TEMP_QUARANTINE_V2_PREFIX, file_name, source, identity)
+}
+
+#[cfg(target_os = "linux")]
+fn temp_quarantine_coordinates(
+    file_name: &OsStr,
+    source: &OsStr,
+    identity: &FileIdentity,
+) -> [OsString; 2] {
+    [TEMP_QUARANTINE_V2_PREFIX, LEGACY_TEMP_QUARANTINE_V2_PREFIX]
+        .map(|prefix| temp_quarantine_name_with_prefix(prefix, file_name, source, identity))
+}
+
+#[cfg(target_os = "linux")]
+fn temp_quarantine_name_with_prefix(
+    prefix: &str,
+    file_name: &OsStr,
+    source: &OsStr,
+    identity: &FileIdentity,
+) -> OsString {
     let encoded_target = base64url_encode(file_name.as_bytes());
     let source_checksum = component_checksum_tag(source);
     let binding = temp_quarantine_binding_tag(file_name, &source_checksum, identity);
     OsString::from(format!(
-        "{TEMP_QUARANTINE_V2_PREFIX}{encoded_target}-{source_checksum}-{binding}-{:016x}-{:016x}",
+        "{prefix}{encoded_target}-{source_checksum}-{binding}-{:016x}-{:016x}",
         identity.device, identity.file
     ))
 }
@@ -1161,11 +1284,15 @@ struct TempQuarantineBinding {
 #[cfg(unix)]
 fn canonical_temp_quarantine_binding(name: &OsStr) -> Result<Option<TempQuarantineBinding>> {
     let bytes = name.as_bytes();
-    if !bytes.starts_with(TEMP_QUARANTINE_PREFIX.as_bytes()) {
+    if ![TEMP_QUARANTINE_PREFIX, LEGACY_TEMP_QUARANTINE_PREFIX]
+        .iter()
+        .any(|prefix| bytes.starts_with(prefix.as_bytes()))
+    {
         return Ok(None);
     }
     let body = bytes
         .strip_prefix(TEMP_QUARANTINE_V2_PREFIX.as_bytes())
+        .or_else(|| bytes.strip_prefix(LEGACY_TEMP_QUARANTINE_V2_PREFIX.as_bytes()))
         .context("state temp quarantine version is unsupported")?;
     let inode_separator = body
         .len()
@@ -1290,6 +1417,11 @@ fn quarantine_direct_child_directory_linux(
         }
         (Some(stat), None) => {
             validate_private_quarantine_directory(root, child_name, &stat, expected)?;
+            if root.direct_child_exists(preparation_proof_name(quarantine_name))? {
+                let slot = prepare_container(root, quarantine_name, child_name, expected)?;
+                move_into_container(root, child_name, &slot, expected, true)?;
+                return Ok(expected.clone());
+            }
             if let Err(error) = rename_noreplace_at(root, child_name, quarantine_name) {
                 if !is_rename_noreplace_unsupported(&error) {
                     return Err(error);
@@ -1547,23 +1679,30 @@ fn remove_quarantined_direct_child_tree_linux(
                     remove_empty_container(root, quarantine_name, old)?;
                     return Ok(true);
                 }
-                match rename_noreplace_at(root, quarantine_name, &cleanup_name) {
-                    Ok(()) => {
-                        sync_directory(root)?;
-                    }
-                    Err(error) if is_rename_noreplace_unsupported(&error) => {
-                        let new =
-                            prepare_container(root, &cleanup_name, quarantine_name, expected)?;
-                        move_into_container(
-                            &old.root,
-                            OsStr::new(PAYLOAD_ENTRY_NAME),
-                            &new,
-                            expected,
-                            true,
-                        )?;
-                        remove_empty_container(root, quarantine_name, old)?;
-                    }
-                    Err(error) => return Err(error),
+                // Finish an existing preparation even if no-replace rename is now available.
+                let use_container =
+                    if root.direct_child_exists(preparation_proof_name(&cleanup_name))? {
+                        true
+                    } else {
+                        match rename_noreplace_at(root, quarantine_name, &cleanup_name) {
+                            Ok(()) => {
+                                sync_directory(root)?;
+                                false
+                            }
+                            Err(error) if is_rename_noreplace_unsupported(&error) => true,
+                            Err(error) => return Err(error),
+                        }
+                    };
+                if use_container {
+                    let new = prepare_container(root, &cleanup_name, quarantine_name, expected)?;
+                    move_into_container(
+                        &old.root,
+                        OsStr::new(PAYLOAD_ENTRY_NAME),
+                        &new,
+                        expected,
+                        true,
+                    )?;
+                    remove_empty_container(root, quarantine_name, old)?;
                 }
             } else {
                 let new = open_container(root, &cleanup_name, Some(quarantine_name), expected)?;
@@ -1614,24 +1753,12 @@ pub(crate) fn remove_direct_child_tree_with_max_depth(
             max_depth,
         )?;
     }
-    if let Some(expected) = missing_deletion_identity(root, child_name)? {
-        let quarantine = deletion_quarantine_name(child_name, &expected);
-        if let Some(stat) = fstatat_optional_no_follow(parent_fd, &c_string(&quarantine)?)? {
-            if identity_from_stat(&stat) == expected {
-                inspect_private_quarantine_directory_read_only(
-                    root,
-                    &quarantine,
-                    &stat,
-                    &expected,
-                )?;
-            } else {
-                open_container(root, &quarantine, Some(child_name), &expected)?;
-            }
-        }
-        remove_direct_child_tree_unix_with_max_depth(
+    if let Some((quarantine, expected)) = missing_deletion_coordinate(root, child_name)? {
+        resume_direct_child_tree_deletion(
             root,
             child_name,
-            Some(&expected),
+            &quarantine,
+            &expected,
             policy,
             max_depth,
         )?;
@@ -1660,47 +1787,81 @@ fn remove_direct_child_tree_unix_with_max_depth(
     policy: TreeLinkPolicy,
     max_depth: usize,
 ) -> Result<()> {
-    let expected = match expected {
-        Some(expected) => expected.clone(),
-        None => {
-            let name = c_string(child_name)?;
-            if let Some(stat) = fstatat_optional_no_follow(root.directory.as_raw_fd(), &name)? {
-                identity_from_stat(&stat)
-            } else {
-                missing_deletion_identity(root, child_name)?
-                    .context("missing source has no bound deletion recovery evidence")?
-            }
-        }
-    };
-    let quarantine_name = deletion_quarantine_name(child_name, &expected);
     let source = c_string(child_name)?;
-    let source_exists = fstatat_optional_no_follow(root.directory.as_raw_fd(), &source)?.is_some();
-    if !source_exists
-        && fstatat_optional_no_follow(root.directory.as_raw_fd(), &c_string(&quarantine_name)?)?
-            .is_none()
-        && finish_orphaned_direct_deletion(root, child_name, &quarantine_name, &expected)?
-    {
+    let Some(stat) = fstatat_optional_no_follow(root.directory.as_raw_fd(), &source)? else {
+        let (quarantine, identity) = missing_deletion_coordinate(root, child_name)?
+            .context("missing source has no bound deletion recovery evidence")?;
+        if expected.is_some_and(|expected| *expected != identity) {
+            bail!("missing-source deletion evidence has a different identity");
+        }
+        return resume_direct_child_tree_deletion(
+            root,
+            child_name,
+            &quarantine,
+            &identity,
+            policy,
+            max_depth,
+        );
+    };
+    let identity = identity_from_stat(&stat);
+    let expected = expected.unwrap_or(&identity);
+    let [current, legacy] = deletion_quarantine_coordinates(child_name, expected);
+    let mut occupied = Vec::new();
+    for coordinate in [&current, &legacy] {
+        if root.direct_child_exists(coordinate)?
+            || root.direct_child_exists(preparation_proof_name(coordinate))?
+        {
+            occupied.push(coordinate);
+        }
+    }
+    if occupied.len() > 1 {
+        bail!("ambiguous direct deletion coordinates");
+    }
+    let quarantine = occupied.first().copied().unwrap_or(&current);
+    quarantine_direct_child_directory_linux(root, child_name, quarantine, expected)?;
+    remove_tree_at_name_linux_with_deadline(root, quarantine, expected, policy, None, max_depth)
+}
+
+#[cfg(target_os = "linux")]
+fn resume_direct_child_tree_deletion(
+    root: &SafeRoot,
+    child_name: &OsStr,
+    quarantine: &OsStr,
+    expected: &FileIdentity,
+    policy: TreeLinkPolicy,
+    max_depth: usize,
+) -> Result<()> {
+    let source = c_string(child_name)?;
+    let parent_fd = root.directory.as_raw_fd();
+    if fstatat_optional_no_follow(parent_fd, &source)?.is_some() {
+        bail!("source name reappeared during directory deletion");
+    }
+    let quarantine_c = c_string(quarantine)?;
+    if let Some(stat) = fstatat_optional_no_follow(parent_fd, &quarantine_c)? {
+        if identity_from_stat(&stat) == *expected {
+            inspect_private_quarantine_directory_read_only(root, quarantine, &stat, expected)?;
+        } else {
+            if root.direct_child_exists(preparation_proof_name(quarantine))? {
+                bail!("quarantine preparation requires its live source");
+            }
+            open_container(root, quarantine, Some(child_name), expected)?;
+        }
+        remove_tree_at_name_linux_with_deadline(
+            root, quarantine, expected, policy, None, max_depth,
+        )?;
+    } else if finish_orphaned_direct_deletion(root, child_name, quarantine, expected)? {
         // Check both coordinates with no-follow ENOENT observations, including
         // after unlinking the exact identity-bound orphan authorization.
-        if fstatat_optional_no_follow(root.directory.as_raw_fd(), &source)?.is_some()
-            || fstatat_optional_no_follow(root.directory.as_raw_fd(), &c_string(&quarantine_name)?)?
-                .is_some()
-        {
+        if fstatat_optional_no_follow(parent_fd, &quarantine_c)?.is_some() {
             bail!("completed deletion coordinate reappeared");
         }
-        return root.sync_directory_fenced();
+    } else {
+        bail!("missing-source deletion evidence disappeared");
     }
-    if source_exists {
-        quarantine_direct_child_directory_linux(root, child_name, &quarantine_name, &expected)?;
+    if fstatat_optional_no_follow(parent_fd, &source)?.is_some() {
+        bail!("source name reappeared during directory deletion");
     }
-    remove_tree_at_name_linux_with_deadline(
-        root,
-        &quarantine_name,
-        &expected,
-        policy,
-        None,
-        max_depth,
-    )
+    root.sync_directory_fenced()
 }
 
 #[cfg(target_os = "linux")]
@@ -2547,10 +2708,7 @@ impl DeletionFrame {
         let mut ordinary = Vec::new();
         for name in self.names.by_ref() {
             ensure_before_deadline(deadline, "before child recovery classification")?;
-            if name
-                .as_bytes()
-                .starts_with(ENTRY_QUARANTINE_PREFIX.as_bytes())
-            {
+            if entry_quarantine_suffix(&name).is_some() {
                 let stat = fstatat_no_follow(fd, &c_string(&name)?)?;
                 if verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?
                     .is_some()

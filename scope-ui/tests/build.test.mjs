@@ -10,7 +10,7 @@ const uiRoot = fileURLToPath(new URL("..", import.meta.url));
 const embedded = fileURLToPath(new URL("../../src/scope/placeholder.html", import.meta.url));
 
 function embeddedFixture(t) {
-  const root = mkdtempSync(join(tmpdir(), "maco-scope-embedded-test-"));
+  const root = mkdtempSync(join(tmpdir(), "mars-scope-embedded-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ui = join(root, "scope-ui");
   cpSync(uiRoot, ui, { recursive: true });
@@ -81,7 +81,7 @@ test("embedded check propagates build subprocess failures", (t) => {
 });
 
 test("built client keeps the live-first HTML contract and adds the new pages", () => {
-  const temp = mkdtempSync(join(tmpdir(), "maco-scope-ui-"));
+  const temp = mkdtempSync(join(tmpdir(), "mars-scope-ui-"));
   const out = join(temp, "index.html");
   try {
     const result = spawnSync(process.execPath, ["scripts/build.mjs", out], {
@@ -91,7 +91,7 @@ test("built client keeps the live-first HTML contract and adds the new pages", (
     assert.equal(result.status, 0, result.stderr || result.stdout);
     const html = readFileSync(out, "utf8");
 
-    assert.match(html, /MACO_SCOPE_LIVE_MULTIPROJECT_UI/);
+    assert.match(html, /MARS_SCOPE_LIVE_MULTIPROJECT_UI/);
     assert.match(
       html,
       /<select id="projectSelect"><option value="" selected>All projects<\/option><\/select>/,
@@ -136,8 +136,8 @@ test("built client keeps the live-first HTML contract and adds the new pages", (
 
     assert.match(html, /id="catalogView"/);
     assert.match(html, /id="objectiveView"/);
-    assert.match(html, /data-maco-scope-ui="client-v1"/);
-    assert.match(html, /MacoScope\.objective/);
+    assert.match(html, /data-mars-scope-ui="client-v1"/);
+    assert.match(html, /MarsScope\.objective/);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

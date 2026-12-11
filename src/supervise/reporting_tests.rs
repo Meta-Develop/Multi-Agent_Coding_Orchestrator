@@ -278,7 +278,7 @@ fn assert_journal_git_index_owner_only_under_group_umask() {
 
 #[test]
 fn worker_journal_child_git_rewrite_keeps_index_owner_only() {
-    const CHILD: &str = "MACO_JOURNAL_INDEX_UMASK_CHILD";
+    const CHILD: &str = "MARS_JOURNAL_INDEX_UMASK_CHILD";
     if std::env::var_os(CHILD).is_some() {
         assert_journal_git_index_owner_only_under_group_umask();
         return;
@@ -715,7 +715,7 @@ fn worker_journal_native_observation_recovers_after_proven_no_launch() {
         let baseline = fs::read(&path).unwrap();
         // Native edit runs exactly once; the only next successful action is its
         // observation, even when the execution tool itself rejects its cwd.
-        fs::write(worktree.join("README.md"), "original\nHello from MACO\n").unwrap();
+        fs::write(worktree.join("README.md"), "original\nHello from MARS\n").unwrap();
         let missing = worktree.join("nonexistent-tool-cwd");
         if tool_startup_failure {
             let error = std::process::Command::new("/bin/sh")
@@ -750,7 +750,7 @@ fn worker_journal_native_observation_recovers_after_proven_no_launch() {
         verify_worker_journal_identity(&fs::metadata(&path).unwrap(), &identity).unwrap();
         assert_eq!(
             fs::read_to_string(worktree.join("README.md")).unwrap(),
-            "original\nHello from MACO\n"
+            "original\nHello from MARS\n"
         );
     }
 }
@@ -812,7 +812,7 @@ fn worker_journal_concurrent_cli_appends_wait_and_preserve_ordered_observations(
             let worktree = &worktree;
             scope.spawn(move || {
                 let args = vec![
-                    "maco".to_string(),
+                    "mars".to_string(),
                     "supervise".into(),
                     "journal-append".into(),
                     "--journal".into(),
@@ -948,7 +948,7 @@ fn worker_journal_failed_command_retains_observed_mutation() {
 fn worker_journal_enosys_launch_failure_has_completed_observation() {
     let _error = Openat2Error::force(libc::ENOSYS).with_statx_enosys();
     let (_temp, worktree, path, identity) = observed_fixture();
-    let record = observed_entry(&worktree, &["/no-such-maco-test-command"]);
+    let record = observed_entry(&worktree, &["/no-such-mars-test-command"]);
     let error = run_worker_execution_journal_command(&path, &identity, &record, false).unwrap_err();
     assert!(error.to_string().contains("failed to launch"));
     assert!(!error.to_string().contains("WorkerJournalPrelaunchRejected"));

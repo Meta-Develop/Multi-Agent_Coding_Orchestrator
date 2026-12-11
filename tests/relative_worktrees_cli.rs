@@ -10,17 +10,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maco");
-const ALTERNATE_BIN: &str = env!("CARGO_BIN_EXE_mars");
-
-#[test]
-fn maco_worktree_create_relative_paths_is_usable() -> Result<()> {
-    support::require_containment!("maco_worktree_create_relative_paths_is_usable");
-    if skip_without_relative_worktrees("maco_worktree_create_relative_paths_is_usable")? {
-        return Ok(());
-    }
-    assert_cli_creates_usable_relative_worktree(BIN)
-}
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn mars_worktree_create_relative_paths_is_usable() -> Result<()> {
@@ -28,7 +18,7 @@ fn mars_worktree_create_relative_paths_is_usable() -> Result<()> {
     if skip_without_relative_worktrees("mars_worktree_create_relative_paths_is_usable")? {
         return Ok(());
     }
-    assert_cli_creates_usable_relative_worktree(ALTERNATE_BIN)
+    assert_cli_creates_usable_relative_worktree()
 }
 
 #[test]
@@ -59,7 +49,7 @@ fn supervise_plan_entrypoint_accepts_relative_linked_worktree() -> Result<()> {
     )
     .context("write supervisor plan")?;
 
-    let plan = run_maco_success_json(&[
+    let plan = run_mars_success_json(&[
         "supervise",
         "plan",
         path_str(&plan_path)?,
@@ -107,30 +97,27 @@ fn relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree() ->
     }
     let fixture = RelativeWorktreeFixture::new()?;
 
-    let primary_status = run_maco_success_json(&[
+    let primary_status = run_mars_success_json(&[
         "sync",
         "status",
         "--repo",
         path_str(&fixture.primary)?,
         "--json",
     ])?;
-    let linked_status = run_binary_success_json(
-        ALTERNATE_BIN,
-        &[
-            "sync",
-            "status",
-            "--repo",
-            path_str(&fixture.linked)?,
-            "--json",
-        ],
-    )?;
+    let linked_status = run_mars_success_json(&[
+        "sync",
+        "status",
+        "--repo",
+        path_str(&fixture.linked)?,
+        "--json",
+    ])?;
     assert_eq!(primary_status, serde_json::json!([]));
     assert_eq!(linked_status, primary_status);
 
     // The issue's literal release command has no active token to release. It
     // must reach claim-state logic and preserve that domain error rather than
     // failing earlier during repository discovery.
-    let absent_release = run_maco(&[
+    let absent_release = run_mars(&[
         "sync",
         "release",
         "1",
@@ -143,7 +130,7 @@ fn relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree() ->
     assert!(absent_release_error.contains("claim token is not active: 1"));
     assert!(!absent_release_error.contains("extensions.relativeworktrees"));
 
-    let claim = run_maco_success_json(&[
+    let claim = run_mars_success_json(&[
         "sync",
         "claim",
         "linked-agent",
@@ -156,22 +143,22 @@ fn relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree() ->
     assert_eq!(claim["agent_id"], "linked-agent");
     assert_eq!(claim["paths"], serde_json::json!(["src/lib.rs"]));
     assert!(fixture.primary.join(".git/maco/state").is_dir());
-    assert!(!fixture.primary.join(".git/worktrees/linked/maco").exists());
-    assert!(!fixture.linked.join(".maco").exists());
+    assert!(!fixture.primary.join(".git/worktrees/linked/mars").exists());
+    assert!(!fixture.linked.join(".mars").exists());
 
     let expected_claims = serde_json::json!([{
         "token": 1,
         "agent_id": "linked-agent",
         "paths": ["src/lib.rs"]
     }]);
-    let primary_claims = run_maco_success_json(&[
+    let primary_claims = run_mars_success_json(&[
         "sync",
         "status",
         "--repo",
         path_str(&fixture.primary)?,
         "--json",
     ])?;
-    let linked_claims = run_maco_success_json(&[
+    let linked_claims = run_mars_success_json(&[
         "sync",
         "status",
         "--repo",
@@ -181,14 +168,14 @@ fn relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree() ->
     assert_eq!(primary_claims, expected_claims);
     assert_eq!(linked_claims, expected_claims);
 
-    let primary_map = run_maco_success_json(&[
+    let primary_map = run_mars_success_json(&[
         "repo",
         "map",
         "--repo",
         path_str(&fixture.primary)?,
         "--json",
     ])?;
-    let linked_map = run_maco_success_json(&[
+    let linked_map = run_mars_success_json(&[
         "repo",
         "map",
         "--repo",
@@ -210,7 +197,7 @@ fn relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree() ->
         "primary-only.txt",
     )?;
 
-    let released = run_maco_success_json(&[
+    let released = run_mars_success_json(&[
         "sync",
         "release",
         "1",
@@ -219,7 +206,7 @@ fn relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree() ->
         "--json",
     ])?;
     assert_eq!(released, expected_claims[0]);
-    let linked_after_release = run_maco_success_json(&[
+    let linked_after_release = run_mars_success_json(&[
         "sync",
         "status",
         "--repo",
@@ -243,16 +230,16 @@ fn relative_worktree_support_does_not_accept_an_unrelated_extension() -> Result<
         "-C",
         path_str(&fixture.primary)?,
         "config",
-        "extensions.macoUnsupported",
+        "extensions.marsUnsupported",
         "true",
     ])?;
 
     let direct_error = SyncStore::open(&fixture.linked)
         .expect_err("direct library open must reject an unrelated repository extension");
     assert!(format!("{direct_error:#}")
-        .contains("unsupported extension name extensions.macounsupported"));
+        .contains("unsupported extension name extensions.marsunsupported"));
 
-    let output = run_maco(&[
+    let output = run_mars(&[
         "sync",
         "status",
         "--repo",
@@ -261,13 +248,13 @@ fn relative_worktree_support_does_not_accept_an_unrelated_extension() -> Result<
     ])?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unsupported extension name extensions.macounsupported"));
+    assert!(stderr.contains("unsupported extension name extensions.marsunsupported"));
     assert!(!stderr.contains("unsupported extension name extensions.relativeworktrees"));
 
     Ok(())
 }
 
-fn assert_cli_creates_usable_relative_worktree(binary: &str) -> Result<()> {
+fn assert_cli_creates_usable_relative_worktree() -> Result<()> {
     let temp = TempDir::new().context("create CLI relative-worktree fixture root")?;
     let primary = temp.path().join("repo");
     let worktree_root = temp.path().join("worktrees");
@@ -306,22 +293,19 @@ fn assert_cli_creates_usable_relative_worktree(binary: &str) -> Result<()> {
     // This accepted path uses a fresh, unregistered legacy-state repository.
     // Selecting external repository state remains subject to ExecutionGate;
     // the relative-path option must not change that fail-closed admission.
-    let record = run_binary_success_json(
-        binary,
-        &[
-            "worktree",
-            "create",
-            "relative-links",
-            "--relative-paths",
-            "--branch",
-            "task/relative-links",
-            "--worktree-root",
-            path_str(&worktree_root)?,
-            "--repo",
-            path_str(&primary)?,
-            "--json",
-        ],
-    )?;
+    let record = run_mars_success_json(&[
+        "worktree",
+        "create",
+        "relative-links",
+        "--relative-paths",
+        "--branch",
+        "task/relative-links",
+        "--worktree-root",
+        path_str(&worktree_root)?,
+        "--repo",
+        path_str(&primary)?,
+        "--json",
+    ])?;
     assert_eq!(record["name"], "relative-links");
     assert_eq!(record["branch"], "task/relative-links");
     assert_eq!(
@@ -354,16 +338,12 @@ fn assert_cli_creates_usable_relative_worktree(binary: &str) -> Result<()> {
         .context("read CLI-created worktree metadata gitdir backlink")?;
     assert_relative_posix_git_target(&metadata_dir, metadata_gitdir.trim(), &linked.join(".git"))?;
 
-    let listed = run_binary_success_json(
-        binary,
-        &["worktree", "list", "--repo", path_str(&primary)?, "--json"],
-    )?;
+    let listed =
+        run_mars_success_json(&["worktree", "list", "--repo", path_str(&primary)?, "--json"])?;
     let records = listed.as_array().context("worktree list is an array")?;
     assert_eq!(records.as_slice(), std::slice::from_ref(&record));
-    let status = run_binary_success_json(
-        binary,
-        &["sync", "status", "--repo", path_str(&linked)?, "--json"],
-    )?;
+    let status =
+        run_mars_success_json(&["sync", "status", "--repo", path_str(&linked)?, "--json"])?;
     assert_eq!(status, serde_json::json!([]));
 
     let git_status = support::fixture_git::fixture_git()
@@ -550,26 +530,22 @@ fn assert_map_is_for_selected_worktree(
     Ok(())
 }
 
-fn run_maco(args: &[&str]) -> Result<Output> {
-    Command::new(BIN).args(args).output().context("run maco")
+fn run_mars(args: &[&str]) -> Result<Output> {
+    Command::new(BIN).args(args).output().context("run mars")
 }
 
-fn run_maco_success_json(args: &[&str]) -> Result<Value> {
-    run_binary_success_json(BIN, args)
-}
-
-fn run_binary_success_json(binary: &str, args: &[&str]) -> Result<Value> {
-    let output = Command::new(binary)
+fn run_mars_success_json(args: &[&str]) -> Result<Value> {
+    let output = Command::new(BIN)
         .args(args)
         .output()
-        .context("run MACO binary")?;
+        .context("run MARS binary")?;
     if !output.status.success() {
         bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    serde_json::from_slice(&output.stdout).context("parse maco JSON")
+    serde_json::from_slice(&output.stdout).context("parse mars JSON")
 }
 
 fn skip_without_relative_worktrees(test_name: &str) -> Result<bool> {

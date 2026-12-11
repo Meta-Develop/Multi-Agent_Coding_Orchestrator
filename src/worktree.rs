@@ -60,20 +60,38 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
-const DEFAULT_BRANCH_PREFIX: &str = "maco";
+const DEFAULT_BRANCH_PREFIX: &str = "mars";
 #[cfg(unix)]
-const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("../assets/maco-worktree-guard.sh");
+const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("../assets/mars-worktree-guard.sh");
 #[cfg(unix)]
-const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] = include_bytes!("../assets/maco-worktree-guard-v3.sh");
+const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] = include_bytes!("../assets/mars-worktree-guard-v3.sh");
+#[cfg(unix)]
+// Exact payload shipped at b1cd7e560975753fc8dcf7e007cf03ffae77c0aa.
+const WORKTREE_GUARD_ASSET_PRIOR_INSTALL: &[u8] =
+    include_bytes!("../assets/worktree-guard-prior-install.sh");
+#[cfg(unix)]
+static WORKTREE_GUARD_ASSET_FOR_PRIOR_STATE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        include_str!("../assets/mars-worktree-guard.sh").replacen(
+            "state_namespace=mars",
+            "state_namespace=maco",
+            1,
+        )
+    });
 #[cfg(unix)]
 const WORKTREE_GUARD_MODE: u32 = 0o755;
-const WORKTREE_GUARD_STATE_DIRECTORY: &str = ".maco-worktree-guard";
+const WORKTREE_GUARD_STATE_DIRECTORY: &str = ".mars-worktree-guard";
+const PRIOR_WORKTREE_GUARD_STATE_DIRECTORY: &str = ".maco-worktree-guard";
 #[cfg(unix)]
-const WORKTREE_GUARD_MARKER: &str = "maco-worktree-guard-v3";
-#[cfg(unix)]
-const WORKTREE_GUARD_PREVIOUS_SUFFIX: &str = ".maco-worktree-guard-previous";
-#[cfg(unix)]
-const WORKTREE_GUARD_STAGED_SUFFIX: &str = ".maco-worktree-guard-installing";
+const WORKTREE_GUARD_STATE_FILES: [&str; 7] = [
+    "common-dir",
+    "git-dir",
+    "marker",
+    "pre-commit-previous",
+    "pre-merge-commit-previous",
+    "pre-push-previous",
+    "pre-push-target",
+];
 #[cfg(unix)]
 const WORKTREE_GUARD_PRE_PUSH_TARGET: &str = "pre-push.human-authorship-previous";
 #[cfg(unix)]
@@ -207,7 +225,7 @@ const WORKTREE_GC_PROC_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 // Individual Git commands obey the main deadline and the per-command cap.
 #[cfg(test)]
 const WORKTREE_STATUS_TIMEOUT: Duration = Duration::from_secs(60);
-const REMOVAL_LOCK_REASON: &str = "MACO removal quarantine; child process must be stopped";
+const REMOVAL_LOCK_REASON: &str = "MARS removal quarantine; child process must be stopped";
 const MANAGED_LOGICAL_ID: &str = "managed-worktrees";
 
 pub const O2_LAUNCH_WORKTREE_MAX_COUNT: usize = 10;
@@ -882,9 +900,9 @@ enum CreationCleanliness<'a> {
 /// A cooperative shared read lease for one verified managed worktree.
 ///
 /// Immutable readers and collectors may hold this value concurrently. A
-/// mutating MACO lifecycle must use [`ManagedWorktreeWriteLease`] instead.
+/// mutating MARS lifecycle must use [`ManagedWorktreeWriteLease`] instead.
 /// Both write and removal leases exclude this lease. These kernel leases
-/// coordinate MACO participants; they are not an OS sandbox against an
+/// coordinate MARS participants; they are not an OS sandbox against an
 /// unrelated, uncooperative process running as the same user.
 #[must_use = "the read lease must be held for the complete immutable access lifetime"]
 #[derive(Debug)]
@@ -912,7 +930,7 @@ pub type ManagedWorktreeExecutionLease = ManagedWorktreeReadLease;
 
 /// A cooperative exclusive write lease for one verified managed worktree.
 ///
-/// MACO parents must hold this value for the complete lifetime of every child
+/// MARS parents must hold this value for the complete lifetime of every child
 /// or local operation that can mutate the worktree. It excludes shared readers,
 /// other writers, and managed removal before a removal intent is persisted.
 #[must_use = "the write lease must be held for the complete mutation lifetime"]
@@ -1073,7 +1091,7 @@ pub struct WorktreeCreateOptions {
 /// Inputs for creating a structurally neutral arbitration worktree.
 ///
 /// The arbiter identity is checked against both normalized source identities,
-/// and the exact base OID is bound to a fresh MACO-owned default branch. The
+/// and the exact base OID is bound to a fresh MARS-owned default branch. The
 /// caller cannot supply or reuse a branch.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -1214,7 +1232,9 @@ struct ManagedWorktreeBinding {
     metadata_gitdir_file_identity: FileIdentity,
     metadata_head_file_identity: FileIdentity,
     branch: String,
-    branch_created_by_maco: bool,
+    // Preserve the field bytes used by the existing checksummed registry.
+    #[serde(rename = "branch_created_by_maco")]
+    branch_created_by_mars: bool,
     base_oid: String,
     created_branch_oid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1337,7 +1357,8 @@ fn managed_operation_phase_label(phase: ManagedWorktreeOperationPhase) -> &'stat
 enum ManagedBranchOwnership {
     Unknown,
     Preexisting,
-    CreatedByMaco,
+    #[serde(rename = "created_by_maco")]
+    CreatedByMars,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -1620,9 +1641,58 @@ struct PrimaryWorktreeGuardLayout {
     common_dir: PathBuf,
     hooks_dir: PathBuf,
     state_dir: PathBuf,
+    format: WorktreeGuardFormat,
     pre_commit: PathBuf,
     pre_merge_commit: PathBuf,
     pre_push: PathBuf,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorktreeGuardFormat {
+    Current,
+    // Retain the installed state and backup names so every dispatcher can be
+    // replaced atomically and interrupted upgrades keep the same hook chain.
+    Prior,
+}
+
+#[cfg(unix)]
+impl WorktreeGuardFormat {
+    fn namespace(self) -> &'static str {
+        match self {
+            Self::Current => WORKTREE_GUARD_STATE_DIRECTORY,
+            Self::Prior => PRIOR_WORKTREE_GUARD_STATE_DIRECTORY,
+        }
+    }
+
+    fn marker(self) -> String {
+        format!("{}-v3", self.namespace().trim_start_matches('.'))
+    }
+
+    fn payload(self) -> &'static [u8] {
+        match self {
+            Self::Current => WORKTREE_GUARD_ASSET,
+            Self::Prior => WORKTREE_GUARD_ASSET_FOR_PRIOR_STATE.as_bytes(),
+        }
+    }
+
+    fn previous(self, target: &Path) -> Result<PathBuf> {
+        self.sibling(target, "-previous")
+    }
+
+    fn staged(self, target: &Path) -> Result<PathBuf> {
+        self.sibling(target, "-installing")
+    }
+
+    fn sibling(self, target: &Path, suffix: &str) -> Result<PathBuf> {
+        let mut name = target
+            .file_name()
+            .context("worktree guard target has no filename")?
+            .to_os_string();
+        name.push(self.namespace());
+        name.push(suffix);
+        Ok(target.with_file_name(name))
+    }
 }
 
 #[cfg(unix)]
@@ -1647,7 +1717,7 @@ pub fn install_primary_worktree_guard(repo_path: impl AsRef<Path>) -> Result<Wor
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 bail!(
-                    "MACO worktree guard state path is not an owned directory: {}",
+                    "MARS worktree guard state path is not an owned directory: {}",
                     layout.state_dir.display()
                 );
             }
@@ -1664,6 +1734,11 @@ pub fn install_primary_worktree_guard(repo_path: impl AsRef<Path>) -> Result<Wor
         Err(error) => return Err(error).context("failed to inspect worktree guard state"),
     }
 
+    // A prior layout is selected only when its state exists. If it vanished,
+    // do not fall through to fresh installation with a different protocol.
+    if layout.format == WorktreeGuardFormat::Prior {
+        bail!("prior worktree guard state disappeared during installation");
+    }
     let pre_push_target = select_pre_push_guard_target(&layout)?;
     preflight_guard_target(&layout.pre_commit)?;
     preflight_guard_target(&layout.pre_merge_commit)?;
@@ -1706,7 +1781,7 @@ pub fn install_primary_worktree_guard(repo_path: impl AsRef<Path>) -> Result<Wor
 
 #[cfg(not(unix))]
 pub fn install_primary_worktree_guard(_repo_path: impl AsRef<Path>) -> Result<WorktreeGuardReport> {
-    bail!("the POSIX MACO worktree guard is unsupported on this platform")
+    bail!("the POSIX MARS worktree guard is unsupported on this platform")
 }
 
 /// Verifies the exact installed hook payload and its primary-repository
@@ -1719,36 +1794,20 @@ pub fn verify_primary_worktree_guard(repo_path: impl AsRef<Path>) -> Result<Work
 
 #[cfg(not(unix))]
 pub fn verify_primary_worktree_guard(_repo_path: impl AsRef<Path>) -> Result<WorktreeGuardReport> {
-    bail!("the POSIX MACO worktree guard is unsupported on this platform")
+    bail!("the POSIX MARS worktree guard is unsupported on this platform")
 }
 
 /// The dispatcher's fixed protocol contains paths and hook hashes, never
 /// authenticated control state. Keep it readable, but only as validated,
 /// read-only Git metadata; no additional payload files may share this carrier.
 pub(crate) fn public_worktree_guard_metadata(common: &Path) -> Result<Option<PathBuf>> {
-    let state = common.join("hooks").join(WORKTREE_GUARD_STATE_DIRECTORY);
-    match fs::symlink_metadata(&state) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("cannot inspect worktree guard metadata"),
-        Ok(_) => {}
-    }
     #[cfg(unix)]
     {
-        let root = SafeRoot::open_existing(&state)?;
-        let expected = [
-            "common-dir",
-            "git-dir",
-            "marker",
-            "pre-commit-previous",
-            "pre-merge-commit-previous",
-            "pre-push-previous",
-            "pre-push-target",
-        ];
-        let mut names = root.direct_child_names_bounded(expected.len() + 1)?;
-        names.sort();
-        if names != expected.map(std::ffi::OsString::from) {
-            bail!("worktree guard metadata contains unexpected payloads");
-        }
+        let hooks = common.join("hooks");
+        let Some(format) = installed_worktree_guard_format(&hooks)? else {
+            return Ok(None);
+        };
+        let root = SafeRoot::open_existing(hooks.join(format.namespace()))?;
         let repository = crate::git_repository::open(common)?;
         let primary = repository
             .workdir()
@@ -1758,7 +1817,18 @@ pub(crate) fn public_worktree_guard_metadata(common: &Path) -> Result<Option<Pat
         Ok(Some(root.path().to_path_buf()))
     }
     #[cfg(not(unix))]
-    bail!("validated worktree guard metadata is unsupported on this platform")
+    {
+        let hooks = common.join("hooks");
+        for name in [
+            WORKTREE_GUARD_STATE_DIRECTORY,
+            PRIOR_WORKTREE_GUARD_STATE_DIRECTORY,
+        ] {
+            if guard_path_exists(&hooks.join(name))? {
+                bail!("validated worktree guard metadata is unsupported on this platform");
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Removes only an exactly verified guard and restores hooks that were
@@ -1770,6 +1840,9 @@ pub fn uninstall_primary_worktree_guard(
     let layout = primary_worktree_guard_layout(repo_path.as_ref())?;
     match fs::symlink_metadata(&layout.state_dir) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
+            if layout.format == WorktreeGuardFormat::Prior {
+                bail!("prior worktree guard state disappeared during uninstall");
+            }
             require_no_orphaned_guard_payload(&layout)?;
             return Ok(worktree_guard_report(
                 &layout,
@@ -1780,7 +1853,7 @@ pub fn uninstall_primary_worktree_guard(
         Err(error) => return Err(error).context("failed to inspect worktree guard state"),
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             bail!(
-                "MACO worktree guard state path is not an owned directory: {}",
+                "MARS worktree guard state path is not an owned directory: {}",
                 layout.state_dir.display()
             )
         }
@@ -1790,9 +1863,9 @@ pub fn uninstall_primary_worktree_guard(
     upgrade_existing_primary_worktree_guard_layout(&layout)?;
     let verified = verify_primary_worktree_guard_layout(&layout)?;
     let pre_push = resolve_installed_pre_push_guard(&layout)?;
-    uninstall_guard_target_with_previous(&pre_push.target, &pre_push.previous)?;
-    uninstall_guard_target(&layout.pre_merge_commit)?;
-    uninstall_guard_target(&layout.pre_commit)?;
+    uninstall_guard_target_with_previous(layout.format, &pre_push.target, &pre_push.previous)?;
+    uninstall_guard_target(layout.format, &layout.pre_merge_commit)?;
+    uninstall_guard_target(layout.format, &layout.pre_commit)?;
     remove_guard_state(&layout)?;
     Ok(worktree_guard_report(
         &layout,
@@ -1805,7 +1878,7 @@ pub fn uninstall_primary_worktree_guard(
 pub fn uninstall_primary_worktree_guard(
     _repo_path: impl AsRef<Path>,
 ) -> Result<WorktreeGuardReport> {
-    bail!("the POSIX MACO worktree guard is unsupported on this platform")
+    bail!("the POSIX MARS worktree guard is unsupported on this platform")
 }
 
 #[cfg(unix)]
@@ -1843,26 +1916,87 @@ fn primary_worktree_guard_layout(repo_path: &Path) -> Result<PrimaryWorktreeGuar
     }
     let hooks_dir = common_dir.join("hooks");
     require_plain_directory(&hooks_dir, "default Git hooks directory")?;
-    Ok(PrimaryWorktreeGuardLayout {
+    let format =
+        installed_worktree_guard_format(&hooks_dir)?.unwrap_or(WorktreeGuardFormat::Current);
+    let layout = PrimaryWorktreeGuardLayout {
         worktree_path,
         git_dir,
         common_dir,
-        state_dir: hooks_dir.join(WORKTREE_GUARD_STATE_DIRECTORY),
+        state_dir: hooks_dir.join(format.namespace()),
+        format,
         pre_commit: hooks_dir.join("pre-commit"),
         pre_merge_commit: hooks_dir.join("pre-merge-commit"),
         pre_push: hooks_dir.join("pre-push"),
         hooks_dir,
-    })
+    };
+    require_no_conflicting_guard_residue(&layout)?;
+    Ok(layout)
+}
+
+#[cfg(unix)]
+fn installed_worktree_guard_format(hooks: &Path) -> Result<Option<WorktreeGuardFormat>> {
+    let current = guard_path_exists(&hooks.join(WORKTREE_GUARD_STATE_DIRECTORY))?;
+    let prior = guard_path_exists(&hooks.join(PRIOR_WORKTREE_GUARD_STATE_DIRECTORY))?;
+    match (current, prior) {
+        (true, true) => bail!("conflicting MARS and prior worktree guard state directories"),
+        (true, false) => Ok(Some(WorktreeGuardFormat::Current)),
+        (false, true) => Ok(Some(WorktreeGuardFormat::Prior)),
+        (false, false) => Ok(None),
+    }
+}
+
+fn guard_path_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("cannot inspect guard path {}", path.display()))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn require_no_conflicting_guard_residue(layout: &PrimaryWorktreeGuardLayout) -> Result<()> {
+    // Both shipped dispatchers require the v5 outer hook. A guard backup or
+    // staged dispatcher at the direct pre-push path has no valid owner here.
+    let nested = layout.hooks_dir.join(WORKTREE_GUARD_PRE_PUSH_TARGET);
+    for format in [WorktreeGuardFormat::Current, WorktreeGuardFormat::Prior] {
+        for target in [
+            &layout.pre_push,
+            &layout.pre_commit,
+            &layout.pre_merge_commit,
+            &nested,
+        ] {
+            if format == layout.format && target != &layout.pre_push {
+                continue;
+            }
+            for path in [format.previous(target)?, format.staged(target)?] {
+                if guard_path_exists(&path)? {
+                    bail!(
+                        "conflicting or orphaned worktree guard residue: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
 fn select_pre_push_guard_target(layout: &PrimaryWorktreeGuardLayout) -> Result<PathBuf> {
     let bytes = read_guard_regular_file(&layout.pre_push)?.with_context(|| {
         format!(
-            "human-authorship dispatcher v5 must be installed before the MACO worktree guard: {}",
+            "human-authorship dispatcher v5 must be installed before the MARS worktree guard: {}",
             layout.pre_push.display()
         )
     })?;
+    if is_worktree_guard_payload(&bytes) {
+        bail!(
+            "worktree guard dispatcher cannot be installed in the direct pre-push path: {}",
+            layout.pre_push.display()
+        );
+    }
     require_exact_human_authorship_dispatcher_v5(&layout.pre_push, &bytes)?;
     Ok(layout.hooks_dir.join(WORKTREE_GUARD_PRE_PUSH_TARGET))
 }
@@ -1892,22 +2026,23 @@ fn require_exact_human_authorship_dispatcher_v5(path: &Path, bytes: &[u8]) -> Re
 
 #[cfg(unix)]
 fn preflight_guard_target(target: &Path) -> Result<()> {
-    let backup = guard_previous_path(target)?;
-    if fs::symlink_metadata(&backup).is_ok() {
+    let format = WorktreeGuardFormat::Current;
+    let backup = format.previous(target)?;
+    if guard_path_exists(&backup)? {
         bail!(
             "worktree guard backup collision; refusing to replace {}",
             backup.display()
         );
     }
-    let staged = guard_staged_path(target)?;
-    if fs::symlink_metadata(&staged).is_ok() {
+    let staged = format.staged(target)?;
+    if guard_path_exists(&staged)? {
         bail!(
             "worktree guard staged-file collision; refusing to replace {}",
             staged.display()
         );
     }
     if let Some(bytes) = read_guard_regular_file(target)? {
-        if bytes == WORKTREE_GUARD_ASSET || bytes == WORKTREE_GUARD_ASSET_V3_LEGACY {
+        if is_worktree_guard_payload(&bytes) {
             bail!(
                 "worktree guard hook exists without owned state; refusing to adopt {}",
                 target.display()
@@ -1919,8 +2054,9 @@ fn preflight_guard_target(target: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn install_guard_target(target: &Path) -> Result<()> {
-    let backup = guard_previous_path(target)?;
-    let staged = guard_staged_path(target)?;
+    let format = WorktreeGuardFormat::Current;
+    let backup = format.previous(target)?;
+    let staged = format.staged(target)?;
     let had_previous = read_guard_regular_file(target)?.is_some();
     publish_guard_file(&staged, WORKTREE_GUARD_ASSET, WORKTREE_GUARD_MODE)?;
 
@@ -1952,15 +2088,19 @@ fn install_guard_target(target: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn uninstall_guard_target(target: &Path) -> Result<()> {
-    let backup = guard_previous_path(target)?;
-    uninstall_guard_target_with_previous(target, &backup)
+fn uninstall_guard_target(format: WorktreeGuardFormat, target: &Path) -> Result<()> {
+    let backup = format.previous(target)?;
+    uninstall_guard_target_with_previous(format, target, &backup)
 }
 
 #[cfg(unix)]
-fn uninstall_guard_target_with_previous(target: &Path, previous: &Path) -> Result<()> {
-    require_exact_guard_hook(target)?;
-    if fs::symlink_metadata(previous).is_ok() {
+fn uninstall_guard_target_with_previous(
+    format: WorktreeGuardFormat,
+    target: &Path,
+    previous: &Path,
+) -> Result<()> {
+    require_exact_guard_hook(format, target)?;
+    if guard_path_exists(previous)? {
         fs::rename(previous, target).with_context(|| {
             format!(
                 "failed to atomically restore preserved hook {} to {}",
@@ -1978,7 +2118,9 @@ fn uninstall_guard_target_with_previous(target: &Path, previous: &Path) -> Resul
 #[cfg(unix)]
 fn rollback_installed_guard_target(target: &Path) -> Result<()> {
     match read_guard_regular_file(target)? {
-        Some(bytes) if bytes == WORKTREE_GUARD_ASSET => uninstall_guard_target(target),
+        Some(bytes) if bytes == WORKTREE_GUARD_ASSET => {
+            uninstall_guard_target(WorktreeGuardFormat::Current, target)
+        }
         Some(_) => bail!(
             "worktree guard rollback refused a changed hook: {}",
             target.display()
@@ -1997,7 +2139,7 @@ fn write_guard_state(layout: &PrimaryWorktreeGuardLayout, pre_push_target: &Path
         bail!("worktree guard requires the canonical v5 pre-push chain");
     }
     for (name, value) in [
-        ("marker", WORKTREE_GUARD_MARKER.to_string()),
+        ("marker", layout.format.marker()),
         ("git-dir", guard_path_text(&layout.git_dir)?),
         ("common-dir", guard_path_text(&layout.common_dir)?),
         ("pre-push-target", target_name.to_string()),
@@ -2031,10 +2173,10 @@ fn verify_primary_worktree_guard_layout(
         &layout.pre_commit,
         &layout.pre_merge_commit,
     ] {
-        require_exact_guard_hook(target)?;
-        if require_exact_staged_guard_upgrade(target)? {
+        require_exact_guard_hook(layout.format, target)?;
+        if staged_guard_upgrade_payload(layout.format, target)?.is_some() {
             bail!(
-                "staged worktree guard upgrade requires recovery with `maco worktree guard install`: {}",
+                "staged worktree guard upgrade requires recovery with `mars worktree guard install`: {}",
                 target.display()
             );
         }
@@ -2050,14 +2192,15 @@ fn verify_primary_worktree_guard_layout(
 fn verify_guard_state_and_previous_bindings(
     layout: &PrimaryWorktreeGuardLayout,
 ) -> Result<InstalledPrePushGuard> {
+    require_exact_guard_state_directory(layout)?;
     let marker = read_guard_state_line(layout, "marker")?;
-    if marker != WORKTREE_GUARD_MARKER {
-        bail!("MACO worktree guard ownership marker is missing or changed");
+    if marker != layout.format.marker() {
+        bail!("MARS worktree guard ownership marker is missing or changed");
     }
     if read_guard_state_line(layout, "git-dir")? != guard_path_text(&layout.git_dir)?
         || read_guard_state_line(layout, "common-dir")? != guard_path_text(&layout.common_dir)?
     {
-        bail!("MACO worktree guard repository binding changed");
+        bail!("MARS worktree guard repository binding changed");
     }
     let pre_push = resolve_installed_pre_push_guard(layout)?;
     require_guard_previous_binding(layout, "pre-commit-previous", &layout.pre_commit)?;
@@ -2082,8 +2225,15 @@ fn upgrade_existing_primary_worktree_guard_layout(
     ];
     let mut upgrade_required = false;
     for target in targets {
-        upgrade_required |= require_upgradeable_guard_hook(target)?;
-        upgrade_required |= require_exact_staged_guard_upgrade(target)?;
+        let needs_upgrade = require_upgradeable_guard_hook(layout.format, target)?;
+        let staged = staged_guard_upgrade_payload(layout.format, target)?;
+        if !needs_upgrade && staged == Some(WORKTREE_GUARD_ASSET_PRIOR_INSTALL) {
+            bail!(
+                "prior staged worktree guard conflicts with upgraded hook: {}",
+                target.display()
+            );
+        }
+        upgrade_required |= needs_upgrade || staged.is_some();
     }
     if !upgrade_required {
         return Ok(false);
@@ -2091,7 +2241,7 @@ fn upgrade_existing_primary_worktree_guard_layout(
 
     let mut upgraded = false;
     for target in targets {
-        upgraded |= upgrade_guard_target(target)?;
+        upgraded |= upgrade_guard_target(layout.format, target)?;
     }
     Ok(upgraded)
 }
@@ -2109,16 +2259,16 @@ fn resolve_installed_pre_push_guard(
     require_exact_human_authorship_dispatcher_v5(&layout.pre_push, &active)?;
     let target = layout.hooks_dir.join(WORKTREE_GUARD_PRE_PUSH_TARGET);
     Ok(InstalledPrePushGuard {
-        previous: guard_previous_path(&target)?,
+        previous: layout.format.previous(&target)?,
         target,
     })
 }
 
 #[cfg(unix)]
-fn require_exact_guard_hook(path: &Path) -> Result<()> {
-    if require_upgradeable_guard_hook(path)? {
+fn require_exact_guard_hook(format: WorktreeGuardFormat, path: &Path) -> Result<()> {
+    if require_upgradeable_guard_hook(format, path)? {
         bail!(
-            "legacy worktree guard hook requires an in-place upgrade with `maco worktree guard install`: {}",
+            "legacy worktree guard hook requires an in-place upgrade with `mars worktree guard install`: {}",
             path.display()
         );
     }
@@ -2126,10 +2276,12 @@ fn require_exact_guard_hook(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn require_upgradeable_guard_hook(path: &Path) -> Result<bool> {
+fn require_upgradeable_guard_hook(format: WorktreeGuardFormat, path: &Path) -> Result<bool> {
     let bytes = read_guard_regular_file(path)?
         .with_context(|| format!("worktree guard hook is missing: {}", path.display()))?;
-    if bytes != WORKTREE_GUARD_ASSET && bytes != WORKTREE_GUARD_ASSET_V3_LEGACY {
+    let upgradeable = bytes == WORKTREE_GUARD_ASSET_V3_LEGACY
+        || (format == WorktreeGuardFormat::Prior && bytes == WORKTREE_GUARD_ASSET_PRIOR_INSTALL);
+    if bytes != format.payload() && !upgradeable {
         bail!("worktree guard hook changed: {}", path.display());
     }
     let metadata = fs::symlink_metadata(path)
@@ -2140,21 +2292,28 @@ fn require_upgradeable_guard_hook(path: &Path) -> Result<bool> {
             path.display()
         );
     }
-    Ok(bytes == WORKTREE_GUARD_ASSET_V3_LEGACY)
+    Ok(upgradeable)
 }
 
 #[cfg(unix)]
-fn require_exact_staged_guard_upgrade(target: &Path) -> Result<bool> {
-    let staged = guard_staged_path(target)?;
+fn staged_guard_upgrade_payload(
+    format: WorktreeGuardFormat,
+    target: &Path,
+) -> Result<Option<&'static [u8]>> {
+    let staged = format.staged(target)?;
     let Some(bytes) = read_guard_regular_file(&staged)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    if bytes != WORKTREE_GUARD_ASSET {
+    let payload = if bytes == format.payload() {
+        format.payload()
+    } else if format == WorktreeGuardFormat::Prior && bytes == WORKTREE_GUARD_ASSET_PRIOR_INSTALL {
+        WORKTREE_GUARD_ASSET_PRIOR_INSTALL
+    } else {
         bail!(
             "worktree guard staged upgrade changed; refusing recovery: {}",
             staged.display()
         );
-    }
+    };
     let metadata = fs::symlink_metadata(&staged).with_context(|| {
         format!(
             "failed to inspect staged guard upgrade {}",
@@ -2167,14 +2326,20 @@ fn require_exact_staged_guard_upgrade(target: &Path) -> Result<bool> {
             staged.display()
         );
     }
-    Ok(true)
+    Ok(Some(payload))
 }
 
 #[cfg(unix)]
-fn upgrade_guard_target(target: &Path) -> Result<bool> {
-    let legacy = require_upgradeable_guard_hook(target)?;
-    let staged = guard_staged_path(target)?;
-    if require_exact_staged_guard_upgrade(target)? {
+fn upgrade_guard_target(format: WorktreeGuardFormat, target: &Path) -> Result<bool> {
+    let needs_upgrade = require_upgradeable_guard_hook(format, target)?;
+    let staged = format.staged(target)?;
+    if let Some(payload) = staged_guard_upgrade_payload(format, target)? {
+        if !needs_upgrade && payload == WORKTREE_GUARD_ASSET_PRIOR_INSTALL {
+            bail!(
+                "prior staged worktree guard conflicts with upgraded hook: {}",
+                target.display()
+            );
+        }
         fs::rename(&staged, target).with_context(|| {
             format!(
                 "failed to complete atomically staged worktree guard upgrade {}",
@@ -2182,13 +2347,16 @@ fn upgrade_guard_target(target: &Path) -> Result<bool> {
             )
         })?;
         sync_guard_parent_directory(target)?;
-        return Ok(true);
-    }
-    if !legacy {
+        if payload == format.payload() {
+            return Ok(true);
+        }
+        // Finish an interrupted upgrade staged by the prior installer before
+        // publishing the MARS dispatcher in the same private layout.
+    } else if !needs_upgrade {
         return Ok(false);
     }
 
-    publish_guard_file(&staged, WORKTREE_GUARD_ASSET, WORKTREE_GUARD_MODE)?;
+    publish_guard_file(&staged, format.payload(), WORKTREE_GUARD_MODE)?;
     if let Err(error) = fs::rename(&staged, target) {
         let _ = fs::remove_file(&staged);
         return Err(error).with_context(|| {
@@ -2209,7 +2377,7 @@ fn require_guard_previous_binding(
     target: &Path,
 ) -> Result<()> {
     let expected = read_guard_state_line(layout, state_name)?;
-    let backup = guard_previous_path(target)?;
+    let backup = layout.format.previous(target)?;
     let actual = guard_hook_state_value(&backup)?;
     if actual != expected {
         bail!(
@@ -2229,16 +2397,17 @@ fn require_no_orphaned_guard_payload(layout: &PrimaryWorktreeGuardLayout) -> Res
         layout.hooks_dir.join(WORKTREE_GUARD_PRE_PUSH_TARGET),
     ] {
         let payload = read_guard_regular_file(&target)?;
-        if payload.as_deref() == Some(WORKTREE_GUARD_ASSET)
-            || payload.as_deref() == Some(WORKTREE_GUARD_ASSET_V3_LEGACY)
-        {
+        if payload.as_deref().is_some_and(is_worktree_guard_payload) {
             bail!(
                 "worktree guard payload exists without owned state; refusing uninstall: {}",
                 target.display()
             );
         }
-        for residue in [guard_previous_path(&target)?, guard_staged_path(&target)?] {
-            if fs::symlink_metadata(&residue).is_ok() {
+        for residue in [
+            layout.format.previous(&target)?,
+            layout.format.staged(&target)?,
+        ] {
+            if guard_path_exists(&residue)? {
                 bail!(
                     "worktree guard preserved or staged hook exists without owned state; refusing uninstall: {}",
                     residue.display()
@@ -2250,23 +2419,38 @@ fn require_no_orphaned_guard_payload(layout: &PrimaryWorktreeGuardLayout) -> Res
 }
 
 #[cfg(unix)]
-fn guard_previous_path(target: &Path) -> Result<PathBuf> {
-    let name = target
-        .file_name()
-        .context("worktree guard target has no filename")?;
-    let mut previous = name.to_os_string();
-    previous.push(WORKTREE_GUARD_PREVIOUS_SUFFIX);
-    Ok(target.with_file_name(previous))
+fn is_worktree_guard_payload(bytes: &[u8]) -> bool {
+    bytes == WORKTREE_GUARD_ASSET
+        || bytes == WORKTREE_GUARD_ASSET_FOR_PRIOR_STATE.as_bytes()
+        || bytes == WORKTREE_GUARD_ASSET_V3_LEGACY
+        || bytes == WORKTREE_GUARD_ASSET_PRIOR_INSTALL
 }
 
 #[cfg(unix)]
-fn guard_staged_path(target: &Path) -> Result<PathBuf> {
-    let name = target
-        .file_name()
-        .context("worktree guard target has no filename")?;
-    let mut staged = name.to_os_string();
-    staged.push(WORKTREE_GUARD_STAGED_SUFFIX);
-    Ok(target.with_file_name(staged))
+fn require_exact_guard_state_directory(layout: &PrimaryWorktreeGuardLayout) -> Result<()> {
+    if !guard_path_exists(&layout.state_dir)? {
+        bail!("worktree guard state is missing");
+    }
+    require_plain_directory(&layout.state_dir, "worktree guard state directory")?;
+    let metadata = fs::symlink_metadata(&layout.state_dir)?;
+    if metadata.permissions().mode() & 0o7777 != 0o700 {
+        bail!("worktree guard state directory must have exact mode 0700");
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(&layout.state_dir)? {
+        let entry = entry?;
+        if !WORKTREE_GUARD_STATE_FILES
+            .iter()
+            .any(|name| entry.file_name() == *name)
+        {
+            bail!("worktree guard metadata contains unexpected payloads");
+        }
+        count += 1;
+    }
+    if count != WORKTREE_GUARD_STATE_FILES.len() {
+        bail!("worktree guard state is missing required entries");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2274,6 +2458,12 @@ fn guard_hook_state_value(path: &Path) -> Result<String> {
     let Some(bytes) = read_guard_regular_file(path)? else {
         return Ok("absent".to_string());
     };
+    if is_worktree_guard_payload(&bytes) {
+        bail!(
+            "worktree guard dispatcher cannot be preserved as a previous hook: {}",
+            path.display()
+        );
+    }
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect preserved hook {}", path.display()))?;
     let object_id = Oid::hash_object(ObjectType::Blob, &bytes)
@@ -2355,8 +2545,12 @@ fn publish_guard_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 
 #[cfg(unix)]
 fn read_guard_state_line(layout: &PrimaryWorktreeGuardLayout, name: &str) -> Result<String> {
-    let bytes = read_guard_regular_file(&layout.state_dir.join(name))?
+    let path = layout.state_dir.join(name);
+    let bytes = read_guard_regular_file(&path)?
         .with_context(|| format!("worktree guard state is missing: {name}"))?;
+    if fs::symlink_metadata(path)?.permissions().mode() & 0o7777 != 0o600 {
+        bail!("worktree guard state must have exact mode 0600: {name}");
+    }
     let value = bytes
         .strip_suffix(b"\n")
         .context("worktree guard state is not newline terminated")?;
@@ -2379,15 +2573,7 @@ fn guard_path_text(path: &Path) -> Result<String> {
 
 #[cfg(unix)]
 fn remove_guard_state(layout: &PrimaryWorktreeGuardLayout) -> Result<()> {
-    for name in [
-        "marker",
-        "git-dir",
-        "common-dir",
-        "pre-push-target",
-        "pre-commit-previous",
-        "pre-merge-commit-previous",
-        "pre-push-previous",
-    ] {
+    for name in WORKTREE_GUARD_STATE_FILES {
         match fs::remove_file(layout.state_dir.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -2450,7 +2636,7 @@ impl WorktreeManager {
         selection: Option<&crate::machine_global::RepositoryStateSelection>,
         explicit: Option<&Path>,
     ) -> Result<Option<SafeRoot>> {
-        let env_path = std::env::var_os("MACO_SUPERVISE_WORKTREE_ROOT");
+        let env_path = std::env::var_os("MARS_SUPERVISE_WORKTREE_ROOT");
         let root = match (explicit, env_path.as_deref()) {
             (Some(path), _) => Some(
                 crate::machine_global::open_configured_supervisor_worktree_root(path)
@@ -2458,7 +2644,7 @@ impl WorktreeManager {
             ),
             (None, Some(path)) => Some(
                 crate::machine_global::open_configured_supervisor_worktree_root(Path::new(path))
-                    .context("invalid MACO_SUPERVISE_WORKTREE_ROOT")?,
+                    .context("invalid MARS_SUPERVISE_WORKTREE_ROOT")?,
             ),
             (None, None) => match selection {
                 Some(selection) => selection.open_supervisor_worktree_root()?,
@@ -2519,7 +2705,7 @@ impl WorktreeManager {
         retention: WorktreeRetentionPolicy,
     ) -> Result<WorktreeRecord> {
         let cleanliness = self.acquire_repository_cleanliness().with_context(|| {
-            "managed worktree creation requires a clean repository; `maco worktree create` derives the cleanliness capability automatically when the target repository is already clean"
+            "managed worktree creation requires a clean repository; `mars worktree create` derives the cleanliness capability automatically when the target repository is already clean"
         })?;
         self.create_with_repository_cleanliness_and_retention(options, retention, &cleanliness)
     }
@@ -2813,7 +2999,7 @@ impl WorktreeManager {
             }
             if local_branch_oid(&repo, &branch_name)?.is_some() {
                 bail!(
-                    "neutral worktree requires a fresh MACO-owned default branch; '{branch_name}' already exists"
+                    "neutral worktree requires a fresh MARS-owned default branch; '{branch_name}' already exists"
                 );
             }
         }
@@ -2851,7 +3037,7 @@ impl WorktreeManager {
             local_branch_oid(&repo, &branch_name)?.map(|oid| oid.to_string());
         if creation_policy.is_neutral_fresh() && branch_preexisting_oid.is_some() {
             bail!(
-                "neutral worktree requires a fresh MACO-owned default branch; '{branch_name}' appeared before creation"
+                "neutral worktree requires a fresh MARS-owned default branch; '{branch_name}' appeared before creation"
             );
         }
         let branch_ownership = if branch_preexisting_oid.is_some() {
@@ -2859,7 +3045,7 @@ impl WorktreeManager {
         } else {
             ManagedBranchOwnership::Unknown
         };
-        let staging_name = root.random_direct_child_name("maco-stage")?;
+        let staging_name = root.random_direct_child_name("mars-stage")?;
         let staging_root_path = root.direct_child(&staging_name)?;
         let staging_path = staging_root_path.join(&name);
         registry.operations.insert(
@@ -2983,7 +3169,7 @@ impl WorktreeManager {
 
         let branch_oid =
             match (|| -> Result<Oid> {
-                let (branch, created_by_maco) =
+                let (branch, created_by_mars) =
                     ensure_branch_for_creation(&repo, &branch_name, &commit, creation_policy)?;
                 let branch_oid = branch.get().target().with_context(|| {
                     format!("local branch '{branch_name}' has no direct target")
@@ -2995,7 +3181,7 @@ impl WorktreeManager {
                     .map(Oid::from_str)
                     .transpose()
                     .context("create operation has malformed pre-existing branch OID")?;
-                match (created_by_maco, preexisting_oid) {
+                match (created_by_mars, preexisting_oid) {
                     (true, None) if branch_oid == commit.id() => {}
                     (true, None) => {
                         bail!("newly created branch changed before ownership was persisted")
@@ -3014,12 +3200,12 @@ impl WorktreeManager {
                 let operation = registry.operations.get_mut(&name).context(
                     "create operation disappeared before branch ownership was persisted",
                 )?;
-                operation.branch_ownership = if created_by_maco {
-                    ManagedBranchOwnership::CreatedByMaco
+                operation.branch_ownership = if created_by_mars {
+                    ManagedBranchOwnership::CreatedByMars
                 } else {
                     ManagedBranchOwnership::Preexisting
                 };
-                operation.owned_branch_oid = created_by_maco.then(|| branch_oid.to_string());
+                operation.owned_branch_oid = created_by_mars.then(|| branch_oid.to_string());
                 registry_store.save(&registry_lock, &mut registry)?;
                 drop(branch);
                 Ok(branch_oid)
@@ -3249,7 +3435,7 @@ impl WorktreeManager {
     }
 
     /// Removes a managed worktree after taking its cooperative exclusive
-    /// execution lease. Active MACO child lifecycles holding a shared lease are
+    /// execution lease. Active MARS child lifecycles holding a shared lease are
     /// refused before the remove intent is persisted. The lease cannot stop an
     /// unrelated, uncooperative same-user process; callers retain that OS trust
     /// boundary.
@@ -3388,7 +3574,7 @@ impl WorktreeManager {
             .try_acquire_worktree_removal_lease(&registry_lock, &name)
             .with_context(|| {
                 format!(
-                    "managed worktree '{name}' has an active cooperative execution lease; stop its MACO child before removal"
+                    "managed worktree '{name}' has an active cooperative execution lease; stop its MARS child before removal"
                 )
             })?;
 
@@ -3427,13 +3613,13 @@ impl WorktreeManager {
                 branch: binding.branch.clone(),
                 base_oid: binding.base_oid.clone(),
                 branch_preexisting_oid: None,
-                branch_ownership: if binding.branch_created_by_maco {
-                    ManagedBranchOwnership::CreatedByMaco
+                branch_ownership: if binding.branch_created_by_mars {
+                    ManagedBranchOwnership::CreatedByMars
                 } else {
                     ManagedBranchOwnership::Preexisting
                 },
                 owned_branch_oid: binding
-                    .branch_created_by_maco
+                    .branch_created_by_mars
                     .then(|| binding.created_branch_oid.clone()),
                 binding: Some(binding.clone()),
                 delete_branch,
@@ -3497,7 +3683,7 @@ impl WorktreeManager {
         Ok(records)
     }
 
-    /// Returns only worktrees with a durable MACO binding that still matches
+    /// Returns only worktrees with a durable MARS binding that still matches
     /// their repository, filesystem identities, Git metadata, and backlinks.
     /// Git-registered legacy worktrees are intentionally not adopted here.
     pub fn list_managed_verified(&self) -> Result<Vec<WorktreeRecord>> {
@@ -4479,7 +4665,7 @@ impl WorktreeManager {
         Ok(report)
     }
 
-    /// Resolves one execution-facing worktree through the durable MACO
+    /// Resolves one execution-facing worktree through the durable MARS
     /// registry. An unbound Git worktree is rejected instead of being adopted
     /// implicitly.
     pub fn get_managed_verified(&self, agent_id: &str) -> Result<WorktreeRecord> {
@@ -4490,7 +4676,7 @@ impl WorktreeManager {
         let mut registry = registry_store.load(&registry_lock)?;
         recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
         let binding = registry.records.get(&name).with_context(|| {
-            format!("worktree '{name}' has no verified MACO binding; explicit adoption is required")
+            format!("worktree '{name}' has no verified MARS binding; explicit adoption is required")
         })?;
         verified_worktree_record(&repo, &registry_store.repository, binding)
     }
@@ -4507,7 +4693,7 @@ impl WorktreeManager {
         let mut registry = registry_store.load(&registry_lock)?;
         recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
         let binding = registry.records.get(&name).with_context(|| {
-            format!("worktree '{name}' has no verified MACO binding; explicit adoption is required")
+            format!("worktree '{name}' has no verified MARS binding; explicit adoption is required")
         })?;
         let record = verified_worktree_record(&repo, &registry_store.repository, binding)?;
         let (lock, process_lease) = finish_with_registry_lock_verification(
@@ -4549,7 +4735,7 @@ impl WorktreeManager {
         let mut registry = registry_store.load(&registry_lock)?;
         recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
         let binding = registry.records.get(&name).with_context(|| {
-            format!("worktree '{name}' has no verified MACO binding; explicit adoption is required")
+            format!("worktree '{name}' has no verified MARS binding; explicit adoption is required")
         })?;
         let record = verified_worktree_record(&repo, &registry_store.repository, binding)?;
         let (lock, process_lease) = finish_with_registry_lock_verification(
@@ -4598,7 +4784,7 @@ impl WorktreeManager {
         let mut registry = registry_store.load(&registry_lock)?;
         recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
         let binding = registry.records.get(&name).with_context(|| {
-            format!("worktree '{name}' has no verified MACO binding; explicit adoption is required")
+            format!("worktree '{name}' has no verified MARS binding; explicit adoption is required")
         })?;
         let record = verified_worktree_record(&repo, &registry_store.repository, binding)?;
         if record != lease.record {

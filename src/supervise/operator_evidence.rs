@@ -264,7 +264,7 @@ mod tests {
 
             let report: SupervisorFinalReport = serde_json::from_value(json!({
                 "version": 1, "run_id": "operator-fixture", "role": "supervisor", "repo": ".",
-                "plan_file": "plan.json", "run_dir": ".maco/runs/operator-fixture", "runtime": "codex",
+                "plan_file": "plan.json", "run_dir": ".mars/runs/operator-fixture", "runtime": "codex",
                 "publishable": false, "success": false, "accepted": false, "rejected": true,
                 "status": "failed", "remaining_risk": "bounded", "next_safe_action": "inspect",
                 "assignment_traceability": [{"assignment_id": assignment.id, "depth": 1, "flattened_index": 0}],
@@ -385,7 +385,7 @@ mod tests {
         ));
         let mut report: SupervisorFinalReport = serde_json::from_value(json!({
             "version": 1, "run_id": "operator-fixture", "role": "supervisor", "repo": ".",
-            "plan_file": "plan.json", "run_dir": ".maco/runs/operator-fixture", "runtime": "codex",
+            "plan_file": "plan.json", "run_dir": ".mars/runs/operator-fixture", "runtime": "codex",
             "publishable": false, "success": false, "accepted": false, "rejected": true,
             "status": "failed", "remaining_risk": "PRIVATE", "next_safe_action": "PRIVATE",
             "assignment_traceability": [{"assignment_id": "worker", "depth": 1, "flattened_index": 0}],

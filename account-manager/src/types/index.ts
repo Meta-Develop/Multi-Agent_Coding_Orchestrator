@@ -199,7 +199,7 @@ export interface ProviderAccountList {
   outcome: AccountListOutcome
 }
 
-/** Closed login lifecycle states from the Rust login service (MACO §5). */
+/** Closed login lifecycle states from the Rust login service (MARS §5). */
 export type LoginState =
   | 'waiting-for-user'
   | 'in-progress'
@@ -231,7 +231,7 @@ export interface LoginAuthorization {
   expiresAtUnixMs?: number
 }
 
-/** Exact frozen selection binding for `observe_account` (MACO account.observe). */
+/** Exact frozen selection binding for `observe_account` (MARS account.observe). */
 export interface SelectedAccountBinding {
   providerId: ProviderId
   accountId: string

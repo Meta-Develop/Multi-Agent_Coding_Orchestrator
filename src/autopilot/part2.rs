@@ -493,29 +493,21 @@ fn artifact_status(reader: &ArtifactRunReader) -> AutopilotArtifactStatus {
 
 enum ArtifactRunState {
     Missing,
-    Active(AutopilotArtifactStatus),
+    Active(AutopilotArtifactStatus, PathBuf),
     Finalized(Box<ArtifactRunReader>),
 }
 
 fn autopilot_artifact_run_state(repo: &Path, run_id: &RunId) -> Result<ArtifactRunState> {
-    let run_dir = repo
-        .join(".maco")
-        .join("autopilot")
-        .join("runs")
-        .join(run_id.as_str());
-    match fs::symlink_metadata(&run_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ArtifactRunState::Missing);
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("failed to inspect artifact directory {}", run_dir.display())
-            });
-        }
-        Ok(_) => {}
+    let Some(run) =
+        crate::artifacts::ArtifactStatusRun::resolve(repo, RunArtifactFamily::Autopilot, run_id)?
+    else {
+        return Ok(ArtifactRunState::Missing);
+    };
+    if let Some(reader) = run.open_finalized()? {
+        return Ok(ArtifactRunState::Finalized(Box::new(reader)));
     }
     let inventory = BoundedTreeWalker::walk_with(
-        &run_dir,
+        run.path(),
         BoundedTreeWalkLimits {
             max_depth: 2,
             max_entries: AUTOPILOT_ACTIVE_ARTIFACT_MAX_ENTRIES,
@@ -534,22 +526,19 @@ fn autopilot_artifact_run_state(repo: &Path, run_id: &RunId) -> Result<ArtifactR
         {
             bail!(
                 "artifact entry is not a safe direct file or directory: {}",
-                run_dir.join(&entry.relative_path).display()
+                run.path().join(&entry.relative_path).display()
             );
         }
     }
     let artifacts = artifact_status_from_inventory(&inventory)?;
-    if !known_regular_file_exists(&inventory, ARTIFACT_FINAL_MARKER)? {
-        return Ok(ArtifactRunState::Active(artifacts));
+    if known_regular_file_exists(&inventory, ARTIFACT_FINAL_MARKER)? {
+        bail!("artifact run finalized while active status was being inspected; retry status");
     }
-    let reader =
-        ArtifactRunReader::open(repo, RunArtifactFamily::Autopilot, run_id).with_context(|| {
-            format!(
-                "autopilot run '{}' has corrupt or unverifiable finalized artifacts",
-                run_id.as_str()
-            )
-        })?;
-    Ok(ArtifactRunState::Finalized(Box::new(reader)))
+    run.verify_unfinalized()?;
+    Ok(ArtifactRunState::Active(
+        artifacts,
+        run.path().to_path_buf(),
+    ))
 }
 
 fn known_regular_file_exists(entries: &[BoundedTreeEntry], name: &str) -> Result<bool> {
@@ -742,7 +731,7 @@ fn run_after_autopilot_safety_hook() {
 fn dirty_primary_paths(repo_path: &Path, runtime: SupervisorRuntime) -> Result<Vec<PathBuf>> {
     match runtime {
         SupervisorRuntime::Fake => {
-            let mut dirty = supervise::nonpublishable_simulation_dirty_primary_paths(repo_path)?;
+            let dirty = supervise::nonpublishable_simulation_dirty_primary_paths(repo_path)?;
             if dirty.len() > AUTOPILOT_STATUS_MAX_ENTRIES {
                 bail!(
                     "autopilot status reported {} paths, exceeding its limit of {}",
@@ -768,17 +757,14 @@ fn dirty_primary_paths(repo_path: &Path, runtime: SupervisorRuntime) -> Result<V
                     AUTOPILOT_STATUS_MAX_TOTAL_PATH_BYTES
                 );
             }
-            dirty.retain(|path| !is_local_runtime_path(path));
-            dirty.sort();
-            dirty.dedup();
-            Ok(dirty)
+            Ok(filter_local_runtime_paths(dirty))
         }
         _ => bounded_repository_dirty_paths(repo_path),
     }
 }
 
 fn bounded_repository_dirty_paths(repo_path: &Path) -> Result<Vec<PathBuf>> {
-    let mut dirty = crate::worktree::bounded_repository_status_paths(
+    let dirty = crate::worktree::bounded_repository_status_paths(
         repo_path,
         AUTOPILOT_STATUS_MAX_ENTRIES,
         AUTOPILOT_STATUS_MAX_TOTAL_PATH_BYTES,
@@ -787,14 +773,20 @@ fn bounded_repository_dirty_paths(repo_path: &Path) -> Result<Vec<PathBuf>> {
     .into_iter()
     .map(|(path, _status)| normalize_repo_relative_path(path))
     .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(filter_local_runtime_paths(dirty))
+}
+
+fn filter_local_runtime_paths(mut dirty: Vec<PathBuf>) -> Vec<PathBuf> {
     dirty.retain(|path| !is_local_runtime_path(path));
     dirty.sort();
     dirty.dedup();
-    Ok(dirty)
+    dirty
 }
 
 fn is_local_runtime_path(path: &Path) -> bool {
-    path.starts_with(".maco")
+    path.starts_with(".mars")
+        || path.starts_with(".mars-cache")
+        || path.starts_with(".maco")
         || path.starts_with(".maco-cache")
         || path.starts_with(".agents/live")
         || path.starts_with(".agents/temp")
@@ -852,7 +844,7 @@ fn discover_repo_root(repo_path: &Path) -> Result<PathBuf> {
 }
 
 fn public_run_dir() -> PathBuf {
-    PathBuf::from(".maco").join("autopilot").join("runs")
+    PathBuf::from(".mars").join("autopilot").join("runs")
 }
 
 fn public_report_path(repo: &Path, path: &Path) -> Option<PathBuf> {
@@ -866,7 +858,7 @@ fn public_report_path(repo: &Path, path: &Path) -> Option<PathBuf> {
     if relative.as_os_str().is_empty() {
         return None;
     }
-    if relative.starts_with(".maco") || relative.starts_with(".agents") {
+    if relative.starts_with(".mars") || relative.starts_with(".agents") {
         return relative.file_name().map(PathBuf::from);
     }
     Some(relative)

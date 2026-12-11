@@ -76,7 +76,7 @@ mod tests {
         let tree_id = index.write_tree().context("write tree")?;
         let tree = repo.find_tree(tree_id).context("find tree")?;
         let signature =
-            Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+            Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
         repo.commit(
             Some("HEAD"),
             &signature,

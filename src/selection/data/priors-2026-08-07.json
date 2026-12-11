@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "dataset_id": "maco-runtime-model-effort-priors",
+  "dataset_id": "mars-runtime-model-effort-priors",
   "revision": "2026-11-18.1",
   "published_on": "2026-10-29",
   "objective_profiles": [

@@ -82,7 +82,7 @@ const MODEL_GROUPING_LABELS = {
   requested: "Requested model",
   role: "Role category",
   role_requested: "Role category x requested model",
-  outcome: "Run outcome (MACO native result)",
+  outcome: "Run outcome (MARS native result)",
 };
 
 export function modelGroupingLabel(grouping) {

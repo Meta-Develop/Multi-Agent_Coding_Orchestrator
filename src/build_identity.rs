@@ -12,10 +12,10 @@ const REVISION_HEX_LEN: usize = 40;
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Source revision recorded by the build script, or empty when unknown.
-pub const SOURCE_REVISION: &str = env!("MACO_SOURCE_REVISION");
+pub const SOURCE_REVISION: &str = env!("MARS_SOURCE_REVISION");
 
 /// Source state recorded by the build script: `clean`, `dirty`, or `unknown`.
-pub const SOURCE_STATE: &str = env!("MACO_SOURCE_STATE");
+pub const SOURCE_STATE: &str = env!("MARS_SOURCE_STATE");
 
 /// Multi-line identity text. The binary name is not included.
 pub const LONG_VERSION: &str = concat!(
@@ -23,9 +23,9 @@ pub const LONG_VERSION: &str = concat!(
     "\npackage_version=",
     env!("CARGO_PKG_VERSION"),
     "\nsource_revision=",
-    env!("MACO_SOURCE_REVISION"),
+    env!("MARS_SOURCE_REVISION"),
     "\nsource_state=",
-    env!("MACO_SOURCE_STATE"),
+    env!("MARS_SOURCE_STATE"),
 );
 
 /// Whether the recorded source tree matched the recorded revision.

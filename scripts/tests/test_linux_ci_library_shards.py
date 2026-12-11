@@ -703,7 +703,7 @@ class LibraryShardTests(unittest.TestCase):
                 "        shard = sys.argv[sys.argv.index('--shard') + 1]\n"
                 "        print('--test\\nmerge_cli' if shard == 'merge' else '--bench\\ncoordination')\n"
                 "    else:\n"
-                "        print('--lib' if sys.argv[2] == 'lib' else '--doc' if sys.argv[2] == 'doc' else '--bin\\nmaco')\n",
+                "        print('--lib' if sys.argv[2] == 'lib' else '--doc' if sys.argv[2] == 'doc' else '--bin\\nmars')\n",
                 encoding="utf-8",
             )
             (scripts / "run-linux-all-tests-in-delegated-user-scope.sh").write_text(
@@ -721,7 +721,7 @@ class LibraryShardTests(unittest.TestCase):
                 ["bash", str(wrapper), "non-lib"], capture_output=True, text=True
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines(), ["cargo", "test", "--locked", "--bin", "maco"])
+            self.assertEqual(result.stdout.splitlines(), ["cargo", "test", "--locked", "--bin", "mars"])
             result = subprocess.run(
                 ["bash", str(wrapper), "doc"], capture_output=True, text=True
             )

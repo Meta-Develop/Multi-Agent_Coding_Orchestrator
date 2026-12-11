@@ -57,7 +57,7 @@ impl RuntimeRoleEvidence {
 pub struct LocalCapacityEvidence {
     pub schema_version: u32,
     pub host_name: String,
-    pub maco_version: String,
+    pub mars_version: String,
     pub snapshot: PeerCapacitySnapshot,
     #[serde(deserialize_with = "super::bounded_vec")]
     pub qualifications: Vec<RuntimeRoleEvidence>,
@@ -68,7 +68,7 @@ pub struct LocalCapacityEvidence {
 pub struct CapacityReport {
     pub source: CapacitySource,
     pub host_name: Option<String>,
-    pub maco_version: String,
+    pub mars_version: String,
     pub resources: HostResourceObservation,
     pub advertisement: PeerCapacityAdvertisement,
     pub dispatch: DispatchDecision,
@@ -80,7 +80,7 @@ impl CapacityReport {
     /// Re-evaluate both the sample and exact pair evidence at the coordinator.
     /// This function never authenticates a host or replaces placement admission.
     pub fn checked_at(mut self, now: u64, max_age_secs: u64) -> Self {
-        if self.maco_version != self.advertisement.maco_version()
+        if self.mars_version != self.advertisement.mars_version()
             || self
                 .host_name
                 .as_deref()
@@ -164,7 +164,7 @@ impl CapacityReport {
         Self {
             source: CapacitySource::Snapshot,
             host_name: None,
-            maco_version: env!("CARGO_PKG_VERSION").into(),
+            mars_version: env!("CARGO_PKG_VERSION").into(),
             resources,
             advertisement,
             dispatch,
@@ -200,7 +200,7 @@ impl LocalHostProbe {
             e.schema_version == 1
                 && Some(e.host_name.as_str()) == host_name
                 && valid_host_name(&e.host_name)
-                && e.maco_version == env!("CARGO_PKG_VERSION")
+                && e.mars_version == env!("CARGO_PKG_VERSION")
                 && !e.qualifications.is_empty()
                 && e.qualifications.len() <= MAX_QUALIFICATION_PAIRS
                 && e.qualifications
@@ -335,7 +335,7 @@ pub fn probe_local_capacity(
     CapacityReport {
         source: CapacitySource::Local,
         host_name,
-        maco_version: env!("CARGO_PKG_VERSION").into(),
+        mars_version: env!("CARGO_PKG_VERSION").into(),
         resources,
         dispatch: evaluate_for_dispatch(&advertisement, input.now_unix_secs, input.ttl_secs),
         advertisement,
@@ -525,7 +525,7 @@ mod tests {
         LocalCapacityEvidence {
             schema_version: 1,
             host_name: "fixture-host".into(),
-            maco_version: env!("CARGO_PKG_VERSION").into(),
+            mars_version: env!("CARGO_PKG_VERSION").into(),
             snapshot: PeerCapacitySnapshot {
                 free_cpu_cores: Some(4),
                 free_memory_bytes: Some(1500),
@@ -559,7 +559,7 @@ mod tests {
         CapacityReport {
             source: CapacitySource::Local,
             host_name: Some("fixture-host".into()),
-            maco_version: env!("CARGO_PKG_VERSION").into(),
+            mars_version: env!("CARGO_PKG_VERSION").into(),
             resources,
             dispatch: evaluate_for_dispatch(&advertisement, NOW, 30),
             advertisement,
@@ -611,7 +611,7 @@ mod tests {
                 6 => e.qualifications[0].expires_at_unix_secs = NOW,
                 7 => e.qualifications[0].qualified_at_unix_secs = NOW + 1,
                 8 => e.host_name = "different-host".into(),
-                9 => e.maco_version = "unqualified-version".into(),
+                9 => e.mars_version = "unqualified-version".into(),
                 _ => e.qualifications[0].runtime = RuntimeId::Fake,
             }
             let r = report(&e);

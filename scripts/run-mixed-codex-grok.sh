@@ -2,20 +2,20 @@
 set -euo pipefail
 
 # Required exported inputs; machine-global.json and the user session already exist.
-: "${maco:?Set maco to the absolute path of the built maco executable}"
+: "${mars:?Set mars to the absolute path of the built mars executable}"
 : "${repo:?Set repo to the target repository}"
 : "${base:?Set base to the directory containing machine-global.json}"
 : "${run_id:?Set run_id to a fresh run id}"
 : "${OUT:?Set OUT to the output directory}"
 : "${XDG_RUNTIME_DIR:?Export XDG_RUNTIME_DIR}"
 : "${DBUS_SESSION_BUS_ADDRESS:?Export DBUS_SESSION_BUS_ADDRESS}"
-: "${MACO_GROK_BIN:?Export MACO_GROK_BIN}"
+: "${MARS_GROK_BIN:?Export MARS_GROK_BIN}"
 : "${codex_executable:?Export codex_executable as the canonical trusted Codex executable}"
 
-maco=$(realpath -- "$maco")
+mars=$(realpath -- "$mars")
 repo=$(cd -- "$repo" && pwd -P)
 base=$(cd -- "$base" && pwd -P)
-test -x "$maco"
+test -x "$mars"
 test -f "$base/machine-global.json"
 mkdir -p -- "$OUT"
 OUT=$(cd -- "$OUT" && pwd -P)
@@ -23,7 +23,7 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 # Durable state binds the exact config bytes. Fail before any provider launch
 # if a reserialized copy points at an already-bound shared state domain.
-if ! "$maco" machine-global status --config "$base/machine-global.json" --json \
+if ! "$mars" machine-global status --config "$base/machine-global.json" --json \
   >"$OUT/machine-global-status.json" 2>"$OUT/machine-global-status.stderr"; then
   cat -- "$OUT/machine-global-status.stderr" >&2
   echo 'Machine-global preflight failed. For a config mismatch, copy the established shared config byte-for-byte; do not reserialize it or reset its durable state.' >&2
@@ -38,9 +38,9 @@ install -m 0600 -- "$script_dir/../examples/supervise/mixed-codex-grok-plan.json
 
 # A plan parser alone can accept opaque notes from a newer checkout. Probe the
 # same executable's goal lowering as well, before launching any native runtime.
-"$maco" --version >"$OUT/maco-version.txt"
-sha256sum -- "$maco" >"$OUT/maco-sha256.txt"
-"$maco" supervise plan "$plan_dir/plan.json" --repo "$repo" --json \
+"$mars" --version >"$OUT/mars-version.txt"
+sha256sum -- "$mars" >"$OUT/mars-sha256.txt"
+"$mars" supervise plan "$plan_dir/plan.json" --repo "$repo" --json \
   >"$OUT/checked-plan.json" 2>"$OUT/checked-plan.stderr"
 python3 - "$plan_dir/plan.json" "$plan_dir/goal.md" <<'PYGOAL'
 import json
@@ -50,7 +50,7 @@ import sys
 plan = json.loads(pathlib.Path(sys.argv[1]).read_text())
 pathlib.Path(sys.argv[2]).write_text(plan["task"], encoding="utf-8")
 PYGOAL
-"$maco" supervise plan --from-goal "$plan_dir/goal.md" --repo "$repo" --json \
+"$mars" supervise plan --from-goal "$plan_dir/goal.md" --repo "$repo" --json \
   >"$OUT/generated-plan.json" 2>"$OUT/generated-plan.stderr"
 python3 - "$plan_dir/plan.json" "$OUT/checked-plan.json" "$OUT/generated-plan.json" <<'PYCOMPAT'
 import hashlib
@@ -69,9 +69,9 @@ def contract_shape(plan):
     ) or worker.get("worker_assignments"):
         raise ValueError("expected a direct non-delegating execution worker")
     notes = worker["notes"]
-    if not isinstance(notes, str) or not notes.startswith("maco-preclaim-v1:"):
+    if not isinstance(notes, str) or not notes.startswith("mars-preclaim-v1:"):
         raise ValueError("missing typed worker verification contract")
-    directive = json.loads(notes.removeprefix("maco-preclaim-v1:"))
+    directive = json.loads(notes.removeprefix("mars-preclaim-v1:"))
     if not isinstance(directive, dict) or set(directive) != {"verification_contract"}:
         raise ValueError("expected a verification contract without overrides")
     contract = directive["verification_contract"]
@@ -110,15 +110,15 @@ try:
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"{label}: {error}") from error
 except (KeyError, TypeError, ValueError) as error:
-    sys.exit(f"Mixed-plan compatibility preflight failed: {error}. Rebuild maco from the reviewed checkout with an explicit --manifest-path; inspect maco-version.txt. No runtime was launched.")
+    sys.exit(f"Mixed-plan compatibility preflight failed: {error}. Rebuild mars from the reviewed checkout with an explicit --manifest-path; inspect mars-version.txt. No runtime was launched.")
 PYCOMPAT
 
-# --scope waits for maco and propagates its exit status. exec preserves it here.
+# --scope waits for mars and propagates its exit status. exec preserves it here.
 exec systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- \
-  "$maco" supervise run "$plan_dir/plan.json" \
+  "$mars" supervise run "$plan_dir/plan.json" \
     --runtime codex --repo . --run-id "$run_id" --runtime-bin "$codex_executable" \
-    --additional-runtime-bin "grok=$MACO_GROK_BIN" \
+    --additional-runtime-bin "grok=$MARS_GROK_BIN" \
     --machine-global-config "$base/machine-global.json" \
     --machine-global-runtime-root-id runtime --json \
     >"$OUT/run.json" 2>"$OUT/run.stderr"

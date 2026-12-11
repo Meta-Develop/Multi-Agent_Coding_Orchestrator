@@ -64,7 +64,9 @@ fn absent_account_registry_does_not_hide_a_repository_under_home() -> Result<()>
         let Some(fixture) = Fixture::new()? else {
             return Ok(());
         };
-        let registry = fixture.base.join(".maco-repository-state-registrations-v1");
+        let registry = fixture
+            .base
+            .join(crate::machine_global::REPOSITORY_STATE_REGISTRY_BASENAME);
         let selection = if external {
             fixture.selection.clone()
         } else {
@@ -206,10 +208,9 @@ fn check_roots_created_after_child_start(registry_layout: Option<&str>) -> Resul
     });
     if let Some(home) = &home {
         SafeRoot::open_or_create(home)?;
-        fixture.selection = fixture
-            .selection
-            .clone()
-            .with_test_registry(home.join(".maco-repository-state-registrations-v1"));
+        fixture.selection = fixture.selection.clone().with_test_registry(
+            home.join(crate::machine_global::REPOSITORY_STATE_REGISTRY_BASENAME),
+        );
     }
     let root = fixture
         .selection
@@ -390,8 +391,8 @@ fn linked_git_association_and_legacy_symlink_swaps_are_rejected() -> Result<()> 
             format!("gitdir: {}\n", other.path().display()),
         )?;
         assert!(binding.verify().is_err());
-        let maco = fixture.repo.commondir().join("maco");
-        symlink(fixture.selection.root().context("external root")?, &maco)?;
+        let mars = fixture.repo.commondir().join("maco");
+        symlink(fixture.selection.root().context("external root")?, &mars)?;
         assert!(ConfinementStateBinding::bind(&fixture.repo).is_err());
         Ok(())
     })

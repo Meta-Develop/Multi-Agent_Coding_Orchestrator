@@ -265,7 +265,7 @@ fn resolve_codex_catalog_program() -> Option<PathBuf> {
     use std::io::Read;
     use std::os::unix::{fs::MetadataExt, fs::OpenOptionsExt};
 
-    let pin = Path::new("/etc/maco/trusted-codex");
+    let pin = Path::new("/etc/mars/trusted-codex");
     let target = match fs::symlink_metadata(pin) {
         Ok(_) => {
             for path in pin.ancestors() {

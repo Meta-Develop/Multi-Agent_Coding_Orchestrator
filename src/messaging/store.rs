@@ -690,7 +690,7 @@ impl StorePathBinding {
                 source,
             })?;
             let quarantine_name = OsString::from(format!(
-                ".maco-messaging-recovery-{:016x}-{:016x}",
+                ".mars-messaging-recovery-{:016x}-{:016x}",
                 expected_identity.device, expected_identity.inode
             ));
             let quarantine = unix_name(&quarantine_name).map_err(|source| StoreError::Io {
@@ -3270,7 +3270,7 @@ mod tests {
     use super::*;
     use crate::messaging::envelope::{MessageAddress, MessageEnvelope};
 
-    const DATA_FILE_LOCK_CHILD_BLOCKED: &str = "maco-messaging-data-file-lock-child-blocked";
+    const DATA_FILE_LOCK_CHILD_BLOCKED: &str = "mars-messaging-data-file-lock-child-blocked";
 
     fn test_limits() -> MessagingLimits {
         MessagingLimits {
@@ -4586,7 +4586,7 @@ mod tests {
             .arg("--exact")
             .arg("messaging::store::tests::data_file_lock_child_probe")
             .arg("--nocapture")
-            .env("MACO_MESSAGING_LOCK_CHILD", path)
+            .env("MARS_MESSAGING_LOCK_CHILD", path)
             .output()
             .expect("run child lock probe");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4634,7 +4634,7 @@ mod tests {
 
     #[test]
     fn data_file_lock_child_probe() {
-        let Some(path) = std::env::var_os("MACO_MESSAGING_LOCK_CHILD") else {
+        let Some(path) = std::env::var_os("MARS_MESSAGING_LOCK_CHILD") else {
             return;
         };
         let path = PathBuf::from(path);

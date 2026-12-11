@@ -108,12 +108,12 @@ it('shows checkpoint execution and each lens decision without inferring acceptan
 })
 
 it('distinguishes missing, null, empty, saved, and unavailable evidence', () => {
-  const old: SessionRun = { ...live, maco: { available: true } }
+  const old: SessionRun = { ...live, mars: { available: true } }
   const view = render(<SessionsEvidence run={old} />)
   expect(screen.getByText(/Operator evidence unsupported/)).toBeVisible()
   view.rerender(
     <SessionsEvidence
-      run={{ ...old, maco: { available: true, operator_evidence: null } }}
+      run={{ ...old, mars: { available: true, operator_evidence: null } }}
     />,
   )
   expect(
@@ -125,7 +125,7 @@ it('distinguishes missing, null, empty, saved, and unavailable evidence', () => 
   expect(screen.getByText(/Saved observation/)).toBeVisible()
   expect(screen.getByText(/No independent review rows/)).toBeVisible()
   view.rerender(
-    <SessionsEvidence run={{ ...old, maco: { available: false } }} />,
+    <SessionsEvidence run={{ ...old, mars: { available: false } }} />,
   )
   expect(
     screen.getByText(/Service exit alone does not establish task success/),

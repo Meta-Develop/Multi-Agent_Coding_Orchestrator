@@ -161,6 +161,11 @@ fn move_regular_noreplace(directory: &File, source: &OsStr, target: &OsStr) -> R
 // The empty, exclusively created journal is durable before linkat. Encoding
 // the entire authorization in its name avoids a partially written journal.
 #[cfg(target_os = "linux")]
+const CLAIM_LINK_INTENT_PREFIX: &str = ".mars-live-link-v1.";
+#[cfg(target_os = "linux")]
+const LEGACY_CLAIM_LINK_INTENT_PREFIX: &str = ".maco-live-link-v1.";
+
+#[cfg(target_os = "linux")]
 struct ClaimLinkIntent {
     name: OsString,
     source: String,
@@ -177,7 +182,7 @@ impl ClaimLinkIntent {
         let checksum = compact_claim_checksum(&generation.bytes);
         let identity = generation.identity.clone();
         let name = OsString::from(format!(
-            ".maco-live-link-v1.{source}.{target}.{:016x}.{:016x}.{checksum}.txn",
+            "{CLAIM_LINK_INTENT_PREFIX}{source}.{target}.{:016x}.{:016x}.{checksum}{CLAIM_TRANSACTION_SUFFIX}",
             identity.device, identity.file
         ));
         Self {
@@ -190,17 +195,15 @@ impl ClaimLinkIntent {
     }
 
     fn parse(name: &OsStr) -> Result<Option<Self>> {
-        let Some(text) = name
-            .to_str()
-            .and_then(|s| s.strip_prefix(".maco-live-link-v1."))
+        let Some(body) = claim_transaction_body(
+            name,
+            CLAIM_LINK_INTENT_PREFIX,
+            LEGACY_CLAIM_LINK_INTENT_PREFIX,
+        )?
         else {
             return Ok(None);
         };
-        let fields = text
-            .strip_suffix(".txn")
-            .context("invalid claim link intent suffix")?
-            .split('.')
-            .collect::<Vec<_>>();
+        let fields = body.split('.').collect::<Vec<_>>();
         let [source, target, device, file, checksum] = fields.as_slice() else {
             bail!("invalid claim link intent");
         };
@@ -210,20 +213,16 @@ impl ClaimLinkIntent {
         {
             bail!("invalid claim link intent checksum");
         }
-        let parse_id = |s: &str| -> Result<u64> {
-            let value = u64::from_str_radix(s, 16)?;
-            if format!("{value:016x}") != s {
-                bail!("invalid claim link identity");
-            }
-            Ok(value)
-        };
+        if source == target {
+            bail!("ambiguous claim link intent binding");
+        }
         Ok(Some(Self {
             name: name.to_os_string(),
             source: (*source).into(),
             target: (*target).into(),
             identity: FileIdentity {
-                device: parse_id(device)?,
-                file: parse_id(file)?,
+                device: parse_fixed_lower_hex_u64(device).context("invalid claim link identity")?,
+                file: parse_fixed_lower_hex_u64(file).context("invalid claim link identity")?,
             },
             checksum: (*checksum).into(),
         }))
@@ -236,6 +235,30 @@ impl ClaimLinkIntent {
             bail!("interrupted claim link move has conflicting identity or contents");
         }
         Ok(())
+    }
+
+    // A regular claim is moved to or from its own staged or displaced name.
+    // Check that binding even when only one endpoint survived the interruption.
+    fn verify_endpoint(&self, name: &OsStr, other_checksum: &str) -> Result<bool> {
+        if name
+            .to_str()
+            .is_some_and(|text| validate_claim_file_name(text).is_ok())
+        {
+            return Ok(true);
+        }
+        if let Some(claim) = canonical_claim_temp_target(name) {
+            if compact_claim_checksum(claim.as_bytes()) == other_checksum {
+                return Ok(false);
+            }
+        } else if let Some(transaction) = ClaimFallbackTransaction::parse(name)? {
+            if transaction.target_checksum == other_checksum
+                && transaction.old_identity == self.identity
+                && transaction.old_checksum == self.checksum
+            {
+                return Ok(false);
+            }
+        }
+        bail!("claim link intent endpoint is not bound to its claim");
     }
 }
 
@@ -252,14 +275,24 @@ fn unlink_claim_link_intent(directory: &File, name: &OsStr) -> Result<()> {
 fn recover_linked_claim_moves(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
     let directory = open_claim_board_directory(root)?;
     let names = raw_claim_entry_names(root, MAX_CLAIM_ENTRIES + MAX_CLAIM_RESIDUE_ENTRIES)?;
+    let mut intent = None;
     for name in &names {
-        let Some(intent) = ClaimLinkIntent::parse(name)? else {
+        let Some(parsed) = ClaimLinkIntent::parse(name)? else {
             continue;
         };
+        if intent.replace(parsed).is_some() {
+            bail!("claim board contains duplicate or ambiguous claim link intents");
+        }
+    }
+    if let Some(intent) = intent {
+        // Check for competing fallback paths before changing either endpoint or the journal.
+        let _ = find_claim_fallback_transaction(&names)?;
+        let name = &intent.name;
         let proof = read_linked_claim(&directory, name, 1)?;
         if !proof.bytes.is_empty() || claim_entry_stat(&directory, name)?.st_mode & 0o777 != 0o600 {
             bail!("claim link intent must be empty and owner-private");
         }
+        // Old intents hash the full legacy destination name, including its prefix.
         let find = |checksum: &str| -> Result<Option<&OsString>> {
             let mut found = None;
             for candidate in &names {
@@ -276,7 +309,17 @@ fn recover_linked_claim_moves(root: &SafeRoot, lock: &KernelStateLock) -> Result
         };
         let source = find(&intent.source)?;
         let target = find(&intent.target)?;
-        lock.verify_direct_binding(root)?;
+        let source_is_claim = source
+            .map(|name| intent.verify_endpoint(name, &intent.target))
+            .transpose()?;
+        let target_is_claim = target
+            .map(|name| intent.verify_endpoint(name, &intent.source))
+            .transpose()?;
+        if matches!((source_is_claim, target_is_claim), (Some(source), Some(target)) if source == target)
+        {
+            bail!("claim link intent must bind a claim to its transaction entry");
+        }
+        verify_claim_board_lock(root, lock)?;
         match (source, target) {
             (Some(source), Some(target)) => {
                 let generation = read_linked_claim(&directory, source, 2)?;

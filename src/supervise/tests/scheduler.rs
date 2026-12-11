@@ -466,7 +466,7 @@ fn concurrent_disjoint_assignments_make_progress_and_finalize_in_plan_order() {
         serde_json::from_slice::<OrchestrationEvent>(line)
             .expect("event journal line must remain well formed");
     }
-    let run_root = repo_path.join(".maco/o2/runs/concurrent-plan-order");
+    let run_root = repo_path.join(".mars/o2/runs/concurrent-plan-order");
     for relative in [
         "evidence/incoming/child-a.json",
         "evidence/incoming/child-b.json",
@@ -1222,11 +1222,11 @@ fn claim_and_semantic_block_conflicts_fail_only_the_affected_assignment() {
 #[test]
 fn external_termination_named_conflict_release_and_reacquisition_form_one_recovery_sequence() {
     skip_without_containment!();
-    const HOLDER_PROCESS_ENV: &str = "MACO_ISSUE51_SUPERVISE_HOLDER_PROCESS";
-    const HOLDER_REPO_ENV: &str = "MACO_ISSUE51_SUPERVISE_HOLDER_REPO";
-    const HOLDER_ROOT_ENV: &str = "MACO_ISSUE51_SUPERVISE_HOLDER_ROOT";
-    const HOLDER_READY_ENV: &str = "MACO_ISSUE51_SUPERVISE_HOLDER_READY";
-    const HOLDER_CUSTODY_ENV: &str = "MACO_ISSUE51_SUPERVISE_HOLDER_CUSTODY";
+    const HOLDER_PROCESS_ENV: &str = "MARS_ISSUE51_SUPERVISE_HOLDER_PROCESS";
+    const HOLDER_REPO_ENV: &str = "MARS_ISSUE51_SUPERVISE_HOLDER_REPO";
+    const HOLDER_ROOT_ENV: &str = "MARS_ISSUE51_SUPERVISE_HOLDER_ROOT";
+    const HOLDER_READY_ENV: &str = "MARS_ISSUE51_SUPERVISE_HOLDER_READY";
+    const HOLDER_CUSTODY_ENV: &str = "MARS_ISSUE51_SUPERVISE_HOLDER_CUSTODY";
 
     if std::env::var_os(HOLDER_PROCESS_ENV).is_some() {
         let repo_path = PathBuf::from(
@@ -2447,7 +2447,7 @@ fn cascade_breaker_stops_admission_drains_active_and_releases_claims() {
     );
 
     let event_path = repo_path
-        .join(format!(".maco/o2/runs/{RUN_ID}"))
+        .join(format!(".mars/o2/runs/{RUN_ID}"))
         .join(ORCHESTRATION_EVENT_PATH);
     let (lock, condvar) = &*state;
     let admission_started = Instant::now();

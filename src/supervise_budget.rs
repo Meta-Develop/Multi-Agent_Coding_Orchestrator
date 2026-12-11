@@ -7447,8 +7447,8 @@ mod tests {
     fn midflight_process_death_recovers_reserved_aggregate_usage() {
         use std::os::unix::fs::PermissionsExt;
 
-        const CHILD_REPO_ENV: &str = "MACO_TEST_BUDGET_CRASH_REPO";
-        const CHILD_READY_ENV: &str = "MACO_TEST_BUDGET_CRASH_READY";
+        const CHILD_REPO_ENV: &str = "MARS_TEST_BUDGET_CRASH_REPO";
+        const CHILD_READY_ENV: &str = "MARS_TEST_BUDGET_CRASH_READY";
 
         if let (Ok(repo), Ok(ready)) = (
             std::env::var(CHILD_REPO_ENV),
@@ -7484,7 +7484,7 @@ mod tests {
             let prompt = std::path::Path::new(&repo).join("prompt.md");
             std::fs::write(&prompt, "exercise durable budget crash recovery\n")
                 .expect("write fake provider prompt");
-            for control_root in [".maco", ".maco-cache", ".codex", ".agents"] {
+            for control_root in [".mars", ".mars-cache", ".codex", ".agents"] {
                 std::fs::create_dir_all(std::path::Path::new(&repo).join(control_root))
                     .expect("create mandatory external-agent control root");
             }

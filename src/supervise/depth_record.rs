@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(emitted["depth_decision"]["mode"], "shadow");
         assert_eq!(
             emitted["depth_decision"]["record"]["schema"],
-            "maco.depth_decision.v1"
+            "mars.depth_decision.v1"
         );
         assert_eq!(
             emitted["depth_decision"]["record"]["decision"]["kind"],

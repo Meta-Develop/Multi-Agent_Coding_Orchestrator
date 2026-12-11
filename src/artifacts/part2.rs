@@ -7,9 +7,12 @@ fn validate_finalization(finalization: &ArtifactFinalization) -> Result<()> {
     if finalization.legacy_residue.as_ref().is_some_and(|residue| {
         finalization.control_placement.is_none()
             || residue.version != 1
-            || !residue
+            || (!residue
                 .marker
                 .matches(FINALIZATION_MARKER, MAX_FINALIZATION_BYTES)
+                && !residue
+                    .marker
+                    .matches(RETAINED_FINALIZATION_MARKER, MAX_FINALIZATION_BYTES))
             || residue.marker.bytes == 0
             || !residue
                 .lock
@@ -85,7 +88,7 @@ fn validate_finalization(finalization: &ArtifactFinalization) -> Result<()> {
 }
 
 fn validate_writer_evidence(evidence: &ArtifactWriterEvidence) -> Result<()> {
-    const PREFIX: &str = "maco-reservation-v1-";
+    const PREFIX: &str = "mars-reservation-v1-";
     if evidence.run_root_identity.file == 0
         || evidence.run_identity.file == 0
         || evidence.writer_lock_identity.file == 0
@@ -95,8 +98,13 @@ fn validate_writer_evidence(evidence: &ArtifactWriterEvidence) -> Result<()> {
     let suffix = evidence
         .reservation_id
         .strip_prefix(PREFIX)
+        .or_else(|| evidence.reservation_id.strip_prefix("maco-reservation-v1-"))
         .context("artifact reservation evidence has an unsupported format")?;
-    if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if suffix.len() != 32
+        || !suffix
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         bail!("artifact reservation evidence is malformed");
     }
     Ok(())
@@ -149,7 +157,7 @@ fn reservation_evidence_id(run_id: &str, run_identity: &FileIdentity) -> String 
     first.hash(&mut second);
     now.rotate_left(31).hash(&mut second);
     let second = second.finish();
-    format!("maco-reservation-v1-{first:016x}{second:016x}")
+    format!("mars-reservation-v1-{first:016x}{second:016x}")
 }
 
 fn finalization_checksum(finalization: &ArtifactFinalization) -> Result<String> {
@@ -248,8 +256,9 @@ fn read_artifact_control_file(
 }
 
 fn verify_legacy_residue(run: &SafeRoot, residue: &LegacyArtifactResidue) -> Result<()> {
+    verify_legacy_residue_namespace(run)?;
     for (name, expected) in [
-        (FINALIZATION_MARKER, &residue.marker),
+        (residue.marker.name.as_str(), &residue.marker),
         (RUN_LOCK_FILE, &residue.lock),
     ] {
         let (bytes, identity) = read_artifact_control_file(run, name, expected.bytes)?;
@@ -263,7 +272,9 @@ fn verify_legacy_residue(run: &SafeRoot, residue: &LegacyArtifactResidue) -> Res
 fn verify_legacy_residue_namespace(run: &SafeRoot) -> Result<()> {
     let max_entries = MAX_ARTIFACT_FILES.saturating_mul(2).saturating_add(128);
     let names = run.direct_child_names_bounded(max_entries)?;
-    let exact = [OsStr::new(FINALIZATION_MARKER), OsStr::new(RUN_LOCK_FILE)];
+    let marker =
+        finalization_marker_name(run)?.context("artifact legacy residue marker is missing")?;
+    let exact = [OsStr::new(marker), OsStr::new(RUN_LOCK_FILE)];
     if exact
         .iter()
         .any(|name| !names.iter().any(|entry| entry.as_os_str() == *name))
@@ -423,7 +434,9 @@ impl ArtifactTreeAudit {
 
 fn legacy_control_lookalike(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
-    name.eq_ignore_ascii_case(FINALIZATION_MARKER) || name.eq_ignore_ascii_case(RUN_LOCK_FILE)
+    name.eq_ignore_ascii_case(FINALIZATION_MARKER)
+        || name.eq_ignore_ascii_case(RETAINED_FINALIZATION_MARKER)
+        || name.eq_ignore_ascii_case(RUN_LOCK_FILE)
 }
 
 fn audit_artifact_tree_inner(
@@ -478,7 +491,8 @@ fn audit_artifact_directory(
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(entry.path())?;
         ensure_same_device(&metadata, device, &entry.path())?;
-        let legacy_marker = child_relative == Path::new(FINALIZATION_MARKER);
+        let legacy_marker = child_relative == Path::new(FINALIZATION_MARKER)
+            || child_relative == Path::new(RETAINED_FINALIZATION_MARKER);
         let legacy_lock = child_relative == Path::new(RUN_LOCK_FILE);
         if migrating
             && legacy_control_lookalike(&name)
@@ -529,6 +543,9 @@ fn audit_artifact_directory(
         }
         if legacy_lock || legacy_marker {
             ensure_private_regular_file(&entry.path())?;
+            if legacy_marker && audit.marker_seen {
+                bail!("artifact run has ambiguous finalization marker names");
+            }
             audit.marker_seen |= legacy_marker;
             audit.lock_seen |= legacy_lock;
             continue;
@@ -739,9 +756,17 @@ fn retention_item_quarantine_name(
     run_id: &str,
     identity: &FileIdentity,
 ) -> Result<std::ffi::OsString> {
+    retention_item_quarantine_name_with_prefix(run_id, identity, ".mars-retention-")
+}
+
+fn retention_item_quarantine_name_with_prefix(
+    run_id: &str,
+    identity: &FileIdentity,
+    prefix: &str,
+) -> Result<std::ffi::OsString> {
     let binding = serde_json::to_vec(&("artifact-retention-quarantine-v1", run_id, identity))?;
     Ok(std::ffi::OsString::from(format!(
-        ".maco-retention-{}",
+        "{prefix}{}",
         sha256_hex(&binding)
     )))
 }

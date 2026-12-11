@@ -136,8 +136,8 @@ export default function SessionsActions({
     run.freshness === 'refreshed' &&
     run.state === 'running' &&
     !run.terminal &&
-    run.maco.available &&
-    run.maco.lifecycle === 'active' &&
+    run.mars.available &&
+    run.mars.lifecycle === 'active' &&
     run.correction?.available &&
     !!eligibleCorrection &&
     !!correctionTarget &&
@@ -277,10 +277,10 @@ export default function SessionsActions({
           ) {
             // actionSubmitted/readAction validate the bounded identity array.
             const ids = JSON.parse(
-              localStorage.getItem('maco.sessions.v1.action.sent') ?? '[]',
+              localStorage.getItem('mars.sessions.v1.action.sent') ?? '[]',
             ) as string[]
             localStorage.setItem(
-              'maco.sessions.v1.action.sent',
+              'mars.sessions.v1.action.sent',
               JSON.stringify(ids.filter((id) => id !== submittedIdentity)),
             )
             consumed.current.delete(submittedIdentity)
@@ -348,9 +348,9 @@ export default function SessionsActions({
   const retryAvailable =
     capabilities.retry &&
     run.terminal &&
-    run.maco.available &&
-    run.maco.lifecycle === 'resumable' &&
-    !run.maco.resume_gate_denial &&
+    run.mars.available &&
+    run.mars.lifecycle === 'resumable' &&
+    !run.mars.resume_gate_denial &&
     !!run.native_run_id
   return (
     <section
@@ -697,7 +697,7 @@ export default function SessionsActions({
               blocked ||
               !capabilities.review ||
               !run.terminal ||
-              run.maco.lifecycle !== 'finalized' ||
+              run.mars.lifecycle !== 'finalized' ||
               !assignmentValid ||
               !run.native_run_id ||
               submitted(`review:${assignment}`)

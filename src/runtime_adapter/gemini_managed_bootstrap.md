@@ -70,7 +70,7 @@ counters. Existing native-journal, read-only, closure, admission, grant breach
 and cleanup checks remain applicable.
 
 Run `node --test src/runtime_adapter/gemini_code_assist_wire.test.mjs` with Node
-22.22.2. The source-binding case requires `MACO_CODE_ASSIST_PUBLIC_SOURCE`
+22.22.2. The source-binding case requires `MARS_CODE_ASSIST_PUBLIC_SOURCE`
 pointing to the installed pinned bundle; it reads/hashes text without executing
 vendor code. Installed-module bootstrap tests require their documented isolated
 namespace prerequisites. No synthetic test establishes real provider acceptance.

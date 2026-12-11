@@ -35,14 +35,14 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": true,
         "lifecycle": "finalized",
         "runtime": "codex",
         "source_report_success": true
       },
-      "maco_observed_at": 1796024248.7226646,
+      "mars_observed_at": 1796024248.7226646,
       "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "observed_at": 1796024248.722087,
       "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
@@ -51,7 +51,7 @@
       "sub_state": "exited",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
+      "unit": "mars-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
     },
     "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
@@ -188,11 +188,11 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "review",
-      "maco": {
+      "mars": {
         "available": false,
         "command_exit_code": 1
       },
-      "maco_observed_at": 1796024261.855025,
+      "mars_observed_at": 1796024261.855025,
       "native_run_id": "wb-5e6a9e44e6274391a9101704cffec7de",
       "observed_at": 1796024256.3635495,
       "run_id": "wb-5e6a9e44e6274391a9101704cffec7de",
@@ -201,7 +201,7 @@
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-5e6a9e44e6274391a9101704cffec7de-1.service"
+      "unit": "mars-workbench-5e6a9e44e6274391a9101704cffec7de-1.service"
     },
     "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
@@ -228,14 +228,14 @@
       "exec_main_status": "1",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "interrupted",
         "runtime": null,
         "source_report_success": null
       },
-      "maco_observed_at": 1796024261.8582172,
+      "mars_observed_at": 1796024261.8582172,
       "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "observed_at": 1796024261.8578947,
       "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
@@ -244,7 +244,7 @@
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
+      "unit": "mars-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
     },
     "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
@@ -265,7 +265,7 @@
     },
     "error": {
       "code": "retry_unavailable",
-      "message": "Only terminal runs with a MACO resumable finalization checkpoint can retry."
+      "message": "Only terminal runs with a MARS resumable finalization checkpoint can retry."
     },
     "ok": false,
     "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
@@ -293,14 +293,14 @@
       "exec_main_status": "1",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "resumable",
         "runtime": null,
         "source_report_success": null
       },
-      "maco_observed_at": 1796024263.3777251,
+      "mars_observed_at": 1796024263.3777251,
       "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "observed_at": 1796024262.2588243,
       "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
@@ -309,7 +309,7 @@
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
+      "unit": "mars-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
     },
     "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
@@ -336,14 +336,14 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "resumable",
         "runtime": null,
         "source_report_success": null
       },
-      "maco_observed_at": 1796024263.7310624,
+      "mars_observed_at": 1796024263.7310624,
       "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "observed_at": 1796024263.5033338,
       "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
@@ -352,7 +352,7 @@
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-2.service"
+      "unit": "mars-workbench-8303dde8cca24fe39fdd8256d9c99803-2.service"
     },
     "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
@@ -379,14 +379,14 @@
       "exec_main_status": "1",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": true,
         "lifecycle": "finalized",
         "runtime": "codex",
         "source_report_success": false
       },
-      "maco_observed_at": 1796024263.8417356,
+      "mars_observed_at": 1796024263.8417356,
       "native_run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
       "observed_at": 1796024263.8410363,
       "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
@@ -395,7 +395,7 @@
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-208ed2b87b78454f9d865c3bb9d87e09-1.service"
+      "unit": "mars-workbench-208ed2b87b78454f9d865c3bb9d87e09-1.service"
     },
     "service_id": "s-be55e7517ceb76e5f309f1ea15572374915b01660abe03e27297686127e1167c",
     "version": 1
@@ -429,7 +429,7 @@
               "paths": ["src/lib.rs"]
             }
           ],
-          "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MACO will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate.",
+          "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MARS will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate.",
           "question_id": "pq-32310e85d0e33f2027924a08840b9ea6720d9b0e68a8d738fccb76647ed77bf5"
         }
       ],
@@ -467,18 +467,18 @@
     "ok": true,
     "result": {
       "active_state": "active",
-      "admission": "native_maco_gates_no_acceptance_inferred",
+      "admission": "native_mars_gates_no_acceptance_inferred",
       "answer_recorded": true,
       "attempt": 2,
       "exec_main_code": "0",
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "planning_clarification",
-      "maco": {
+      "mars": {
         "available": false,
         "command_exit_code": 1
       },
-      "maco_observed_at": 1796024264.1970801,
+      "mars_observed_at": 1796024264.1970801,
       "native_run_id": "wb-9f6d7e654cbc4d4cb2ee525cff26e950",
       "observed_at": 1796024264.0387163,
       "outcome": "new_attempt_observation",
@@ -489,7 +489,7 @@
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-208ed2b87b78454f9d865c3bb9d87e09-2.service"
+      "unit": "mars-workbench-208ed2b87b78454f9d865c3bb9d87e09-2.service"
     },
     "service_id": "s-be55e7517ceb76e5f309f1ea15572374915b01660abe03e27297686127e1167c",
     "version": 1
@@ -524,11 +524,11 @@
         "url": "https://github.com/example/project/issues/43"
       },
       "kind": "issue",
-      "maco": {
+      "mars": {
         "available": false,
         "command_exit_code": 1
       },
-      "maco_observed_at": 1796024264.3107536,
+      "mars_observed_at": 1796024264.3107536,
       "native_run_id": "wb-d125513466754a7b9f6955e16bbdb240",
       "observed_at": 1796024264.2051282,
       "run_id": "wb-d125513466754a7b9f6955e16bbdb240",
@@ -537,7 +537,7 @@
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-d125513466754a7b9f6955e16bbdb240-1.service"
+      "unit": "mars-workbench-d125513466754a7b9f6955e16bbdb240-1.service"
     },
     "service_id": "s-8d7e142be82b1162c4f333ed57f248731af68d48612e194136f9a26e6453fab6",
     "version": 1

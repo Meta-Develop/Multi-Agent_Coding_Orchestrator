@@ -1459,7 +1459,7 @@ fn github_issue_effect_from_json(value: &serde_json::Value) -> Result<GithubIssu
 fn external_effect_marked_body(body: &str, marker: &str) -> Result<String> {
     validate_external_effect_marker_argument(marker)?;
     if body.contains(EXTERNAL_EFFECT_MARKER_PREFIX) {
-        bail!("external effect body already contains a reserved maco marker");
+        bail!("external effect body already contains a reserved mars marker");
     }
     let marked = if body.is_empty() {
         marker.to_string()

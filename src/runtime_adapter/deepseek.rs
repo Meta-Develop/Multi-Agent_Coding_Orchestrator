@@ -15,7 +15,7 @@
 //! and `final.reason.kind === "completed"`.
 //!
 //! Headless has no `--model` or `--effort` flag. Model and effort are bound by
-//! a MACO-owned `--patch` overlay on `agent-default-model` (`provider:
+//! a MARS-owned `--patch` overlay on `agent-default-model` (`provider:
 //! deepseek-official`, the shipped route). Official adapter efforts are
 //! `off|low|high|max`. Requested effort is the identity. A served model is
 //! accepted only when an event reports one and it matches the request.
@@ -263,7 +263,7 @@ fn permission_patch_document(model: &str, effort: &str, writable: bool) -> Resul
     };
     let workspace_approval = if writable { "never" } else { "ask" };
     let mut document = format!(
-        r#"# MACO DeepSeek headless launch overlay.
+        r#"# MARS DeepSeek headless launch overlay.
 # Protocol pin: deepseek-harness {PROTOCOL_VERSION}
 # Published npm package pin: @deepseek-ai/dsh@{PUBLISHED_NPM_VERSION}
 - id: session-telemetry-otel
@@ -286,7 +286,7 @@ fn permission_patch_document(model: &str, effort: &str, writable: bool) -> Resul
       read-only:
         sandbox: read-only
         approval: never
-        name: MACO read-only
+        name: MARS read-only
         description: Sandbox read-only and reject calls that need human approval.
       workspace-write:
         sandbox: workspace-write
@@ -424,19 +424,19 @@ fn prepare_patch_document(prompt: &Path, document: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Absolute non-symlink `MACO_DSH_BIN`. There is no PATH fallback and no Nix pin.
+/// Absolute non-symlink `MARS_DSH_BIN`. There is no PATH fallback and no Nix pin.
 pub fn resolve_configured_executable(
     program_override: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
     let Some(program) = program_override else {
         bail!(
-            "MACO_DSH_BIN must be an absolute path to a non-symlink regular file; ambient PATH and the bare name dsh are refused"
+            "MARS_DSH_BIN must be an absolute path to a non-symlink regular file; ambient PATH and the bare name dsh are refused"
         );
     };
     let program = PathBuf::from(program);
     if !program.is_absolute() {
         bail!(
-            "MACO_DSH_BIN must be an absolute path; ambient PATH and relative resolution are refused (requested {})",
+            "MARS_DSH_BIN must be an absolute path; ambient PATH and relative resolution are refused (requested {})",
             program.display()
         );
     }

@@ -11,7 +11,7 @@ function refusal(message) {
 }
 
 function encode(value) {
-  if (typeof value === "bigint") return { $macoInt: value.toString(10) };
+  if (typeof value === "bigint") return { $marsInt: value.toString(10) };
   if (Array.isArray(value)) return value.map(encode);
   if (value && typeof value === "object") {
     const out = {};

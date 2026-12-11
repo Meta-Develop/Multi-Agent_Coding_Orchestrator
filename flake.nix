@@ -26,7 +26,7 @@
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
 
       # The package fileset has no `.git`, so identity comes from the flake.
-      macoSourceIdentity =
+      marsSourceIdentity =
         if builtins.isString (self.rev or null)
           && builtins.match "[0-9a-f]{40}" self.rev != null then {
           revision = self.rev;
@@ -55,7 +55,7 @@
       # shell, Node tree, and desktop-only lockfile.
       camHeadlessLibSrc = ./account-manager/core;
 
-      macoSrc = lib.fileset.toSource {
+      marsSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
           ./.cargo
@@ -72,7 +72,7 @@
         ];
       };
 
-      macoPackageFor = system:
+      marsPackageFor = system:
         let
           pkgs = pkgsFor system;
           rustToolchain = rustToolchainFor pkgs;
@@ -81,8 +81,8 @@
             rustc = rustToolchain;
           };
           # Hash immutable source inputs, never Cargo's modified build tree.
-          sourceManifest = pkgs.runCommand "maco-source-manifest.json" { } ''
-            ${pkgs.python3}/bin/python3 - "${macoSrc}" "$out" <<'PY'
+          sourceManifest = pkgs.runCommand "mars-source-manifest.json" { } ''
+            ${pkgs.python3}/bin/python3 - "${marsSrc}" "$out" <<'PY'
             import hashlib
             import json
             import os
@@ -114,8 +114,8 @@
                     raise ValueError("unsupported source entry")
             manifest = {
                 "schema_version": 1,
-                "source_revision": "${macoSourceIdentity.revision}",
-                "source_state": "${macoSourceIdentity.state}",
+                "source_revision": "${marsSourceIdentity.revision}",
+                "source_state": "${marsSourceIdentity.state}",
                 "files": files,
             }
             pathlib.Path(sys.argv[2]).write_text(
@@ -128,22 +128,22 @@
         rustPlatform.buildRustPackage {
           pname = "mars";
           version = cargoToml.package.version;
-          src = macoSrc;
+          src = marsSrc;
 
           cargoLock.lockFile = ./Cargo.lock;
 
           env = {
-            MACO_SOURCE_REVISION = macoSourceIdentity.revision;
-            MACO_SOURCE_STATE = macoSourceIdentity.state;
+            MARS_SOURCE_REVISION = marsSourceIdentity.revision;
+            MARS_SOURCE_STATE = marsSourceIdentity.state;
           };
 
           # Read the generated input at build time, without import-from-derivation.
           preBuild = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-            export MACO_SOURCE_MANIFEST_SHA256="$(sha256sum "${sourceManifest}" | cut -d ' ' -f 1)"
+            export MARS_SOURCE_MANIFEST_SHA256="$(sha256sum "${sourceManifest}" | cut -d ' ' -f 1)"
           '';
 
           # Select the public CLI and, on Linux, the CAM authority and setup tools.
-          cargoBuildFlags = [ "--locked" "-p" "multi-agent-runtime-system" "--bin" "mars" "--bin" "maco" ]
+          cargoBuildFlags = [ "--locked" "-p" "multi-agent-runtime-system" "--bin" "mars" ]
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               "-p" "coding-agent-manager" "--bin" "account-authority" "--bin" "cam-grok-setup" "--bin" "cam-codex-setup"
             ];
@@ -176,19 +176,9 @@
             echo "$version_output"
             printf '%s\n' "$version_output" | grep -Fx "mars ${cargoToml.package.version}"
             printf '%s\n' "$version_output" | grep -Fx "package_version=${cargoToml.package.version}"
-            printf '%s\n' "$version_output" | grep -Fx "source_revision=${macoSourceIdentity.revision}"
-            printf '%s\n' "$version_output" | grep -Fx "source_state=${macoSourceIdentity.state}"
-            test -f "$out/bin/maco"
-            test ! -L "$out/bin/maco"
-            test -x "$out/bin/maco"
-            version_output="$("$out/bin/maco" --version)"
-            echo "$version_output"
-            printf '%s\n' "$version_output" | grep -Fx "maco ${cargoToml.package.version}"
-            printf '%s\n' "$version_output" | grep -Fx "package_version=${cargoToml.package.version}"
-            printf '%s\n' "$version_output" | grep -Fx "source_revision=${macoSourceIdentity.revision}"
-            printf '%s\n' "$version_output" | grep -Fx "source_state=${macoSourceIdentity.state}"
+            printf '%s\n' "$version_output" | grep -Fx "source_revision=${marsSourceIdentity.revision}"
+            printf '%s\n' "$version_output" | grep -Fx "source_state=${marsSourceIdentity.state}"
             test ! -e "$out/bin/multi-agent-runtime-system"
-            test ! -e "$out/bin/multi-agent-coding-orchestrator"
           '' + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             test -f "$out/bin/account-authority"
             test ! -L "$out/bin/account-authority"
@@ -210,8 +200,8 @@
             test -f "$out/source-manifest.json"
             test ! -L "$out/source-manifest.json"
             cmp "${sourceManifest}" "$out/source-manifest.json"
-            cmp "$out/source-manifest.json" "$out/share/maco/source-manifest.json"
-            ${pkgs.python3}/bin/python3 - "$out" "${macoSrc}/src/bin/maco.rs" "${macoSrc}/account-manager/core/src/bin/grok_setup.rs" "${macoSrc}/account-manager/core/src/bin/codex_setup.rs" "${macoSrc}/src/bin/mars.rs" <<'PY'
+            cmp "$out/source-manifest.json" "$out/share/mars/source-manifest.json"
+            ${pkgs.python3}/bin/python3 - "$out" "${marsSrc}/src/bin/mars.rs" "${marsSrc}/account-manager/core/src/bin/grok_setup.rs" "${marsSrc}/account-manager/core/src/bin/codex_setup.rs" <<'PY'
             import hashlib
             import json
             import pathlib
@@ -222,27 +212,20 @@
             def digest(path):
                 with path.open("rb") as source:
                     return hashlib.file_digest(source, "sha256").hexdigest()
-            for name in ("source-manifest.json", "share/maco/source-manifest.json", "share/maco/main-helper.json", "share/maco/mars-helper.json", "share/maco/grok-setup-helper.json", "share/maco/codex-setup-helper.json"):
+            for name in ("source-manifest.json", "share/mars/source-manifest.json", "share/mars/mars-helper.json", "share/mars/grok-setup-helper.json", "share/mars/codex-setup-helper.json"):
                 metadata = (root / name).lstat()
                 assert stat.S_ISREG(metadata.st_mode)
                 assert 0 < metadata.st_size <= 1024 * 1024
                 assert stat.S_IMODE(metadata.st_mode) == 0o444, f"{name}: unexpected mode {oct(stat.S_IMODE(metadata.st_mode))}"
-            binary = root / "bin/maco"
+            binary = root / "bin/mars"
             assert stat.S_ISREG(binary.lstat().st_mode)
             with binary.open("rb") as source:
                 assert source.read(4) == b"\x7fELF"
-            declaration = json.loads((root / "share/maco/main-helper.json").read_text())
-            assert declaration == {
-                "schema": "maco-source-bound-main-helper-v1",
-                "binary_sha256": digest(binary),
-                "source_manifest_sha256": digest(root / "share/maco/source-manifest.json"),
-                "main_entry_sha256": digest(pathlib.Path(sys.argv[2])),
-            }
-            assert json.loads((root / "share/maco/mars-helper.json").read_text()) == {
-                "schema": "maco-source-bound-mars-helper-v1",
+            assert json.loads((root / "share/mars/mars-helper.json").read_text()) == {
+                "schema": "mars-source-bound-mars-helper-v1",
                 "binary_sha256": digest(root / "bin/mars"),
-                "source_manifest_sha256": digest(root / "share/maco/source-manifest.json"),
-                "main_entry_sha256": digest(pathlib.Path(sys.argv[5])),
+                "source_manifest_sha256": digest(root / "share/mars/source-manifest.json"),
+                "main_entry_sha256": digest(pathlib.Path(sys.argv[2])),
             }
             setup = root / "bin/cam-grok-setup"
             metadata = setup.lstat()
@@ -250,10 +233,10 @@
             assert metadata.st_mode & 0o6022 == 0
             with setup.open("rb") as source:
                 assert source.read(4) == b"\x7fELF"
-            assert json.loads((root / "share/maco/grok-setup-helper.json").read_text()) == {
-                "schema": "maco-source-bound-grok-setup-helper-v1",
+            assert json.loads((root / "share/mars/grok-setup-helper.json").read_text()) == {
+                "schema": "mars-source-bound-grok-setup-helper-v1",
                 "binary_sha256": digest(setup),
-                "source_manifest_sha256": digest(root / "share/maco/source-manifest.json"),
+                "source_manifest_sha256": digest(root / "share/mars/source-manifest.json"),
                 "setup_entry_sha256": digest(pathlib.Path(sys.argv[3])),
             }
             setup = root / "bin/cam-codex-setup"
@@ -262,10 +245,10 @@
             assert metadata.st_mode & 0o6022 == 0
             with setup.open("rb") as source:
                 assert source.read(4) == b"\x7fELF"
-            assert json.loads((root / "share/maco/codex-setup-helper.json").read_text()) == {
-                "schema": "maco-source-bound-codex-setup-helper-v1",
+            assert json.loads((root / "share/mars/codex-setup-helper.json").read_text()) == {
+                "schema": "mars-source-bound-codex-setup-helper-v1",
                 "binary_sha256": digest(setup),
-                "source_manifest_sha256": digest(root / "share/maco/source-manifest.json"),
+                "source_manifest_sha256": digest(root / "share/mars/source-manifest.json"),
                 "setup_entry_sha256": digest(pathlib.Path(sys.argv[4])),
             }
             PY
@@ -273,9 +256,10 @@
             test ! -e "$out/bin/account-authority"
             test ! -e "$out/bin/cam-grok-setup"
             test ! -e "$out/bin/cam-codex-setup"
-            test ! -e "$out/share/maco/grok-setup-helper.json"
-            test ! -e "$out/share/maco/codex-setup-helper.json"
-            test ! -e "$out/share/maco/mars-helper.json"
+            test ! -e "$out/share/mars/grok-setup-helper.json"
+            test ! -e "$out/share/mars/codex-setup-helper.json"
+            test ! -e "$out/share/mars/mars-helper.json"
+            test ! -e "$out/share/mars/source-manifest.json"
             test ! -e "$out/source-manifest.json"
           '' + ''
             runHook postInstallCheck
@@ -285,12 +269,12 @@
             rm -f "$out/bin/multi-agent-runtime-system"
           '' + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             install -m 0444 "${sourceManifest}" "$out/source-manifest.json"
-            install -Dm 0444 "${sourceManifest}" "$out/share/maco/source-manifest.json"
+            install -Dm 0444 "${sourceManifest}" "$out/share/mars/source-manifest.json"
           '';
 
           # Strip/patchelf must finish before binding the installed native image.
           postFixup = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-            ${pkgs.python3}/bin/python3 - "$out" "${macoSrc}/src/bin/maco.rs" "${macoSrc}/account-manager/core/src/bin/grok_setup.rs" "${macoSrc}/account-manager/core/src/bin/codex_setup.rs" "${macoSrc}/src/bin/mars.rs" <<'PY'
+            ${pkgs.python3}/bin/python3 - "$out" "${marsSrc}/src/bin/mars.rs" "${marsSrc}/account-manager/core/src/bin/grok_setup.rs" "${marsSrc}/account-manager/core/src/bin/codex_setup.rs" <<'PY'
             import hashlib
             import json
             import pathlib
@@ -300,43 +284,34 @@
             def digest(path):
                 with path.open("rb") as source:
                     return hashlib.file_digest(source, "sha256").hexdigest()
-            declaration = {
-                "schema": "maco-source-bound-main-helper-v1",
-                "binary_sha256": digest(root / "bin/maco"),
-                "source_manifest_sha256": digest(root / "share/maco/source-manifest.json"),
+            mars_declaration = {
+                "schema": "mars-source-bound-mars-helper-v1",
+                "binary_sha256": digest(root / "bin/mars"),
+                "source_manifest_sha256": digest(root / "share/mars/source-manifest.json"),
                 "main_entry_sha256": digest(pathlib.Path(sys.argv[2])),
             }
-            path = root / "share/maco/main-helper.json"
-            path.write_text(json.dumps(declaration, sort_keys=True, separators=(",", ":")) + "\n")
-            path.chmod(0o444)
-            mars_declaration = {
-                "schema": "maco-source-bound-mars-helper-v1",
-                "binary_sha256": digest(root / "bin/mars"),
-                "source_manifest_sha256": digest(root / "share/maco/source-manifest.json"),
-                "main_entry_sha256": digest(pathlib.Path(sys.argv[5])),
-            }
-            path = root / "share/maco/mars-helper.json"
+            path = root / "share/mars/mars-helper.json"
             path.write_text(json.dumps(mars_declaration, sort_keys=True, separators=(",", ":")) + "\n")
             path.chmod(0o444)
             setup_declaration = {
-                "schema": "maco-source-bound-grok-setup-helper-v1",
+                "schema": "mars-source-bound-grok-setup-helper-v1",
                 "binary_sha256": digest(root / "bin/cam-grok-setup"),
-                "source_manifest_sha256": digest(root / "share/maco/source-manifest.json"),
+                "source_manifest_sha256": digest(root / "share/mars/source-manifest.json"),
                 "setup_entry_sha256": digest(pathlib.Path(sys.argv[3])),
             }
-            path = root / "share/maco/grok-setup-helper.json"
+            path = root / "share/mars/grok-setup-helper.json"
             path.write_text(json.dumps(setup_declaration, sort_keys=True, separators=(",", ":")) + "\n")
             path.chmod(0o444)
             codex_setup_declaration = {
-                "schema": "maco-source-bound-codex-setup-helper-v1",
+                "schema": "mars-source-bound-codex-setup-helper-v1",
                 "binary_sha256": digest(root / "bin/cam-codex-setup"),
-                "source_manifest_sha256": digest(root / "share/maco/source-manifest.json"),
+                "source_manifest_sha256": digest(root / "share/mars/source-manifest.json"),
                 "setup_entry_sha256": digest(pathlib.Path(sys.argv[4])),
             }
-            path = root / "share/maco/codex-setup-helper.json"
+            path = root / "share/mars/codex-setup-helper.json"
             path.write_text(json.dumps(codex_setup_declaration, sort_keys=True, separators=(",", ":")) + "\n")
             path.chmod(0o444)
-            for manifest_name in ("source-manifest.json", "share/maco/source-manifest.json"):
+            for manifest_name in ("source-manifest.json", "share/mars/source-manifest.json"):
                 (root / manifest_name).chmod(0o444)
             PY
           '';
@@ -354,11 +329,10 @@
       packages = forEachSystem (system:
         let pkgs = pkgsFor system;
         in rec {
-          mars = macoPackageFor system;
+          mars = marsPackageFor system;
           default = mars;
-          maco = mars;
         } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          runtime-test-helpers = pkgs.runCommand "maco-runtime-test-helpers" { } ''
+          runtime-test-helpers = pkgs.runCommand "mars-runtime-test-helpers" { } ''
             mkdir -p "$out/bin"
             ln -s ${pkgs.coreutils}/bin/env "$out/bin/env"
             ln -s ${pkgs.bash}/bin/sh "$out/bin/sh"
@@ -374,15 +348,10 @@
           program = "${self.packages.${system}.mars}/bin/mars";
         };
         default = mars;
-        maco = {
-          type = "app";
-          program = "${self.packages.${system}.mars}/bin/maco";
-        };
       });
 
       overlays.default = final: prev: {
         mars = self.packages.${prev.stdenv.hostPlatform.system}.mars;
-        maco = self.packages.${prev.stdenv.hostPlatform.system}.mars;
       };
 
       devShells = forEachSystem (system:

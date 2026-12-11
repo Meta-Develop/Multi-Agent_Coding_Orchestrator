@@ -1413,7 +1413,7 @@ mod tests {
     ) -> SandboxDenialEvidence {
         SandboxDenialEvidence {
             boundary: SandboxDenialBoundary::InnerCodex,
-            policy_id: "maco_external_codex_inner_v1".to_string(),
+            policy_id: "mars_external_codex_inner_v1".to_string(),
             operation: SandboxDeniedOperation::Write,
             path: path.map(PathBuf::from),
             retryability,
@@ -1637,7 +1637,7 @@ mod tests {
         );
         let json = denial.to_json().expect("sandbox JSON");
         assert!(json.contains("\"boundary\":\"inner_codex\""));
-        assert!(json.contains("\"policy_id\":\"maco_external_codex_inner_v1\""));
+        assert!(json.contains("\"policy_id\":\"mars_external_codex_inner_v1\""));
         assert_eq!(json.matches("\"boundary\"").count(), 1);
         assert_eq!(json.matches("\"policy_id\"").count(), 1);
 
@@ -1657,7 +1657,7 @@ mod tests {
     #[test]
     fn sandbox_nested_wire_path_survives_gate_denial_round_trip() {
         let evidence: SandboxDenialEvidence = serde_json::from_str(
-            r#"{"boundary":"inner_codex","policy_id":"maco_external_codex_inner_v1","operation":"write","path":".agents/docs/policy.md","retryability":"requires_declared_exception"}"#,
+            r#"{"boundary":"inner_codex","policy_id":"mars_external_codex_inner_v1","operation":"write","path":".agents/docs/policy.md","retryability":"requires_declared_exception"}"#,
         )
         .expect("validated imported sandbox evidence");
         let denial = GateDenial::from_sandbox_denial("sandbox-fix", "worker-a", evidence.clone())

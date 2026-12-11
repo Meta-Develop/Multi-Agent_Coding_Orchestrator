@@ -1,6 +1,6 @@
 {
   "schema": "workbench_plan_v1",
-  "experiment_id": "maco-orca-small-workbench-v1",
+  "experiment_id": "mars-orca-small-workbench-v1",
   "evidence_kind": "real",
   "repository_base_snapshot": "eb65786a6810091869b180829ca11b4044ce8857",
   "environment": "Linux, Python 3.11+, same hardware and toolchain, clean isolated checkouts; record exact versions in retained execution evidence",
@@ -17,7 +17,7 @@
   },
   "budget_note": "All coordination, workers, review, tests and retries count. Token ceiling only; USD pricing unavailable until supported complete attributable evidence exists. No paid calls are authorized by this plan. Eligibility must be verified on both products before an operator separately authorizes execution.",
   "repetitions": 1,
-  "arm_order": ["maco", "orca"],
+  "arm_order": ["mars", "orca"],
   "tasks": [
     {
       "id": "portability-json",

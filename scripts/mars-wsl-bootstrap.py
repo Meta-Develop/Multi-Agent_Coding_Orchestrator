@@ -183,23 +183,17 @@ def probe_user_manager(uid=None, euid=None, run=command,
     return result
 
 
-def maco_candidates(home, store=Path('/nix/store')):
+def mars_candidates(home, store=Path('/nix/store')):
     direct = [home / '.local/bin/mars', home / '.nix-profile/bin/mars',
               Path('/usr/local/bin/mars'), Path('/usr/bin/mars'),
-              Path('/nix/var/nix/profiles/default/bin/mars'),
-              home / '.local/bin/maco', home / '.nix-profile/bin/maco',
-              Path('/usr/local/bin/maco'), Path('/usr/bin/maco'),
-              Path('/nix/var/nix/profiles/default/bin/maco')]
+              Path('/nix/var/nix/profiles/default/bin/mars')]
     # Deterministic store scan, with no more than 32 executable probes.
     try:
-        binaries = {path for package in ('mars', 'maco') for binary in ('mars', 'maco')
-                    for path in store.glob('*-' + package + '-*/bin/' + binary)
+        binaries = (path for path in store.glob('*-mars-*/bin/mars')
                     if not path.parent.parent.name.endswith('.drv')
                     and path.parent.parent.is_dir() and path.is_file()
-                    and os.access(path, os.X_OK)}
-        store_paths = sorted(binaries, key=lambda p: (str(p.parent.parent),
-                                                     1 if p.name == 'mars' else 0),
-                             reverse=True)[:32]
+                    and os.access(path, os.X_OK))
+        store_paths = sorted(binaries, reverse=True)[:32]
     except OSError:
         store_paths = []
     return direct + store_paths
@@ -240,7 +234,7 @@ def inspect_environment(home=None, uid=None, username='', wsl_conf=Path('/etc/ws
         result['runtime_dir'] = {'path': str(runtime), 'exists': False, 'owner_matches': False, 'private': False}
     probes = []
     seen = set()
-    for candidate in maco_candidates(home) if candidates is None else candidates:
+    for candidate in mars_candidates(home) if candidates is None else candidates:
         try:
             physical = validate(Path(candidate), {0, uid})
             if str(physical) in seen:
@@ -263,25 +257,25 @@ def inspect_environment(home=None, uid=None, username='', wsl_conf=Path('/etc/ws
             probes.append(item)
         except (OSError, ValueError):
             continue
-    result['maco_candidates'] = probes
+    result['mars_candidates'] = probes
     compatible = [item for item in probes if item['compatible']]
     # Prefer the newest advertised release; stable input order breaks revision ties,
     # keeping an explicit user/system installation ahead of store discovery.
     def version_key(item):
         match = re.search(r'\b(\d+)\.(\d+)\.(\d+)', item['version'])
         return tuple(map(int, match.groups())) if match else (0, 0, 0)
-    result['recommended_maco'] = max(compatible, key=version_key)['path'] if compatible else None
+    result['recommended_mars'] = max(compatible, key=version_key)['path'] if compatible else None
     require(repo is None or (isinstance(repo, str) and repo.startswith('/')
             and not any(ord(c) < 32 for c in repo)), 'Storage repository must be an absolute Linux path')
     result['storage_repo'] = str(home if repo is None else repo)
     result['storage'] = None
     result['doctor_checks'] = None
     result['live_execution'] = {'status': 'unknown', 'reason': 'not tested by read-only readiness'}
-    if result['recommended_maco']:
+    if result['recommended_mars']:
         # Doctor may exit 1 for an observed failure; that is still valid evidence.
         try:
             try:
-                raw = run([result['recommended_maco'], 'doctor', '--json', '--repo',
+                raw = run([result['recommended_mars'], 'doctor', '--json', '--repo',
                            result['storage_repo']], env=env, timeout=10)
             except subprocess.CalledProcessError as error:
                 if error.returncode != 1:
@@ -303,7 +297,7 @@ def inspect_environment(home=None, uid=None, username='', wsl_conf=Path('/etc/ws
                     result['doctor_checks'] = report.get('checks')
         except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
             pass
-    config = home / '.config/maco/machine-global.json'
+    config = home / '.config/mars/machine-global.json'
     config_result = {'exists': config.exists(), 'tmpfs_warning': False}
     try:
         data = json.loads(config.read_text(encoding='utf-8'))
@@ -318,12 +312,12 @@ def inspect_environment(home=None, uid=None, username='', wsl_conf=Path('/etc/ws
     except (OSError, ValueError, RecursionError):
         pass
     result['machine_global'] = config_result
-    result['workbench_prepared'] = (home / '.local/share/maco/workbench/prepared.json').is_file()
+    result['workbench_prepared'] = (home / '.local/share/mars/workbench/prepared.json').is_file()
     checks = [('systemd_config', result['systemd_configured']), ('user_manager', result['user_manager_active']),
               ('linger', result['linger']), ('runtime_dir', all(result['runtime_dir'][key] for key in
                                                                ('exists', 'owner_matches', 'private')))]
     checks += [('tool:' + name, bool(physical)) for name, physical in checked_tools.items()]
-    checks += [('compatible_maco', bool(result['recommended_maco']))]
+    checks += [('compatible_mars', bool(result['recommended_mars']))]
     result['missing'] = [name for name, passed in checks if not passed]
     result['ready'] = not result['missing']
     return result
@@ -353,14 +347,14 @@ def verify_runtime_closure(directory):
     directory = Path(directory)
     with open_regular(directory / 'runtime-closure.json') as stream:
         receipt = json.load(stream)
-    require(isinstance(receipt, dict) and receipt.get('schema') == 'maco-ci-runtime-closure-v1',
+    require(isinstance(receipt, dict) and receipt.get('schema') == 'mars-ci-runtime-closure-v1',
             'Unsupported runtime closure schema')
     require(type(receipt.get('payload_bytes')) is int and receipt['payload_bytes'] > 0,
             'Invalid payload_bytes')
     for key in ('payload_sha256', 'binary_sha256'):
         require(isinstance(receipt.get(key), str) and SHA256.fullmatch(receipt[key]), 'Invalid ' + key)
-    require(isinstance(receipt.get('maco_root'), str) and STORE_ROOT.fullmatch(receipt['maco_root'])
-            and not receipt['maco_root'].endswith('.drv'), 'Invalid maco_root')
+    require(isinstance(receipt.get('mars_root'), str) and STORE_ROOT.fullmatch(receipt['mars_root'])
+            and not receipt['mars_root'].endswith('.drv'), 'Invalid mars_root')
     with open_regular(directory / 'runtime-closure.export') as stream:
         size, digest = digest_stream(stream)
     require(size == receipt['payload_bytes'] and digest == receipt['payload_sha256'].lower(),
@@ -368,14 +362,14 @@ def verify_runtime_closure(directory):
     return receipt
 
 
-def install_maco_binary(source, destination, expected_sha256, replace_existing=False, chown=None):
-    require(isinstance(expected_sha256, str) and SHA256.fullmatch(expected_sha256), 'A 64-hex MACO SHA-256 is required')
+def install_mars_binary(source, destination, expected_sha256, replace_existing=False, chown=None):
+    require(isinstance(expected_sha256, str) and SHA256.fullmatch(expected_sha256), 'A 64-hex MARS SHA-256 is required')
     destination = Path(destination)
     # Hash before creating directories or installation files.
     with open_regular(source) as stream:
         content = stream.read()
-    require(hashlib.sha256(content).hexdigest() == expected_sha256.lower(), 'MACO SHA-256 mismatch')
-    require(bool(content), 'Empty MACO binary')
+    require(hashlib.sha256(content).hexdigest() == expected_sha256.lower(), 'MARS SHA-256 mismatch')
+    require(bool(content), 'Empty MARS binary')
     require(not destination.is_symlink(), 'Destination symlink refused')
     if destination.exists():
         with open_regular(destination) as stream:
@@ -383,9 +377,9 @@ def install_maco_binary(source, destination, expected_sha256, replace_existing=F
             unchanged = digest_stream(stream)[1] == expected_sha256.lower()
         if unchanged and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o755:
             return False
-        require(replace_existing, 'Existing MARS requires --replace-existing-mars (legacy --replace-existing-maco)')
+        require(replace_existing, 'Existing MARS requires --replace-existing-mars')
     destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='.maco-install-', dir=str(destination.parent))
+    fd, temporary = tempfile.mkstemp(prefix='.mars-install-', dir=str(destination.parent))
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(content)
@@ -458,7 +452,7 @@ def systemd_pid1_active(comm=Path('/proc/1/comm')):
 def import_runtime_closure(directory, receipt, nix_store, env):
     # /run is fixed root custody, independent of TMPDIR and the user's source.
     parent = root_directory('/run')
-    with tempfile.TemporaryDirectory(prefix='maco-closure-', dir=str(parent)) as temporary:
+    with tempfile.TemporaryDirectory(prefix='mars-closure-', dir=str(parent)) as temporary:
         os.chown(temporary, 0, 0)
         os.chmod(temporary, 0o700)
         snapshot = Path(temporary) / 'runtime-closure.export'
@@ -493,10 +487,10 @@ def apply_root(args):
     require(user.pw_uid != 0, '--user must be non-root')
     # Verify supplied payloads before any mutation.
     receipt = verify_runtime_closure(args.runtime_closure) if args.runtime_closure else None
-    if args.maco_binary:
-        require(bool(args.maco_sha256) and SHA256.fullmatch(args.maco_sha256), '--mars-sha256 (or --maco-sha256) is required')
-        with open_regular(args.maco_binary) as stream:
-            require(digest_stream(stream)[1] == args.maco_sha256.lower(), 'MACO SHA-256 mismatch')
+    if args.mars_binary:
+        require(bool(args.mars_sha256) and SHA256.fullmatch(args.mars_sha256), '--mars-sha256 is required')
+        with open_regular(args.mars_binary) as stream:
+            require(digest_stream(stream)[1] == args.mars_sha256.lower(), 'MARS SHA-256 mismatch')
     changed = merge_wsl_conf_file('/etc/wsl.conf')
     # The merge guarantees systemd=true, even after a partially failed apply.
     result = {'schema': 1, 'restart_required': changed or not systemd_pid1_active(), 'changed': []}
@@ -540,22 +534,15 @@ def apply_root(args):
                 pass
         require(nix_store is not None, 'Install Nix through its reviewed installation route before importing a closure')
         import_runtime_closure(args.runtime_closure, receipt, nix_store, env)
-        maco_binary = trusted_executable(Path(receipt['maco_root']) / 'bin/maco', {0})
-        with open_regular(maco_binary) as stream:
-            require(digest_stream(stream)[1] == receipt['binary_sha256'].lower(), 'Imported MACO binary hash mismatch')
-        result['imported_maco'] = str(maco_binary)
-        mars_binary = Path(receipt['maco_root']) / 'bin/mars'
-        if os.path.lexists(mars_binary):
-            try:
-                trusted_executable(mars_binary, {0})
-                result['imported_maco'] = str(mars_binary)
-            except (OSError, ValueError):
-                pass
-    if args.maco_binary:
+        mars_binary = trusted_executable(Path(receipt['mars_root']) / 'bin/mars', {0})
+        with open_regular(mars_binary) as stream:
+            require(digest_stream(stream)[1] == receipt['binary_sha256'].lower(), 'Imported MARS binary hash mismatch')
+        result['imported_mars'] = str(mars_binary)
+    if args.mars_binary:
         # Installation parents are root custody, independent of user repos/configuration.
         parent = root_directory('/usr/local/bin')
-        if install_maco_binary(args.maco_binary, parent / 'mars', args.maco_sha256, args.replace_existing_maco):
-            result['changed'].append('maco')
+        if install_mars_binary(args.mars_binary, parent / 'mars', args.mars_sha256, args.replace_existing_mars):
+            result['changed'].append('mars')
     return result
 
 
@@ -568,10 +555,9 @@ def main(argv=None):
     parser.add_argument('--user')
     parser.add_argument('--repo', help='Existing Linux repository to observe during --check')
     parser.add_argument('--runtime-closure')
-    parser.add_argument('--mars-binary', '--maco-binary', dest='maco_binary')
-    parser.add_argument('--mars-sha256', '--maco-sha256', dest='maco_sha256')
-    parser.add_argument('--replace-existing-mars', '--replace-existing-maco',
-                        dest='replace_existing_maco', action='store_true')
+    parser.add_argument('--mars-binary')
+    parser.add_argument('--mars-sha256')
+    parser.add_argument('--replace-existing-mars', action='store_true')
     parser.add_argument('--skip-apt', action='store_true')
     args = parser.parse_args(argv)
     try:

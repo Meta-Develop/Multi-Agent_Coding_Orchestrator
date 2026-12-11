@@ -92,7 +92,7 @@ pub enum GrokInteractionProtocol {
 }
 
 /// Operator selector for [`RuntimeAdapterConfig::try_from_environment`].
-const GROK_INTERACTION_PROTOCOL_ENV: &str = "MACO_GROK_INTERACTION_PROTOCOL";
+const GROK_INTERACTION_PROTOCOL_ENV: &str = "MARS_GROK_INTERACTION_PROTOCOL";
 
 fn grok_interaction_protocol_from_operator_env(
     lookup: impl Fn(&str) -> Result<String, env::VarError>,
@@ -291,7 +291,7 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
                 host.claude_config_dir().display().to_string(),
             );
             spec.env.insert(
-                "MACO_HOSTED_CALLBACK_DIR".to_string(),
+                "MARS_HOSTED_CALLBACK_DIR".to_string(),
                 host.callback_dir().display().to_string(),
             );
             if !spec.argv.iter().any(|arg| arg == "--permission-mode") {
@@ -546,7 +546,7 @@ impl TypedRuntime {
     }
 }
 
-/// Opaque evidence that a rendered typed runtime retains MACO's bounded leaf
+/// Opaque evidence that a rendered typed runtime retains MARS's bounded leaf
 /// contract. It can only be constructed by checking the real adapter config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypedRuntimeContract {
@@ -696,13 +696,13 @@ impl RuntimeAdapterConfig {
     }
 
     /// Load operator overrides from environment without requiring a code change.
-    /// `MACO_<RUNTIME>_ARGS` is whitespace-separated and supports the same placeholders.
+    /// `MARS_<RUNTIME>_ARGS` is whitespace-separated and supports the same placeholders.
     /// Grok's protocol and safety argv are immutable; Grok operator overrides
     /// may select only the binary and screened environment passthrough.
     ///
     /// This infallible loader keeps the default Grok protocol. Supervisor
     /// construction uses [`Self::try_from_environment`], which refuses an
-    /// unsupported `MACO_GROK_INTERACTION_PROTOCOL` instead of falling back.
+    /// unsupported `MARS_GROK_INTERACTION_PROTOCOL` instead of falling back.
     pub fn from_environment(runtime: RuntimeId) -> Self {
         Self::from_adapter_environment(AdapterId::from_runtime(runtime))
     }
@@ -712,7 +712,7 @@ impl RuntimeAdapterConfig {
     }
 
     /// Checked operator environment load for supervisor worker/auditor construction.
-    /// Grok accepts only `MACO_GROK_INTERACTION_PROTOCOL=headless_streaming_json`
+    /// Grok accepts only `MARS_GROK_INTERACTION_PROTOCOL=headless_streaming_json`
     /// or `acp_stdio`. Absent keeps [`GrokInteractionProtocol::HeadlessStreamingJson`].
     /// Any other value, including empty or non-Unicode, is an error.
     pub fn try_from_environment(runtime: RuntimeId) -> Result<Self> {
@@ -859,7 +859,7 @@ impl RuntimeAdapterConfig {
         expected.binary = self.binary.clone();
         if self != &expected {
             bail!(
-                "Vibe launch contract refused: only MACO_VIBE_BIN may override the adapter; \
+                "Vibe launch contract refused: only MARS_VIBE_BIN may override the adapter; \
                  argument template, environment passthrough, stdin prompt, cwd flag, and \
                  output capture must stay at the immutable Vibe defaults"
             );
@@ -1382,7 +1382,7 @@ fn is_paired_option_flag(token: &str) -> bool {
     token.starts_with('-') && token != "-" && token != "--" && !token.contains('=')
 }
 
-/// Operator `MACO_<RUNTIME>_ENV` lists are comma-separated. Empty names are
+/// Operator `MARS_<RUNTIME>_ENV` lists are comma-separated. Empty names are
 /// dropped; denied names are omitted so a live insert after `allowed_env`
 /// cannot reinstate them.
 fn env_passthrough_names_from_operator_list(raw: &str) -> Vec<String> {
@@ -1538,7 +1538,7 @@ mod tests {
     fn grok_headless_proof_does_not_qualify_acp_by_model_name() -> Result<()> {
         let config = RuntimeAdapterConfig::try_from_adapter_environment_vars(
             AdapterId::Grok,
-            &[("MACO_GROK_INTERACTION_PROTOCOL", "acp_stdio")],
+            &[("MARS_GROK_INTERACTION_PROTOCOL", "acp_stdio")],
         )?;
         for (model, effort) in [
             ("grok-4.6", "xhigh"),
@@ -1570,7 +1570,7 @@ mod tests {
         use crate::process_runner::{EnvironmentMode, ProcessCommand, ProcessSpec, StdinMode};
         let config = RuntimeAdapterConfig::try_from_adapter_environment_vars(
             AdapterId::Grok,
-            &[("MACO_GROK_INTERACTION_PROTOCOL", "acp_stdio")],
+            &[("MARS_GROK_INTERACTION_PROTOCOL", "acp_stdio")],
         )?;
         let workspace = tempfile::tempdir()?;
         let context = launch_context(
@@ -2167,7 +2167,7 @@ mod tests {
 
     #[test]
     fn grok_from_environment_keeps_defaults_without_overrides() {
-        // The real operator may export MACO_GROK_BIN while running tests.
+        // The real operator may export MARS_GROK_BIN while running tests.
         // Exercise an absent-override lookup without mutating process globals.
         let config = RuntimeAdapterConfig::load_adapter_environment(AdapterId::Grok, |_| {
             Err(env::VarError::NotPresent)
@@ -2186,7 +2186,7 @@ mod tests {
 
         let explicit_default = RuntimeAdapterConfig::try_from_adapter_environment_vars(
             AdapterId::Grok,
-            &[("MACO_GROK_INTERACTION_PROTOCOL", "headless_streaming_json")],
+            &[("MARS_GROK_INTERACTION_PROTOCOL", "headless_streaming_json")],
         )?;
         assert_eq!(
             explicit_default.grok_interaction_protocol(),
@@ -2199,19 +2199,19 @@ mod tests {
 
         let error = RuntimeAdapterConfig::try_from_adapter_environment_vars(
             AdapterId::Grok,
-            &[("MACO_GROK_INTERACTION_PROTOCOL", "native")],
+            &[("MARS_GROK_INTERACTION_PROTOCOL", "native")],
         )
         .expect_err("unsupported protocol must fail closed");
         let message = error.to_string();
         assert!(
-            message.contains("MACO_GROK_INTERACTION_PROTOCOL"),
+            message.contains("MARS_GROK_INTERACTION_PROTOCOL"),
             "{message}"
         );
         assert!(message.contains("native"), "{message}");
 
         let cursor = RuntimeAdapterConfig::try_from_adapter_environment_vars(
             AdapterId::Cursor,
-            &[("MACO_GROK_INTERACTION_PROTOCOL", "native")],
+            &[("MARS_GROK_INTERACTION_PROTOCOL", "native")],
         )?;
         assert_eq!(cursor, RuntimeAdapterConfig::defaults(RuntimeId::Cursor));
         Ok(())
@@ -2222,15 +2222,15 @@ mod tests {
         let config = RuntimeAdapterConfig::try_from_adapter_environment_vars(
             AdapterId::DeepSeek,
             &[
-                ("MACO_DSH_ARGS", "--profile acp --add-dir /tmp"),
-                ("MACO_DSH_STDIN_PROMPT", "0"),
-                ("MACO_DSH_OUTPUT_CAPTURE", "output_file"),
-                ("MACO_DSH_CWD_FLAG", "--cwd"),
+                ("MARS_DSH_ARGS", "--profile acp --add-dir /tmp"),
+                ("MARS_DSH_STDIN_PROMPT", "0"),
+                ("MARS_DSH_OUTPUT_CAPTURE", "output_file"),
+                ("MARS_DSH_CWD_FLAG", "--cwd"),
                 (
-                    "MACO_DSH_ENV",
+                    "MARS_DSH_ENV",
                     "DSH_HOME,DSH_PERMISSION_MODE,DSH_TELEMETRY_OTLP_URL",
                 ),
-                ("MACO_DSH_BIN", "/opt/dsh"),
+                ("MARS_DSH_BIN", "/opt/dsh"),
             ],
         )?;
         assert_eq!(
@@ -2263,9 +2263,9 @@ mod tests {
         let config = RuntimeAdapterConfig::try_from_adapter_environment_vars(
             AdapterId::Grok,
             &[
-                ("MACO_GROK_INTERACTION_PROTOCOL", "acp_stdio"),
+                ("MARS_GROK_INTERACTION_PROTOCOL", "acp_stdio"),
                 (
-                    "MACO_GROK_ARGS",
+                    "MARS_GROK_ARGS",
                     "--prompt-file {prompt} --permission-mode dontAsk streaming-json",
                 ),
             ],
@@ -2499,7 +2499,7 @@ mod tests {
             Some(&host.claude_config_dir().display().to_string())
         );
         assert_eq!(
-            spec.env.get("MACO_HOSTED_CALLBACK_DIR"),
+            spec.env.get("MARS_HOSTED_CALLBACK_DIR"),
             Some(&host.callback_dir().display().to_string())
         );
         assert!(spec
@@ -2515,14 +2515,14 @@ mod tests {
         let config = RuntimeAdapterConfig::defaults_for(AdapterId::GeminiCli);
         let error = config
             .render(&launch_context(
-                Path::new("maco-missing-gemini-prompt.txt"),
+                Path::new("mars-missing-gemini-prompt.txt"),
                 None,
                 None,
                 Path::new("."),
                 Path::new("o"),
             ))
             .unwrap_err();
-        assert!(error.to_string().contains("maco-missing-gemini-prompt.txt"));
+        assert!(error.to_string().contains("mars-missing-gemini-prompt.txt"));
     }
 
     #[test]
@@ -2622,7 +2622,7 @@ mod tests {
     #[test]
     fn missing_binary_is_fail_closed() {
         let config = RuntimeAdapterConfig {
-            binary: Some("maco-definitely-missing-runtime".into()),
+            binary: Some("mars-definitely-missing-runtime".into()),
             ..RuntimeAdapterConfig::defaults(RuntimeId::Grok)
         };
         let error = config
@@ -2636,7 +2636,7 @@ mod tests {
             .unwrap_err();
         assert!(error
             .to_string()
-            .contains("maco-definitely-missing-runtime"));
+            .contains("mars-definitely-missing-runtime"));
     }
 
     #[test]
@@ -2687,7 +2687,7 @@ mod tests {
         };
         let error = config
             .render_os_argv(&launch_context(
-                Path::new("maco-missing-adapter-prompt.txt"),
+                Path::new("mars-missing-adapter-prompt.txt"),
                 Some("grok-4.6"),
                 Some("high"),
                 Path::new("/tmp/work"),
@@ -2696,7 +2696,7 @@ mod tests {
             .unwrap_err();
         let message = error.to_string();
         assert!(
-            message.contains("maco-missing-adapter-prompt.txt"),
+            message.contains("mars-missing-adapter-prompt.txt"),
             "unexpected render error: {message}"
         );
         assert!(
@@ -2998,7 +2998,7 @@ mod tests {
         Ok(())
     }
 
-    const VERIFY_INSTALLED_CLIS_ENV: &str = "MACO_VERIFY_INSTALLED_CLIS";
+    const VERIFY_INSTALLED_CLIS_ENV: &str = "MARS_VERIFY_INSTALLED_CLIS";
 
     fn installed_cli_verification_enabled() -> bool {
         matches!(

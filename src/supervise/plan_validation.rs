@@ -707,7 +707,7 @@ fn validate_primary_worktree_execution_target(
                 path.display()
             );
         }
-        if path.starts_with(".maco")
+        if path.starts_with(".mars")
             || path.starts_with(".codex")
             || path == Path::new(".agents")
             || path == Path::new("AGENTS.md")
@@ -762,7 +762,7 @@ fn validate_primary_worktree_execution_target(
     }
     if !assignment.worker_assignments.is_empty() {
         bail!(
-            "execution_target.kind='primary_worktree' does not support authored worker_assignments; MACO launches authored Workers only in managed worktrees through its managed parent route and never delegates their launch to the child"
+            "execution_target.kind='primary_worktree' does not support authored worker_assignments; MARS launches authored Workers only in managed worktrees through its managed parent route and never delegates their launch to the child"
         );
     }
     Ok(())

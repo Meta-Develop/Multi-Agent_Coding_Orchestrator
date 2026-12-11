@@ -107,7 +107,7 @@ impl AdapterId {
             Self::Cursor => "cursor-agent",
             Self::ClaudeCode => "claude",
             Self::GeminiCli => "gemini",
-            // Resolution refuses this bare name. Launch requires absolute MACO_DSH_BIN.
+            // Resolution refuses this bare name. Launch requires absolute MARS_DSH_BIN.
             Self::DeepSeek => "dsh",
             Self::Vibe => "vibe",
         }
@@ -115,12 +115,12 @@ impl AdapterId {
 
     pub const fn env_prefix(self) -> Option<&'static str> {
         match self {
-            Self::Grok => Some("MACO_GROK"),
-            Self::Cursor => Some("MACO_CURSOR"),
-            Self::ClaudeCode => Some("MACO_CLAUDE"),
-            Self::GeminiCli => Some("MACO_GEMINI"),
-            Self::DeepSeek => Some("MACO_DSH"),
-            Self::Vibe => Some("MACO_VIBE"),
+            Self::Grok => Some("MARS_GROK"),
+            Self::Cursor => Some("MARS_CURSOR"),
+            Self::ClaudeCode => Some("MARS_CLAUDE"),
+            Self::GeminiCli => Some("MARS_GEMINI"),
+            Self::DeepSeek => Some("MARS_DSH"),
+            Self::Vibe => Some("MARS_VIBE"),
             Self::Codex | Self::Fake => None,
         }
     }
@@ -185,7 +185,7 @@ impl AdapterId {
         }
     }
 
-    /// Current MACO trust posture. Only Codex is a trusted-system executable today.
+    /// Current MARS trust posture. Only Codex is a trusted-system executable today.
     pub const fn trust_class(self) -> AdapterTrustClass {
         match self {
             Self::Codex => AdapterTrustClass::TrustedSystem,
@@ -237,7 +237,7 @@ impl AdapterId {
     }
 }
 
-/// How MACO currently classifies the adapter executable.
+/// How MARS currently classifies the adapter executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterTrustClass {
@@ -265,7 +265,7 @@ impl Display for AdapterId {
     }
 }
 
-/// Whether MACO can host a blocking pre-tool callback for this runtime.
+/// Whether MARS can host a blocking pre-tool callback for this runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockingPreActionCallback {
@@ -436,7 +436,7 @@ impl RuntimeCapabilities {
     };
 
     pub const GROK: Self = Self {
-        // `--permission-mode` is CLI-side, not a MACO-hosted callback.
+        // `--permission-mode` is CLI-side, not a MARS-hosted callback.
         blocking_pre_action_callback: BlockingPreActionCallback::None,
         writable_workspace: WorkspaceWritability::Partial,
         side_effect_confinement: SideEffectConfinement::Unverified,
@@ -479,7 +479,7 @@ impl RuntimeCapabilities {
 
     pub const CLAUDE_CODE: Self = Self {
         // `--permission-mode` and PreToolUse hooks exist on the CLI. The static
-        // descriptor stays `None` until a MACO-owned host in `hosted_callback`
+        // descriptor stays `None` until a MARS-owned host in `hosted_callback`
         // is attached. Hosted All-callback is optional defense-in-depth, not a
         // worktree-launch requirement.
         blocking_pre_action_callback: BlockingPreActionCallback::None,
@@ -491,7 +491,7 @@ impl RuntimeCapabilities {
     };
 
     pub const GEMINI_CLI: Self = Self {
-        // `--approval-mode` is CLI-side, not a MACO-hosted callback.
+        // `--approval-mode` is CLI-side, not a MARS-hosted callback.
         blocking_pre_action_callback: BlockingPreActionCallback::None,
         writable_workspace: WorkspaceWritability::Partial,
         side_effect_confinement: SideEffectConfinement::Unverified,
@@ -743,7 +743,7 @@ pub fn parse_adapter_allowlist(raw: Option<&str>) -> Vec<AdapterId> {
 }
 
 pub fn registered_adapter_ids() -> Vec<AdapterId> {
-    parse_adapter_allowlist(std::env::var("MACO_RUNTIME_ADAPTERS").ok().as_deref())
+    parse_adapter_allowlist(std::env::var("MARS_RUNTIME_ADAPTERS").ok().as_deref())
 }
 
 #[cfg(test)]

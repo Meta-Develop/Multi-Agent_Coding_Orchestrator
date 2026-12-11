@@ -4,30 +4,22 @@
 is a machine-global `mars` on `PATH`, not a per-repository `cargo run` wrapper
 around a pinned checkout.
 
-This document covers the current install and version contract. It does not
-add commands. The primary CLI is `mars` from `src/bin/mars.rs`; `maco` from
-`src/bin/maco.rs` remains a compatibility binary. Existing `MACO_*` environment
-variables and Workbench helper contracts retain their names.
+The CLI is built from `src/bin/mars.rs`.
 
 ## Nix
 
-The repository flake exports `packages.<system>.mars` (also
-`packages.<system>.default` and the compatibility alias `packages.<system>.maco`)
-and matching `apps` so `nix profile install` and `nix run` work. The package
-builds the release `mars` and `maco` binaries with the Rust toolchain selected by
-`rust-toolchain.toml`.
+The repository flake exports the `mars` and `default` package and app
+attributes for each supported system. It builds the release `mars` binary
+with the Rust toolchain selected by `rust-toolchain.toml`.
 
 On Linux the same locked root-workspace build also includes the existing
 `coding-agent-manager` binaries `account-authority`, `cam-grok-setup`, and
-`cam-codex-setup`. The output contains all five binaries under `bin/`, with
+`cam-codex-setup`. The output contains all four binaries under `bin/`, with
 `source-manifest.json` beside that directory. It also installs identical
-manifest bytes at `share/maco/source-manifest.json`, the protected declarations
-at `share/maco/main-helper.json` and `share/maco/mars-helper.json`, and setup
-declarations at `share/maco/grok-setup-helper.json` and
-`share/maco/codex-setup-helper.json`.
-Darwin retains both `mars` and `maco`, without the Linux helpers and manifests.
-The default app and package select `mars`; the `maco` app invokes the compatibility
-binary. Packaging does not start an authority or provider.
+manifest bytes at `share/mars/source-manifest.json`, the protected
+declaration at `share/mars/mars-helper.json`, and setup declarations at
+`share/mars/grok-setup-helper.json` and `share/mars/codex-setup-helper.json`.
+Darwin ships the `mars` binary without the Linux helpers and manifests.
 
 Continuous package build and installed-binary checks cover `x86_64-linux`.
 The `x86_64-darwin` and `aarch64-darwin` outputs are evaluation-only in CI;
@@ -43,26 +35,21 @@ toolchain file. It excludes the desktop source and private runtime data; it is
 not a manifest of the entire repository. It contains no build timestamps or
 machine-local source paths. Dirty and unknown inputs remain dirty and unknown.
 
-The Linux build exports `MACO_SOURCE_MANIFEST_SHA256` from those generated
+The Linux build exports `MARS_SOURCE_MANIFEST_SHA256` from those generated
 manifest bytes before Cargo compilation. This is a build-phase input read,
 with no import-from-derivation. After stripping and other binary fixups, the
-package writes a deterministic declaration with exactly four fields:
+package writes `share/mars/mars-helper.json` with exactly four fields:
 
 ```json
 {
-  "schema": "maco-source-bound-main-helper-v1",
-  "binary_sha256": "<SHA-256 of final bin/maco>",
+  "schema": "mars-source-bound-mars-helper-v1",
+  "binary_sha256": "<SHA-256 of final bin/mars>",
   "source_manifest_sha256": "<SHA-256 of installed manifest bytes>",
-  "main_entry_sha256": "<SHA-256 of immutable src/bin/maco.rs>"
+  "main_entry_sha256": "<SHA-256 of immutable src/bin/mars.rs>"
 }
 ```
 
-`share/maco/mars-helper.json` uses the same four fields with schema
-`maco-source-bound-mars-helper-v1`, the final `bin/mars` hash, and the immutable
-`src/bin/mars.rs` entry hash. The existing `main-helper.json` remains bound to
-the compatibility `bin/maco` and `src/bin/maco.rs`.
-
-The setup declaration has schema `maco-source-bound-grok-setup-helper-v1`
+The setup declaration has schema `mars-source-bound-grok-setup-helper-v1`
 and exactly `binary_sha256`, `source_manifest_sha256`, and `setup_entry_sha256`
 in addition to `schema`. It binds the final setup ELF, the same source manifest,
 and immutable `account-manager/core/src/bin/grok_setup.rs`. Packaging checks
@@ -127,9 +114,9 @@ policy, and check protected ancestry, final bytes and checkout source entries.
 No consumer rebuilds the Nix source package.
 
 Before its first Cargo compilation, each consumer sets the same
-`MACO_SOURCE_MANIFEST_SHA256` and the existing
-`MACO_CURSOR_MAIN_HELPER_FOR_TEST`, `MACO_CURSOR_MAIN_HELPER_SHA256_FOR_TEST`
-and `MACO_CURSOR_MAIN_HELPER_SOURCE_SHA256_FOR_TEST` qualification inputs from
+`MARS_SOURCE_MANIFEST_SHA256` and the existing
+`MARS_CURSOR_MAIN_HELPER_FOR_TEST`, `MARS_CURSOR_MAIN_HELPER_SHA256_FOR_TEST`
+and `MARS_CURSOR_MAIN_HELPER_SOURCE_SHA256_FOR_TEST` qualification inputs from
 that verified package. The genuine helper output precedes other PATH entries.
 Package and controller use the exact PR head (or push SHA), not different
 synthetic-merge and head sources. Existing delegated user-manager, namespace,
@@ -153,7 +140,7 @@ From GitHub, after the revision you want is on the default branch or another
 ref:
 
 ```bash
-nix profile install github:Meta-Develop/Multi-Agent_Coding_Orchestrator#mars
+nix profile install github:Meta-Develop/Multi-Agent_Runtime_System#mars
 ```
 
 One-shot execution without a profile install:
@@ -164,7 +151,7 @@ nix run path:$PWD -- --version
 
 A NixOS or Home Manager configuration can take the same package from this
 flake's `packages` output or from the `overlays.default` attribute, which
-exposes `mars` and its compatibility alias `maco`.
+exposes `mars`.
 
 Updating the installed binary is a machine-level operation: upgrade the
 profile, or bump the flake input that points at this repository and rebuild
@@ -177,11 +164,11 @@ gates. That shell is not the install path.
 
 ## Non-Nix hosts
 
-From a checkout, install the primary `mars` and compatibility `maco` binaries
+From a checkout, install the `mars` binary
 into Cargo's binary directory:
 
 ```bash
-cargo install --locked --path . --bin mars --bin maco
+cargo install --locked --path . --bin mars
 mars --version
 ```
 
@@ -190,21 +177,21 @@ slice; a future published crate would use the same global-binary contract.
 
 ## Linux CAM authority endpoint
 
-The standard Linux client endpoint is `maco/account-authority.sock` beneath
+The standard Linux client endpoint is `mars/account-authority.sock` beneath
 `XDG_RUNTIME_DIR` when that directory is absolute, non-symlink, owned by the
 effective user, and has no group/world permissions. Otherwise the client uses
-`/run/user/<effective-uid>/maco/account-authority.sock`. The connection still
+`/run/user/<effective-uid>/mars/account-authority.sock`. The connection still
 checks socket ancestry and the authority enforces same-UID peers. Explicit
-`--cam-authority-socket` and `MACO_CAM_AUTHORITY_SOCKET` overrides are preserved.
+`--cam-authority-socket` and `MARS_CAM_AUTHORITY_SOCKET` overrides are preserved.
 This default does not enable authority transport on Windows.
 
 The headless authority needs its own long-lived process under the same Linux
-user as MACO. For a systemd user installation, the minimal service settings are:
+user as MARS. For a systemd user installation, the minimal service settings are:
 
 ```ini
 [Service]
-ExecStart=<accepted-package>/bin/account-authority --socket-path %t/maco/account-authority.sock
-RuntimeDirectory=maco
+ExecStart=<accepted-package>/bin/account-authority --socket-path %t/mars/account-authority.sock
+RuntimeDirectory=mars
 RuntimeDirectoryMode=0700
 UMask=0077
 Restart=on-failure
@@ -214,7 +201,7 @@ WantedBy=default.target
 ```
 
 Replace `<accepted-package>` with the absolute immutable package path containing
-the accepted `maco` and `account-authority` binaries and their source binding.
+the accepted `mars` and `account-authority` binaries and their source binding.
 The user's normal `XDG_RUNTIME_DIR` must match the user manager's `%t` directory.
 Keep the service stopped until that package is accepted; inspect any existing
 authority before starting it, because the server replaces an existing socket.
@@ -225,13 +212,13 @@ lingering or start a manager as an installation workaround.
 Run the service as the operator user, never as root. Retain the existing CAM
 data directory: `$XDG_DATA_HOME/coding-agent-manager`, or
 `$HOME/.local/share/coding-agent-manager` when `XDG_DATA_HOME` is unset.
-The service and MACO must share that data-directory identity. Installing the
+The service and MARS must share that data-directory identity. Installing the
 service does not complete owner OAuth or select a pending account.
 
 The package output supplies the Linux binaries and source manifest, not their
 host deployment. The Windows GUI additionally requires its existing private
 `authority-connection.json` record and the fixed root-protected WSL launcher
-`/usr/local/libexec/maco-account-authority` resolving to the accepted package's
+`/usr/local/libexec/mars-account-authority` resolving to the accepted package's
 `bin/account-authority`. That record binds the distribution, non-root user/UID,
 socket, helper path and ELF SHA-256, source-manifest SHA-256, and authority ID.
 Use hashes of the final installed helper and manifest, not intermediate build
@@ -256,9 +243,6 @@ source_revision={40-lowercase-hex-or-empty}
 source_state={clean|dirty|unknown}
 ```
 
-The compatibility `maco --version` and `maco -V` output preserves the same
-fields, with `maco {package_version}` as the first line.
-
 `package_version` is the crate version. `source_revision` is empty, or 40
 lowercase hexadecimal digits. `source_state` is `clean`, `dirty`, or
 `unknown`.
@@ -269,7 +253,7 @@ probing git in `CARGO_MANIFEST_DIR`.
 The Nix package fileset does not include `.git`, so that probe cannot see the
 flake checkout. It does include `build.rs`, which applies the packager
 environment before the values are compiled in. The derivation passes
-`MACO_SOURCE_REVISION` and `MACO_SOURCE_STATE`. When `self.rev` is a non-null
+`MARS_SOURCE_REVISION` and `MARS_SOURCE_STATE`. When `self.rev` is a non-null
 string, the state is `clean` and the revision is `self.rev`. Otherwise, when
 `self.dirtyRev` is a non-null string, the state is `dirty` and the revision is
 the 40-digit commit inside `self.dirtyRev`, without Nix's `-dirty` suffix.
@@ -278,7 +262,7 @@ requires both binaries' `--version` output to contain the package version and
 the exact `source_revision` and `source_state` lines from those inputs.
 
 Source archives and `cargo package` have no git metadata. Set
-`MACO_SOURCE_REVISION` and `MACO_SOURCE_STATE` together for those builds. If
+`MARS_SOURCE_REVISION` and `MARS_SOURCE_STATE` together for those builds. If
 that pair is absent, the identity is unknown.
 
 `unknown` and `dirty` are explicit. A revision is recorded only for `clean` or

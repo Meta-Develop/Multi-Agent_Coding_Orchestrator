@@ -403,7 +403,7 @@ describe('Workbench', () => {
       await screen.findByText(/Activated Daily controls in Orca’s runtime/),
     ).toBeVisible()
     expect(
-      screen.getByText(/MACO retains run admission and publication ownership/),
+      screen.getByText(/MARS retains run admission and publication ownership/),
     ).toBeVisible()
     const worktreeReads = vi
       .mocked(invoke)

@@ -48,7 +48,7 @@ fn scope_serve_refuses_non_loopback_binds_without_writing_watched_state() -> Res
             stderr.contains("loopback"),
             "unexpected refusal for {bind}: {stderr}"
         );
-        assert!(!temp.path().join(".maco").exists());
+        assert!(!temp.path().join(".mars").exists());
         assert_eq!(
             fs::read_dir(temp.path()).context("read tempdir")?.count(),
             0

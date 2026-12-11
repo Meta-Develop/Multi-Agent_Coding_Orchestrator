@@ -1047,7 +1047,7 @@ mod tests {
         assert!(validate_update_path(Path::new(".agents/AGENTS.md")).is_err());
         assert!(validate_update_path(Path::new(".agent")).is_err());
         assert!(validate_update_path(Path::new(".agent/custom.json")).is_err());
-        assert!(validate_update_path(Path::new(".maco/state.json")).is_err());
+        assert!(validate_update_path(Path::new(".mars/state.json")).is_err());
         assert!(validate_update_path(Path::new(".worktrees/lane/file.rs")).is_err());
         assert!(validate_update_path(Path::new(".worktrees-quarantine-1/lane/file.rs")).is_err());
         assert!(validate_update_path(Path::new("../outside")).is_err());

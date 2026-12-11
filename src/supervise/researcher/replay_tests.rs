@@ -42,7 +42,7 @@ fn researcher_replays_codex_0162_login_shell_commands_without_invented_wrappers(
             json!({"id": 2, "result": {
                 "thread": {"id": thread}, "model": "gpt-6.1-sol", "reasoningEffort": "xhigh",
                 "approvalPolicy": "on-request", "approvalsReviewer": "user",
-                "activePermissionProfile": {"id": "maco_external_codex"}, "cwd": "/workspace"
+                "activePermissionProfile": {"id": "mars_external_codex"}, "cwd": "/workspace"
             }}),
             json!({"id": 3, "result": {"turn": {"id": turn, "status": "inProgress"}}}),
             json!({"method": "turn/started", "params": {
@@ -65,7 +65,7 @@ fn researcher_replays_codex_0162_login_shell_commands_without_invented_wrappers(
         &mut transport,
         &AppServerTurn {
             cwd: "/workspace".to_string(),
-            permission_profile: "maco_external_codex".to_string(),
+            permission_profile: "mars_external_codex".to_string(),
             approval_policy:
                 crate::external_agent::codex_app_server::AppServerApprovalPolicy::OnRequest,
             prompt: "offline command replay".to_string(),

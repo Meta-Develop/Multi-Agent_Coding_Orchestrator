@@ -1539,7 +1539,7 @@ fn run_linux_offline(
             .path()
             .join("gemini_managed_bootstrap.mjs")
             .into_os_string(),
-        "--maco-managed".into(),
+        "--mars-managed".into(),
         file.path().as_os_str().to_owned(),
     ];
     held_files.push(file);
@@ -1877,7 +1877,7 @@ fn run_linux_online(
             .path()
             .join("gemini_managed_bootstrap.mjs")
             .into_os_string(),
-        "--maco-managed".into(),
+        "--mars-managed".into(),
         file.path().as_os_str().to_owned(),
     ];
     held_files.push(file);
@@ -2184,6 +2184,7 @@ fn gemini_workspace_hidden_roots(candidate: &Path) -> Result<Vec<PathBuf>> {
     let mut roots = BTreeSet::new();
     for name in PERMANENT_CONTROL_ROOTS
         .iter()
+        .chain(RETAINED_PERMANENT_CONTROL_ROOTS)
         .chain(POLICY_CONTROL_ROOTS)
         .chain(POLICY_CONTROL_FILES)
         .copied()
@@ -2386,7 +2387,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let candidate = temp.path().join("candidate");
         git2::Repository::init(&candidate)?;
-        for name in [".maco", ".maco-cache", ".codex", ".agents"] {
+        for name in [".mars", ".mars-cache", ".codex", ".agents"] {
             fs::create_dir_all(candidate.join(name))?;
         }
         let primary = temp.path().join("primary");
@@ -2437,6 +2438,7 @@ mod tests {
         fs::create_dir(&candidate)?;
         for name in PERMANENT_CONTROL_ROOTS
             .iter()
+            .chain(RETAINED_PERMANENT_CONTROL_ROOTS)
             .chain(POLICY_CONTROL_ROOTS)
             .copied()
             .chain([".git", ".gemini", ".aws"])
@@ -2448,6 +2450,7 @@ mod tests {
         }
         // exists() follows the link and would omit this ambient control.
         symlink(temp.path().join("absent-profile"), candidate.join(".env"))?;
+        fs::create_dir(candidate.join(".maco-cache-docs"))?;
         fs::write(
             candidate.join("sample.txt"),
             b"permitted candidate source\n",
@@ -2455,6 +2458,7 @@ mod tests {
         let hidden = gemini_workspace_hidden_roots(&candidate)?;
         for name in PERMANENT_CONTROL_ROOTS
             .iter()
+            .chain(RETAINED_PERMANENT_CONTROL_ROOTS)
             .chain(POLICY_CONTROL_ROOTS)
             .chain(POLICY_CONTROL_FILES)
             .copied()
@@ -2463,6 +2467,7 @@ mod tests {
             assert!(hidden.contains(&candidate.join(name)), "{name}");
         }
         assert!(!hidden.contains(&candidate.join("sample.txt")));
+        assert!(!hidden.contains(&candidate.join(".maco-cache-docs")));
         assert!(hidden
             .iter()
             .all(|path| path.parent() == Some(candidate.as_path())));
@@ -3468,7 +3473,7 @@ mod tests {
         for name in ["maco", "maco-state-migration-v1"] {
             fs::create_dir_all(repository.commondir().join(name))?;
         }
-        for control in [".gemini", ".maco", ".maco-cache", ".codex", ".agents"] {
+        for control in [".gemini", ".mars", ".mars-cache", ".codex", ".agents"] {
             fs::create_dir_all(repo.join(control))?;
         }
         let artifacts = temp.path().join("artifacts");

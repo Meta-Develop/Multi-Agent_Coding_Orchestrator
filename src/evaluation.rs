@@ -41,7 +41,7 @@ pub const PROVISIONAL_FAKE_EVIDENCE_NOTICE: &str = "provisional deterministic fa
      a hand-authored plan; no isolated repository state was observed, so Issue #26 requirement-4 \
      comparability is not established and is deferred to Phase B; ineligible for production or \
      default decisions";
-pub const DISPATCH_COMPARABILITY_NOTICE: &str = "comparison is scoped to MACO-dispatched model \
+pub const DISPATCH_COMPARABILITY_NOTICE: &str = "comparison is scoped to MARS-dispatched model \
      selections; it does not establish that the provider executed profiles differently";
 
 const BASIS_POINTS: u32 = 10_000;

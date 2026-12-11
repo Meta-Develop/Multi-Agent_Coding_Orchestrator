@@ -24,16 +24,16 @@ fn main() {
             OsString::from("--nocapture"),
         ]
     );
-    assert_eq!(env::var("MACO_NATIVE_CONTRACT_TARGET").unwrap(), "1");
+    assert_eq!(env::var("MARS_NATIVE_CONTRACT_TARGET").unwrap(), "1");
     assert_eq!(
-        env::var("MACO_NATIVE_CONTRACT_VALUE").expect("explicit value"),
+        env::var("MARS_NATIVE_CONTRACT_VALUE").expect("explicit value"),
         "bounded value"
     );
-    assert!(env::var_os("MACO_NATIVE_CONTRACT_CHILD").is_none());
+    assert!(env::var_os("MARS_NATIVE_CONTRACT_CHILD").is_none());
     assert!(env::var_os("HOME").is_none());
     let mut byte = [0];
     assert_eq!(io::stdin().read(&mut byte).expect("null stdin"), 0);
-    let relay = env::var("MACO_NATIVE_CONTRACT_RELAY").expect("test image identity");
+    let relay = env::var("MARS_NATIVE_CONTRACT_RELAY").expect("test image identity");
     for fd in [4, 51] {
         // Linux F_GETFD and EBADF; keep this fixture independent of libc crates.
         const F_GETFD: i32 = 1;

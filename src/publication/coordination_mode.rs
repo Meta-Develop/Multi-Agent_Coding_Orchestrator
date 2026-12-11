@@ -460,7 +460,7 @@ fn service_from_stored<R: CoordinationGithubRunner>(
 fn optional_read_only_authenticator(repo_path: &Path) -> Result<Option<RepositoryAuthenticator>> {
     let repo = git_repository::discover(repo_path)?;
     if crate::repository_state::existing_shared_path(&repo)
-        .context("MACO state parent directory is unsafe")?
+        .context("MARS state parent directory is unsafe")?
         .is_none()
     {
         return Ok(None);
@@ -908,7 +908,7 @@ mod tests {
     fn sample_operator_json(extra_field: Option<(&str, &str)>) -> String {
         let mut value = serde_json::json!({
             "schema_version": 1,
-            "repository_selector": "github.com/meta-develop/maco",
+            "repository_selector": "github.com/meta-develop/mars",
             "repository_provider_node_id": {
                 "provider_id": "github",
                 "kind": "repository",
@@ -921,7 +921,7 @@ mod tests {
                 "stable_id": github_node_stable_id("I_issue")
             },
             "anchor_item_revision": "revision:1",
-            "journal_ref": "refs/heads/maco/coordination/journal",
+            "journal_ref": "refs/heads/mars/coordination/journal",
             "anchor_commit_oid": ANCHOR_OID,
             "pointer_filename": "maco-coordination.json",
             "trusted_actors": [{
@@ -950,11 +950,11 @@ mod tests {
 
     fn identity_responses() -> [String; 3] {
         [
-            serde_json::json!({"node_id":"R_repo","full_name":"meta-develop/maco"}).to_string(),
+            serde_json::json!({"node_id":"R_repo","full_name":"meta-develop/mars"}).to_string(),
             serde_json::json!({
                 "node_id":"I_issue","number":89,
-                "url":"https://api.github.com/repos/meta-develop/maco/issues/89",
-                "html_url":"https://github.com/meta-develop/maco/issues/89",
+                "url":"https://api.github.com/repos/meta-develop/mars/issues/89",
+                "html_url":"https://github.com/meta-develop/mars/issues/89",
                 "updated_at":"2026-08-16T00:00:00Z","pull_request":null
             })
             .to_string(),
@@ -1032,7 +1032,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn passive_load_errors_on_unsafe_maco_symlink_without_bootstrap() {
+    fn passive_load_errors_on_unsafe_mars_symlink_without_bootstrap() {
         let temp = init_repo();
         let outside = tempfile::tempdir().expect("outside");
         fs::write(outside.path().join("probe.txt"), b"x").expect("outside file");
@@ -1040,15 +1040,15 @@ mod tests {
         let state_root = temp.path().join(".git").join("maco").join("state");
         let message = match load_selected_remote_service(temp.path()) {
             Err(error) => format!("{error:#}"),
-            Ok(_) => panic!("unsafe maco must refuse load"),
+            Ok(_) => panic!("unsafe mars must refuse load"),
         };
         assert!(
-            message.contains("unsafe") || message.contains("MACO state parent"),
+            message.contains("unsafe") || message.contains("MARS state parent"),
             "unexpected error: {message}"
         );
         assert!(
             !state_root.exists(),
-            "unsafe maco entry must not be treated as absent or bootstrap auth state"
+            "unsafe mars entry must not be treated as absent or bootstrap auth state"
         );
     }
 
@@ -1217,7 +1217,7 @@ mod tests {
         let status = remote_coordination_status(temp.path()).expect("status");
         assert_eq!(
             status.repository_selector.as_deref(),
-            Some("github.com/meta-develop/maco")
+            Some("github.com/meta-develop/mars")
         );
     }
 

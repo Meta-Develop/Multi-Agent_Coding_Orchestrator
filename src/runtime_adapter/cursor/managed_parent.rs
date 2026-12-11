@@ -33,7 +33,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SOCKET_NAME: &str = "maco-cursor-parent.sock";
+const SOCKET_NAME: &str = "mars-cursor-parent.sock";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_FILE_BYTES: usize = 1024 * 1024;
 const IO_POLL: Duration = Duration::from_millis(100);
@@ -99,37 +99,37 @@ function load(source, filename) {{
   loaded._compile(source, filename);
   return loaded.exports;
 }}
-const launch = load({contract}, "/maco/cursor-launch-contract.cjs").validateManagedCursorLaunch({{
+const launch = load({contract}, "/mars/cursor-launch-contract.cjs").validateManagedCursorLaunch({{
   argv: process.argv.slice(1),
-  root: process.env.MACO_CURSOR_PINNED_ROOT,
+  root: process.env.MARS_CURSOR_PINNED_ROOT,
   boundRoot: {bound_root},
 }});
 const bridgeSource = {bridge};
-const bridge = load(bridgeSource, "/maco/cursor-managed-bridge.cjs");
+const bridge = load(bridgeSource, "/mars/cursor-managed-bridge.cjs");
 const knownRefusalCodes = new Set(Array.from(
   bridgeSource.matchAll(/"(CURSOR_[A-Z0-9_]+)"/g), (match) => match[1],
 ));
-const entry = load({entry}, "/maco/cursor-managed-entry.cjs");
-const deadline = Number(process.env.MACO_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS);
+const entry = load({entry}, "/mars/cursor-managed-entry.cjs");
+const deadline = Number(process.env.MARS_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS);
 entry.runManagedCursor({{
   installPinnedCursorBridge: bridge.installPinnedCursorBridge,
   root: launch.root,
-  socketPath: process.env.MACO_CURSOR_PARENT_SOCKET,
+  socketPath: process.env.MARS_CURSOR_PARENT_SOCKET,
   deadlineUnixMillis: deadline,
   argv: launch.argv,
 }}).then(async (installed) => {{
-  if (process.env.MACO_CURSOR_PROVIDERLESS_QUALIFICATION === "1") {{
-    const text = JSON.parse(process.env.MACO_CURSOR_PROVIDERLESS_TEXT_JSON);
+  if (process.env.MARS_CURSOR_PROVIDERLESS_QUALIFICATION === "1") {{
+    const text = JSON.parse(process.env.MARS_CURSOR_PROVIDERLESS_TEXT_JSON);
     if (typeof text !== "string") {{
       throw new Error("Cursor providerless qualification text JSON must encode a string");
     }}
     await installed.runProviderlessQualification({{
-      path: process.env.MACO_CURSOR_PROVIDERLESS_PATH,
+      path: process.env.MARS_CURSOR_PROVIDERLESS_PATH,
       text,
-      workingDirectory: process.env.MACO_CURSOR_PROVIDERLESS_WORKSPACE,
+      workingDirectory: process.env.MARS_CURSOR_PROVIDERLESS_WORKSPACE,
     }});
     await installed.drainPendingCompletions();
-    process.stdout.write("MACO_CURSOR_PROVIDERLESS_GATE2_PASS\n");
+    process.stdout.write("MARS_CURSOR_PROVIDERLESS_GATE2_PASS\n");
     process.exit(0);
   }}
   return installed;
@@ -142,7 +142,7 @@ entry.runManagedCursor({{
   const message = typeof error?.message === "string" ? error.message : "";
   const boundedMessage = Buffer.from(message.slice(0, 1024), "utf8");
   const messageHash = require("node:crypto").createHash("sha256").update(boundedMessage).digest("hex");
-  process.stderr.write(`MACO_CURSOR_BOOTSTRAP_REFUSAL ${{JSON.stringify({{
+  process.stderr.write(`MARS_CURSOR_BOOTSTRAP_REFUSAL ${{JSON.stringify({{
     name, code, message_sha256: messageHash, message_hashed_bytes: boundedMessage.length,
     message_code_units: message.length, message_truncated: message.length > 1024,
   }})}}\n`);
@@ -645,7 +645,7 @@ impl CursorManagedAssignmentAuthority {
         let execution_time_millis = u64::try_from(started.elapsed().as_millis())
             .context("managed Cursor offline check duration overflowed")?;
         Ok(json!({
-            "command": "maco-offline-check assigned-paths-changed-only-utf8",
+            "command": "mars-offline-check assigned-paths-changed-only-utf8",
             "workingDirectory": self.workspace,
             "stdout": format!("{} assigned path(s) changed\n", changed.len()),
             "stderr": "",
@@ -957,7 +957,7 @@ impl CursorManagedParent {
         let thread_active_stream = Arc::clone(&active_stream);
         let (finished_tx, finished) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("maco-cursor-parent".to_string())
+            .name("mars-cursor-parent".to_string())
             .spawn(move || {
                 serve(
                     listener,
@@ -1491,7 +1491,7 @@ fn create_shared_services(payload: &Value, state: &mut SharedState) -> Result<Va
         "providerlessQualification": true,
         "agentEndpoint": "http://127.0.0.1:9",
         "auth": "deny-all-parent-fixed",
-        "fixedModel": "maco-providerless-qualification",
+        "fixedModel": "mars-providerless-qualification",
         "network": false,
         "nativeHostExec": false,
         "mcp": false,
@@ -1672,7 +1672,7 @@ mod tests {
                 "actualProviderModel": null, "actualEffort": null, "usd": null,
                 "raw": {"message": {"case": "interactionUpdate", "value": {
                     "message": {"case": "turnEnded", "value": {
-                        "inputTokens": {"$macoInt": "7"}, "outputTokens": 3,
+                        "inputTokens": {"$marsInt": "7"}, "outputTokens": 3,
                         "cacheReadTokens": 2, "cacheWriteTokens": 0
                     }}
                 }}}
@@ -2046,7 +2046,7 @@ mod tests {
             (
                 PackageExecutable,
                 "PackageExecutable",
-                "/nix/store/synthetic-private-package/bin/maco",
+                "/nix/store/synthetic-private-package/bin/mars",
             ),
             (
                 PackageShare,
@@ -2056,7 +2056,7 @@ mod tests {
             (
                 PackageMetadataDirectory,
                 "PackageMetadataDirectory",
-                "/nix/store/synthetic-private-package/share/maco",
+                "/nix/store/synthetic-private-package/share/mars",
             ),
         ];
         for (component, label, path) in components {
@@ -2111,9 +2111,9 @@ mod tests {
         }
         for path in [
             "/nix/store",
-            "/nix/store-other/synthetic-private-package/bin/maco",
-            "/nix/store/synthetic-private-package/nested/bin/maco",
-            "/nix/store/synthetic-private-package/./bin/maco",
+            "/nix/store-other/synthetic-private-package/bin/mars",
+            "/nix/store/synthetic-private-package/nested/bin/mars",
+            "/nix/store/synthetic-private-package/./bin/mars",
             "/synthetic-private-path",
             "relative-private-path",
         ] {
@@ -2232,7 +2232,7 @@ mod tests {
         assert_eq!(
             checked.pointer("/result/command"),
             Some(&Value::from(
-                "maco-offline-check assigned-paths-changed-only-utf8"
+                "mars-offline-check assigned-paths-changed-only-utf8"
             ))
         );
         assert_eq!(state.evidence.filesystem_writes, 1);
@@ -2389,10 +2389,10 @@ mod tests {
                 "raw": {"message": {
                     "case": "interactionUpdate",
                     "value": {"message": {"case": "turnEnded", "value": {
-                        "inputTokens": {"$macoInt": "7"},
-                        "outputTokens": {"$macoInt": "3"},
-                        "cacheReadTokens": {"$macoInt": "2"},
-                        "cacheWriteTokens": {"$macoInt": "1"}
+                        "inputTokens": {"$marsInt": "7"},
+                        "outputTokens": {"$marsInt": "3"},
+                        "cacheReadTokens": {"$marsInt": "2"},
+                        "cacheWriteTokens": {"$marsInt": "1"}
                     }}}
                 }}
             }),
@@ -2538,39 +2538,39 @@ mod tests {
     fn peer_identity_rejects_sibling_cgroup_and_reused_pid() {
         assert_eq!(
             expected_cgroup_record(Path::new(
-                "/sys/fs/cgroup/user.slice/app.slice/maco.service"
+                "/sys/fs/cgroup/user.slice/app.slice/mars.service"
             ))
             .unwrap(),
-            "/user.slice/app.slice/maco.service"
+            "/user.slice/app.slice/mars.service"
         );
-        assert!(expected_cgroup_record(Path::new("/user.slice/app.slice/maco.service")).is_err());
+        assert!(expected_cgroup_record(Path::new("/user.slice/app.slice/mars.service")).is_err());
         let expected = PeerIdentity {
             pid: 41,
             start_time: "boot:100".to_string(),
-            cgroup_path: "/user.slice/app.slice/maco.service".to_string(),
+            cgroup_path: "/user.slice/app.slice/mars.service".to_string(),
         };
         assert!(peer_identity_matches(
             41,
             "boot:100",
-            "/user.slice/app.slice/maco.service",
+            "/user.slice/app.slice/mars.service",
             &expected,
         ));
         assert!(!peer_identity_matches(
             42,
             "boot:100",
-            "/user.slice/app.slice/maco.service",
+            "/user.slice/app.slice/mars.service",
             &expected,
         ));
         assert!(!peer_identity_matches(
             41,
             "boot:100",
-            "/user.slice/app.slice/maco.service-sibling",
+            "/user.slice/app.slice/mars.service-sibling",
             &expected,
         ));
         assert!(!peer_identity_matches(
             41,
             "boot:101",
-            "/user.slice/app.slice/maco.service",
+            "/user.slice/app.slice/mars.service",
             &expected,
         ));
     }
@@ -2642,8 +2642,8 @@ mod tests {
 
     #[test]
     fn timed_out_parent_cleanup_aborts_before_assignment_custody_can_return() -> Result<()> {
-        const CHILD: &str = "MACO_CURSOR_STUCK_PARENT_TEST_CHILD";
-        const RELEASE_MARKER: &str = "MACO_CURSOR_STUCK_PARENT_RELEASE_MARKER";
+        const CHILD: &str = "MARS_CURSOR_STUCK_PARENT_TEST_CHILD";
+        const RELEASE_MARKER: &str = "MARS_CURSOR_STUCK_PARENT_RELEASE_MARKER";
         if std::env::var_os(CHILD).is_some() {
             let temp = tempfile::tempdir()?;
             let (_release_tx, release_rx) = mpsc::channel::<()>();

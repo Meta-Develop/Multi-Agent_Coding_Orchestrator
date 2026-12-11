@@ -346,10 +346,9 @@ fn finalized_decomposition_fixture() -> (tempfile::TempDir, PathBuf, SupervisorF
         &paths,
     )
     .expect("unchanged source fixture must verify");
-    let report =
-        read_finalized_supervisor_report(&repo_path, &source_id, &run_dir(&repo_path, &source_id))
-            .expect("read authenticated source")
-            .expect("source finalized");
+    let report = read_finalized_supervisor_report(&repo_path, &source_id)
+        .expect("read authenticated source")
+        .expect("source finalized");
     (temp, repo_path, report)
 }
 

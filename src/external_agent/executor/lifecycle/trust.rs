@@ -208,7 +208,7 @@ fn seal(bytes: &[u8], executable: bool) -> Result<File> {
     // SAFETY: fixed NUL-terminated name and documented memfd flags.
     let fd = unsafe {
         libc::memfd_create(
-            c"maco-ssh-snapshot".as_ptr(),
+            c"mars-ssh-snapshot".as_ptr(),
             libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
         )
     };
@@ -569,7 +569,7 @@ mod tests {
             let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
                 "host_id": "workstation", "endpoint": "workstation.local",
                 "user": "runner", "port": 22,
-                "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+                "root": "/srv/mars", "helper": "/usr/bin/mars-helper",
             }))
             .unwrap();
             let input = |host_id: &str, known_hosts_file: PathBuf| SshConfigInput {
@@ -613,7 +613,7 @@ mod tests {
             let invalid_target: SshTargetConfig = serde_json::from_value(serde_json::json!({
                 "host_id": "unregistered", "endpoint": "workstation.local",
                 "user": "runner", "port": 22,
-                "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+                "root": "/srv/mars", "helper": "/usr/bin/mars-helper",
             }))
             .unwrap();
             let mut targets = vec![
@@ -676,7 +676,7 @@ mod tests {
         let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
             "host_id": "workstation", "endpoint": "workstation.local",
             "user": "runner", "port": 22,
-            "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+            "root": "/srv/mars", "helper": "/usr/bin/mars-helper",
         }))
         .unwrap();
         let config = SshConfig::from_peer_registry(

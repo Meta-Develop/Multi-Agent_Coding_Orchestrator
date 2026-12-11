@@ -581,11 +581,11 @@ fn apply_observation(
 }
 
 pub fn evidence_root(repo: impl AsRef<Path>) -> PathBuf {
-    repo.as_ref().join(".maco").join(EVIDENCE_DIR_NAME)
+    repo.as_ref().join(".mars").join(EVIDENCE_DIR_NAME)
 }
 
 /// Static invariant: evidence lives outside every #71 prune selector.
-/// Program prune collects only `.maco/program-*` children, so the evidence
+/// Program prune collects only `.mars/program-*` children, so the evidence
 /// directory name must not use that prefix. This is not a prune-time hook.
 pub fn evidence_is_exempt_from_artifact_prune(repo: impl AsRef<Path>) -> bool {
     let evidence = evidence_root(repo);
@@ -795,7 +795,7 @@ mod tests {
         let cases = [
             ("diff", "--- a\n+++ b\n", ScrubClass::Diff),
             ("transcript", "tool said hello", ScrubClass::Transcript),
-            ("branch_name", "maco/feature", ScrubClass::BranchName),
+            ("branch_name", "mars/feature", ScrubClass::BranchName),
             (
                 "requirement_text",
                 "the worker must...",

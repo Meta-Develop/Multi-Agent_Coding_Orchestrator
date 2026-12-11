@@ -1,6 +1,6 @@
 # Operator quickstart
 
-One `maco supervise run` on Linux, or on WSL2 when that guest already has a
+One `mars supervise run` on Linux, or on WSL2 when that guest already has a
 systemd user session. Native Windows is refused before spawn. The commands
 below are the ones the CLI accepts.
 
@@ -16,7 +16,7 @@ Discovery uses the same executable configuration as dispatch. The Codex candidat
 uses `--runtime-bin`, then `--codex-bin`, then trusted logical `codex`. An explicit
 Codex override must resolve to that same trusted identity before account scoring;
 safe file permissions alone do not qualify a custom Codex executable. Grok uses
-its fixed system entry or absolute `MACO_GROK_BIN`; other adapters use their
+its fixed system entry or absolute `MARS_GROK_BIN`; other adapters use their
 configured binaries and pins. Frozen run bindings remain authoritative and must
 pass the same identity checks. Cursor checks both its launcher and the exact
 managed Node executable returned by source binding, including executable and
@@ -226,7 +226,7 @@ be mistaken for the Linux control state that tracks them.
 ### Supervised child worktree placement
 
 Pass `--worktree-root /srv/fast/worktrees/project` to `supervise plan` and
-`supervise run`, or set `MACO_SUPERVISE_WORKTREE_ROOT` in their environment.
+`supervise run`, or set `MARS_SUPERVISE_WORKTREE_ROOT` in their environment.
 The flag takes precedence over the environment. Use an absolute path to
 an existing, dedicated directory for one repository's supervised child
 worktrees. It must be disjoint from the primary checkout and its Git common
@@ -242,9 +242,9 @@ whose exact bytes are pinned to durable state. For `supervise plan`, pass
 `--machine-global-config <file>` on its own to preflight a specific config.
 For `supervise run`, pair it with `--machine-global-runtime-root-id <id>`.
 The same flags apply after the `mars-wsl-run.py` separator. With no explicit
-config, plan uses `MACO_MACHINE_GLOBAL_CONFIG` or the standard XDG config when
+config, plan uses `MARS_MACHINE_GLOBAL_CONFIG` or the standard XDG config when
 present. The plan carries no host path. With no placement setting, new
-children go under `.maco/worktrees/<sanitized-repo-name>`. Existing managed
+children go under `.mars/worktrees/<sanitized-repo-name>`. Existing managed
 worktrees remain recoverable and removable through their recorded bindings.
 
 The configured directory holds child checkouts. The runtime root ID selects
@@ -283,12 +283,12 @@ an explicitly external domain can use this config (replace `UID` literally):
 ```json
 {
   "version": 1,
-  "state_root": "/srv/mars-state/maco",
+  "state_root": "/srv/mars-state/mars",
   "repository_state_root": "/srv/mars-state/repositories",
   "roots": [
     {
       "id": "runtime",
-      "path": "/run/user/UID/maco-e2e/runtime",
+      "path": "/run/user/UID/mars-e2e/runtime",
       "protected_paths": [],
       "quarantine_grace_seconds": 86400
     }
@@ -359,12 +359,12 @@ After independently preparing those empty private parents and the lease, use
 literal paths for your own mount and report location:
 
 ```bash
-python3 /mnt/c/projects/MACO/scripts/mars-wsl-benchmark.py \
+python3 /mnt/c/projects/MARS/scripts/mars-wsl-benchmark.py \
   --drvfs-parent /mnt/d/benchmarks/mars-private \
   --ext4-parent /mnt/wsl/mars-cargo-UUID/benchmark-private \
   --files 256 --samples 5 --min-ratio 2 --min-saved-seconds 0.25
 # Review the offline JSON plan, then repeat with --execute:
-python3 /mnt/c/projects/MACO/scripts/mars-wsl-benchmark.py \
+python3 /mnt/c/projects/MARS/scripts/mars-wsl-benchmark.py \
   --drvfs-parent /mnt/d/benchmarks/mars-private \
   --ext4-parent /mnt/wsl/mars-cargo-UUID/benchmark-private \
   --files 256 --samples 5 --min-ratio 2 --min-saved-seconds 0.25 \
@@ -541,7 +541,7 @@ uid=$(id -u)
 export XDG_RUNTIME_DIR=/run/user/$uid
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 repo=/path/to/target-repo
-base=$XDG_RUNTIME_DIR/maco-e2e
+base=$XDG_RUNTIME_DIR/mars-e2e
 ```
 
 A shell that is not already in that manager is placed there by:
@@ -569,18 +569,18 @@ The config file is mode `0600`.
 
 ```bash
 install -d -m 0700 "$base" \
-  /srv/mars-state/maco \
+  /srv/mars-state/mars \
   "$base/runtime"
 ```
 
 ```json
 {
   "version": 1,
-  "state_root": "/srv/mars-state/maco",
+  "state_root": "/srv/mars-state/mars",
   "roots": [
     {
       "id": "runtime",
-      "path": "/run/user/UID/maco-e2e/runtime",
+      "path": "/run/user/UID/mars-e2e/runtime",
       "protected_paths": [],
       "quarantine_grace_seconds": 86400
     }
@@ -611,20 +611,20 @@ directory shared with another checkout:
 ```bash
 checkout=/absolute/path/to/reviewed-checkout
 nix develop "$checkout" --command cargo build \
-  --manifest-path "$checkout/Cargo.toml" --locked --release --bin maco
-maco="${CARGO_TARGET_DIR:-$checkout/target}/release/maco"
-"$maco" --version
+  --manifest-path "$checkout/Cargo.toml" --locked --release --bin mars
+mars="${CARGO_TARGET_DIR:-$checkout/target}/release/mars"
+"$mars" --version
 git -C "$checkout" rev-parse HEAD
 ```
-The binary is `target/release/maco`, or `$CARGO_TARGET_DIR/release/maco` when `CARGO_TARGET_DIR` is set.
+The binary is `target/release/mars`, or `$CARGO_TARGET_DIR/release/mars` when `CARGO_TARGET_DIR` is set.
 Its `source_revision` must match that checkout; `source_state=dirty` is expected
 when building reviewed uncommitted changes. Version identity alone cannot prove
 which uncommitted changes were included. Run the plan checks below with this
 same executable before dispatch.
 
 For toolchains outside the workspace and `/nix/store`, set
-`MACO_WORKER_READ_ONLY_ROOTS=/absolute/toolchain:/absolute/sdk` in the supervising
-`maco` process environment. Each entry must be an existing canonical directory,
+`MARS_WORKER_READ_ONLY_ROOTS=/absolute/toolchain:/absolute/sdk` in the supervising
+`mars` process environment. Each entry must be an existing canonical directory,
 with no `..` components, disjoint from the workspace, private Git metadata,
 hidden roots and writable roots. Invalid entries refuse launch. The directories
 are exposed read-only in both the outer sandbox and Codex permissions, only for
@@ -632,7 +632,7 @@ writable Workers in managed child worktrees. Read-only launches, auditors,
 reviewers and consultants receive no grant. Unset or empty preserves the default
 profile.
 
-Set `MACO_WORKER_MEMORY_MAX_BYTES` in the supervising `maco` process environment
+Set `MARS_WORKER_MEMORY_MAX_BYTES` in the supervising `mars` process environment
 to a decimal byte count from 16777216 through 17179869184 (16 MiB through 16 GiB,
 inclusive) to change the memory ceiling for writable Workers in managed child
 worktrees, the same launches eligible for the read-only roots grant. Invalid
@@ -640,7 +640,7 @@ values refuse launch; unset or empty keeps the 4 GiB default. A Worker compiling
 a large crate can exceed that default and be killed. Other roles and read-only
 launches keep their default limits; swap remains disabled.
 
-Set `MACO_WORKER_TASKS_MAX` in the supervising `maco` process environment to a
+Set `MARS_WORKER_TASKS_MAX` in the supervising `mars` process environment to a
 decimal task count from 1 through 4096 to change the task limit (`TasksMax`) for
 the same writable Worker launches. Invalid values refuse launch; unset or empty
 keeps the default of 256. A Worker whose runtime already uses many threads, such
@@ -677,16 +677,16 @@ Prerequisites:
   canonical file must be a root-owned, executable, non-symlink regular file,
   not group- or world-writable, with non-symlink ancestors. Run
   `--version` on whichever of those three paths exists.
-- To use a newer root-installed CLI for one MACO installation without
+- To use a newer root-installed CLI for one MARS installation without
   changing the system default, root may write the pin file
-  `/etc/maco/trusted-codex` containing exactly one absolute path (for
+  `/etc/mars/trusted-codex` containing exactly one absolute path (for
   example `/usr/lib/codex-0.169.1/bin/codex`) and one optional trailing
   newline. The pin file must be a root-owned, non-symlink regular file of
   at most 4096 bytes that is not group- or world-writable, with
   root-owned, non-writable, non-symlink ancestors. Logical `codex` then
   resolves to that path; its canonical file must be named `codex` and
   pass the checks above. An invalid pin fails closed and never falls back
-  to the fixed paths. Remove the file to return to the fixed paths. MACO
+  to the fixed paths. Remove the file to return to the fixed paths. MARS
   builds without pin support ignore the file and keep the fixed paths.
 - For the Codex-only command below, pass the canonical trusted file as
   `--runtime-bin`. Logical `--codex-bin codex` is also supported for ordinary
@@ -695,17 +695,17 @@ Prerequisites:
   When CAM governs Codex credentials (a configured CAM authority socket, or a
   selected Codex account in the local CAM registry), it runs without any
   credential; otherwise it requires a validated `auth.json`.
-- Unset `MACO_CAM_AUTHORITY_SOCKET` and `CODEX_HOME`. With the
+- Unset `MARS_CAM_AUTHORITY_SOCKET` and `CODEX_HOME`. With the
   socket unset, a local CAM registry selection is used when one exists.
   Otherwise Codex reads `$CODEX_HOME/auth.json`, or `$HOME/.codex/auth.json`
   when `CODEX_HOME` is unset. `auth.json` must be a non-symlink regular file.
 - Unverified: this repository does not document a vendor `codex login`
   command. Login stays owner-operated.
-Set: `repo=/path/to/target-repo`, `base=$XDG_RUNTIME_DIR/maco-e2e`, `run_id=example-1`, `maco=/path/to/target/release/maco`. `goal.md` is a plain-text goal file the operator writes.
+Set: `repo=/path/to/target-repo`, `base=$XDG_RUNTIME_DIR/mars-e2e`, `run_id=example-1`, `mars=/path/to/target/release/mars`. `goal.md` is a plain-text goal file the operator writes.
 For the README append smoke test, `goal.md` contains exactly:
 
 ```text
-Update `README.md`: append one final line that reads exactly `Hello from MACO`. Do not change any other file.
+Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.
 ```
 
 Start from a clean scratch repository with an existing tracked regular
@@ -714,15 +714,15 @@ run, set `codex_executable` to the canonical path of the trusted Codex entry
 above (for example, `readlink -f /usr/bin/codex`), then run:
 
 ```bash
-unset MACO_CAM_AUTHORITY_SOCKET CODEX_HOME
-"$maco" machine-global status --config "$base/machine-global.json" --json
+unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME
+"$mars" machine-global status --config "$base/machine-global.json" --json
 timeout --signal=TERM 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- \
-  "$maco" supervise run --runtime codex --repo . --run-id "$run_id" \
+  "$mars" supervise run --runtime codex --repo . --run-id "$run_id" \
     --from-goal "$base/goal.md" --only-runtime codex --runtime-bin "$codex_executable" \
     --machine-global-config "$base/machine-global.json" \
     --machine-global-runtime-root-id runtime --json
-"$maco" supervise collect "$run_id" --repo "$repo" --json
+"$mars" supervise collect "$run_id" --repo "$repo" --json
 ```
 `supervise run` prints JSON and exits 0 only when `follow_up_cascade_success`
 is true. Otherwise it exits with `supervise run failed`. `collect` reads the
@@ -739,15 +739,15 @@ constraint on resume; use a fresh run id. No model, viability, or acceptance
 gate is bypassed. Omit `--only-runtime` for the mixed plan below.
 
 The durable report is
-`<repo>/.maco/o2/runs/<run-id>/reports/supervisor-final.json`.
+`<repo>/.mars/o2/runs/<run-id>/reports/supervisor-final.json`.
 
 ## Worker tool PATH
 
-MACO sets `PATH` for every external agent process to the fixed trusted path
+MARS sets `PATH` for every external agent process to the fixed trusted path
 `/run/current-system/sw/bin:/usr/bin:/bin`. To make a tool installed elsewhere
 resolvable by name, for example a Node.js runtime in a Nix store path on a host
-that is not NixOS, set `MACO_WORKER_PATH_APPEND` for the `maco` process to a
-colon-separated list of directories. MACO appends them, in order, after the
+that is not NixOS, set `MARS_WORKER_PATH_APPEND` for the `mars` process to a
+colon-separated list of directories. MARS appends them, in order, after the
 trusted path. Each entry must be an absolute, canonical path (no symlink, `.`
 or `..` component and no trailing slash) to an existing directory that is owned
 by root and is not group- or world-writable. Entries may not repeat each other
@@ -769,27 +769,27 @@ qualified Grok models on direct Worker assignments as shown below.
 Prerequisites:
 
 - Complete the Codex prerequisites above as well as the Grok setup below.
-- `MACO_GROK_BIN` is an absolute path to a non-symlink regular file. Ambient
+- `MARS_GROK_BIN` is an absolute path to a non-symlink regular file. Ambient
   `PATH` and relative paths are refused. The Nix default
   `/run/current-system/sw/bin/grok` may be a symlink and is canonicalized. An
   explicit override may not itself be a symlink. Set
-  `MACO_GROK_BIN=$(readlink -f "$(command -v grok)")`, then
-  `test -f "$MACO_GROK_BIN" && test ! -L "$MACO_GROK_BIN"`.
+  `MARS_GROK_BIN=$(readlink -f "$(command -v grok)")`, then
+  `test -f "$MARS_GROK_BIN" && test ! -L "$MARS_GROK_BIN"`.
   `$HOME/.grok/bin/grok` is an example install location. Use `readlink -f` on
   that path when `grok` is not on `PATH`.
 - Bubblewrap is installed. Run `bwrap --version`. Headless launches pass the
   installed Grok 1.0.60 profile `--sandbox off`; ACP (`agent ... stdio`)
   retains `--sandbox strict`. Both force `--no-leader`.
-  MACO requires its verified systemd containment, worktree-scoped writable
+  MARS requires its verified systemd containment, worktree-scoped writable
   binds, private home, credential isolation and current network policy before
   launch. The command report's `stderr` records
   `inner_sandbox=disabled_outer_containment_enforced` for headless launches
   and `inner_sandbox=strict_outer_containment_enforced` for ACP. No uncontained
-  fallback is provided. MACO does not ship `bwrap`; install it with
+  fallback is provided. MARS does not ship `bwrap`; install it with
   `sudo apt-get install -y bubblewrap`.
 - A complete CAM `grok-cli` account must be selected. Grok has no local-auth
   fallback. `~/.grok` and `XAI_API_KEY` are not the launch path. With
-  `MACO_GROK_BIN` set and no selection, catalog discovery fails closed:
+  `MARS_GROK_BIN` set and no selection, catalog discovery fails closed:
   `live Grok catalog requires a complete Coding Agent Manager selected grok-cli account`.
 - CAM data is `$XDG_DATA_HOME/coding-agent-manager`, or
   `$HOME/.local/share/coding-agent-manager` when `XDG_DATA_HOME` is unset.
@@ -797,17 +797,17 @@ Prerequisites:
   exact `auth.json`, optional `config.toml`, and optional native
   `models_cache.json` into a private runtime `GROK_HOME` as held read-only
   files. The ambient managed home stays hidden; unrelated files are not
-  exposed. MACO removes `GROK_AUTH_PATH` and `XAI_API_KEY`. The cache keeps its
+  exposed. MARS removes `GROK_AUTH_PATH` and `XAI_API_KEY`. The cache keeps its
   native bytes and identity metadata; its presence grants no model authority
   and does not establish model resolution, usage, or successful completion.
-- Leave `MACO_CAM_AUTHORITY_SOCKET` unset unless that authority is the
+- Leave `MARS_CAM_AUTHORITY_SOCKET` unset unless that authority is the
   selection source. A configured socket with no carried Grok binding is a
   refusal.
 - For this explicitly bound run, `--runtime-bin "$codex_executable"` configures
-  Codex control and `--additional-runtime-bin "grok=$MACO_GROK_BIN"` configures
+  Codex control and `--additional-runtime-bin "grok=$MARS_GROK_BIN"` configures
   the Grok Worker. These bindings take precedence over ambient executable
   settings; no undeclared runtime or ambient executable fallback is admitted.
-- Unset `MACO_GROK_INTERACTION_PROTOCOL`. Unset, the protocol is
+- Unset `MARS_GROK_INTERACTION_PROTOCOL`. Unset, the protocol is
   headless streaming JSON. The only other accepted value is `acp_stdio`.
   Grok 4.7 ACP writable launches are refused with
   `writable_grok47_acp_qualification_required` until qualified. The operator-only
@@ -817,7 +817,7 @@ Prerequisites:
   It grants no account, prior, schema, identity or publication exemption.
   4.6 ACP behavior is unchanged. Follow the
   [4.7 ACP qualification command](qualification/grok47-acp.md) for this exception.
-Headless Codex account setup. The Linux Nix `maco` package includes
+Headless Codex account setup. The Linux Nix `mars` package includes
 `cam-codex-setup`. From a source checkout, use
 `cargo run --locked -p coding-agent-manager --bin cam-codex-setup --` as the
 command prefix instead:
@@ -842,8 +842,8 @@ cam-codex-setup complete work --incarnation <n>
 
 `prepare`, `status`, `complete`, and `refresh-models` accept
 `--data-dir ABSOLUTE_PATH` before the action; omit it for the CAM directory
-MACO uses by default. `--data-dir` overrides setup only; it does not redirect
-MACO's default registry.
+MARS uses by default. `--data-dir` overrides setup only; it does not redirect
+MARS's default registry.
 IDs cannot contain `__`, end with `_`, or use the reserved `codex-cli-on-disk` id.
 `prepare` exclusively reserves a private pending home and never starts login.
 `complete` checks for a bounded, regular, non-symlink JSON object and atomically
@@ -857,7 +857,7 @@ the vendor writes auth inside a private managed directory; setup never rewrites
 the file or changes its mode. Selecting this account changes CAM metadata only.
 Supervised Codex launches project the selected auth into a private runtime
 `CODEX_HOME`; other tools keep their live login. No default-home auth is imported.
-When no authority service is installed, leave `MACO_CAM_AUTHORITY_SOCKET` unset
+When no authority service is installed, leave `MARS_CAM_AUTHORITY_SOCKET` unset
 for local registry selection. A discovered default authority endpoint or an
 explicitly configured socket remains the selection source and must be available.
 
@@ -880,7 +880,7 @@ cam-codex-setup refresh-models work
 ```
 
 Owner device login. `cam-grok-setup` is Linux-only and does not start login.
-The Nix `maco` package includes the binary. From a source checkout:
+The Nix `mars` package includes the binary. From a source checkout:
 ```bash
 cargo run --locked -p coding-agent-manager --bin cam-grok-setup -- prepare <id>
 ```
@@ -914,7 +914,7 @@ already exists. This tool has no delete or overwrite command.
 
 Unset:
 ```bash
-unset MACO_CAM_AUTHORITY_SOCKET CODEX_HOME XAI_API_KEY MACO_GROK_INTERACTION_PROTOCOL
+unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME XAI_API_KEY MARS_GROK_INTERACTION_PROTOCOL
 ```
 CAM model observation reads the managed `models_cache.json` written by the
 vendor catalog command above. An absent or invalid cache produces `Unknown`
@@ -929,7 +929,7 @@ operator-reported native catalog on 2026-10-17 lists `grok-4.7` (default),
 `grok-4.7-build-fast`, `grok-4.6`, and `grok-4.5`, and its cache exists.
 The run must still admit the selected model and effort from CAM-bound metadata.
 
-Set: `repo=/path/to/target-repo`, `base=$XDG_RUNTIME_DIR/maco-e2e`, `run_id=example-1`, `maco=/path/to/target/release/maco`.
+Set: `repo=/path/to/target-repo`, `base=$XDG_RUNTIME_DIR/mars-e2e`, `run_id=example-1`, `mars=/path/to/target/release/mars`.
 
 A writable fixture repository has to satisfy these conditions before `supervise plan` or `supervise run`. `supervise plan` with `--repo` refuses a writable plan when any condition fails, one message per condition, and does not start a runtime. Launch checks them again because the repository can change before a child starts. Read-only plans skip the repository-local identity check. These checks do not select an account or a catalog.
 
@@ -937,13 +937,13 @@ A writable fixture repository has to satisfy these conditions before `supervise 
 - Clone with `git clone --no-hardlinks` and without `--reference`, so Git object storage, refs, and `packed-refs` have no hard-link aliases. Reinstall a hard-linked active `commit-msg` hook.
 - Repository-local `core.hooksPath` must be absent. Install the commit-msg hook in the default Git hooks directory.
 - The worktree and the Git common directory must not be group- or world-writable (no mode bit `022`).
-- Remove stale `maco-private-git-v1` directories retained under `.git/worktrees/` from an earlier run, then start a fresh managed run so private Git config is recreated from the current repository-local policy. Do not edit the retained file in place.
+- Remove stale `mars-private-git-v1` directories retained under `.git/worktrees/` from an earlier run, then start a fresh managed run so private Git config is recreated from the current repository-local policy. Do not edit the retained file in place.
 
 Copy the complete example plan for the exact README append task:
 
 ```bash
 install -m 0600 examples/supervise/mixed-codex-grok-plan.json "$base/plan.json"
-"$maco" supervise plan "$base/plan.json" --repo "$repo" --json
+"$mars" supervise plan "$base/plan.json" --repo "$repo" --json
 ```
 
 [examples/supervise/mixed-codex-grok-plan.json](../examples/supervise/mixed-codex-grok-plan.json) assigns one direct, non-delegating
@@ -962,7 +962,7 @@ that check, so parser success alone does not prove that an older executable
 understands the verification contract. The wrapper also probes goal lowering.
 
 The assignment repeats the exact literal edit task and carries a typed
-`maco-preclaim-v1` verification contract bound to its id, phase, role, category,
+`mars-preclaim-v1` verification contract bound to its id, phase, role, category,
 path, and the SHA-256 of the assignment task's UTF-8 bytes (without a trailing
 newline). The contract requests verification; it grants no override. Pre-claim
 still requires acquired repository/risk evidence and a readable Git-visible
@@ -980,7 +980,7 @@ import sys
 
 pathlib.Path(sys.argv[2]).write_text(json.loads(pathlib.Path(sys.argv[1]).read_text())["task"])
 PYGOAL
-"$maco" supervise plan --from-goal "$base/goal.md" --repo "$repo" --json > "$base/generated-plan.json"
+"$mars" supervise plan --from-goal "$base/goal.md" --repo "$repo" --json > "$base/generated-plan.json"
 python3 - "$base/generated-plan.json" "$base/plan.json" <<'PYPLAN'
 import json
 import pathlib
@@ -999,7 +999,7 @@ plan["role_models"] = {"worker": {
 }}
 pathlib.Path(sys.argv[2]).write_text(json.dumps(plan, indent=2) + "\n")
 PYPLAN
-"$maco" supervise plan "$base/plan.json" --repo "$repo" --json
+"$mars" supervise plan "$base/plan.json" --repo "$repo" --json
 ```
 
 Generated assignment ids can differ from the shipped plan. Do not substitute a
@@ -1049,11 +1049,11 @@ replace live catalog or authority gates. `models` arrays may be empty to retain
 the bundled rows; the optional file is unnecessary for that case. See the
 full [`ModelPrior` fields](../src/selection/types.rs#L317) for prior rows.
 
-Evidence from this checkout (`"$maco" supervise run --help` and
-`"$maco" supervise plan --help`, abbreviated):
+Evidence from this checkout (`"$mars" supervise run --help` and
+`"$mars" supervise plan --help`, abbreviated):
 
 ```text
-Usage: maco supervise run [OPTIONS] [SUPERVISOR_PLAN]
+Usage: mars supervise run [OPTIONS] [SUPERVISOR_PLAN]
 Arguments:
   [SUPERVISOR_PLAN]  JSON supervisor plan file to run
 Options:
@@ -1061,7 +1061,7 @@ Options:
   --only-runtime <ONLY_RUNTIME>     Restrict selection and dispatch; requires matching --runtime and absolute --runtime-bin
   --prior-data <REPO_RELATIVE_FILE>  Repository-relative strict versioned operator prior/capability snapshot
 
-Usage: maco supervise plan [OPTIONS] [TASK_FILE]
+Usage: mars supervise plan [OPTIONS] [TASK_FILE]
   [TASK_FILE]  Plain-text task/spec file or JSON supervisor plan file
 ```
 
@@ -1079,13 +1079,13 @@ The explicit worker category check is in
 Validate locally without starting a runtime:
 
 ```bash
-"$maco" supervise plan "$base/plan.json" --repo "$repo" --json
+"$mars" supervise plan "$base/plan.json" --repo "$repo" --json
 ```
 
 Check the existing machine-global state before launching either runtime:
 
 ```bash
-"$maco" machine-global status --config "$base/machine-global.json" --json
+"$mars" machine-global status --config "$base/machine-global.json" --json
 ```
 
 A config mismatch must be corrected by supplying the established config,
@@ -1098,12 +1098,12 @@ Run the mixed plan:
 ```bash
 timeout --signal=TERM 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- \
-  "$maco" supervise run "$base/plan.json" \
+  "$mars" supervise run "$base/plan.json" \
     --runtime codex --repo . --run-id "$run_id" --runtime-bin "$codex_executable" \
-    --additional-runtime-bin "grok=$MACO_GROK_BIN" \
+    --additional-runtime-bin "grok=$MARS_GROK_BIN" \
     --machine-global-config "$base/machine-global.json" \
     --machine-global-runtime-root-id runtime --json
-"$maco" supervise collect "$run_id" --repo "$repo" --json
+"$mars" supervise collect "$run_id" --repo "$repo" --json
 ```
 The repeatable flag syntax is
 `--additional-runtime-bin RUNTIME=ABSOLUTE_EXECUTABLE`. Each additional runtime
@@ -1129,17 +1129,17 @@ candidate-path evidence, independent Codex Auditor acceptance, and quiescent
 cleanup evidence. A deterministic fixture test or catalog-only success does
 not establish that gate or production cost/quality economics.
 The report path is the same
-`<repo>/.maco/o2/runs/<run-id>/reports/supervisor-final.json` path as Codex.
+`<repo>/.mars/o2/runs/<run-id>/reports/supervisor-final.json` path as Codex.
 
 The example [`examples/supervise/mixed-codex-grok-plan.json`](../examples/supervise/mixed-codex-grok-plan.json)
 and executable [`scripts/run-mixed-codex-grok.sh`](../scripts/run-mixed-codex-grok.sh)
-use this contract for the exact README append task. Export `maco`, `repo`, `base`, `codex_executable`,
+use this contract for the exact README append task. Export `mars`, `repo`, `base`, `codex_executable`,
 `run_id`, and `OUT` together with the session and Grok variables above, then
 run `./scripts/run-mixed-codex-grok.sh` from the checkout root (Python 3 is required).
 The script first saves the non-spawning shared-state
 check to `$OUT/machine-global-status.json` and `$OUT/machine-global-status.stderr`,
 then copies the plan into a fresh directory under `$base`. It records the
-executable identity in `$OUT/maco-version.txt` and `$OUT/maco-sha256.txt`, validates the plan into
+executable identity in `$OUT/mars-version.txt` and `$OUT/mars-sha256.txt`, validates the plan into
 `$OUT/checked-plan.json`, and lowers its exact task via non-spawning
 `supervise plan --from-goal` into `$OUT/generated-plan.json`. The generated plan
 and normalized checked plan must retain the same direct-worker verification
@@ -1153,17 +1153,17 @@ this example. A mismatch fails before runtime launch with the failing plan and
 contract check named; rebuild using the explicit manifest path above.
 The captured `e2e-mixed-r39v1b` generated plan had two coordinators, a nested
 worker, and no typed verification contract or routing assessment. That output
-cannot be accepted as equivalent to this plan. Its `maco-version.txt` reported
+cannot be accepted as equivalent to this plan. Its `mars-version.txt` reported
 `a3988f8a73e50e7749c223b3b67cd964648e7396` / `clean`; verify the rebuilt
 executable's recorded identity and behavior before retrying.
 The scratch goal and plan stay outside the target repository. The script writes run
 stdout to `$OUT/run.json` and stderr to `$OUT/run.stderr`,
-and returns maco's status through `systemd-run --scope`. Use a fresh run id and
+and returns mars's status through `systemd-run --scope`. Use a fresh run id and
 a clean target repository; the plan copy requires no target-repository change.
 
 ## DeepSeek Harness runtime
 
-MACO's ordinary DeepSeek Harness (`dsh`) adapter is a read-only Researcher. A
+MARS's ordinary DeepSeek Harness (`dsh`) adapter is a read-only Researcher. A
 separate bounded single-Worker qualification candidate is available for selection
 and offline evidence validation; target execution remains gated as described
 below. Offline implementation and upstream runtime changes remain; live
@@ -1189,20 +1189,20 @@ if an older README installation note says Node >= 22.19. The package and all
 runtime dependencies must already be available before attempting qualification.
 
 ```bash
-export MACO_DSH_BIN="/absolute/canonical/path/to/dsh"
-test -f "$MACO_DSH_BIN" && test ! -L "$MACO_DSH_BIN" || exit 1
-"$MACO_DSH_BIN" --version
+export MARS_DSH_BIN="/absolute/canonical/path/to/dsh"
+test -f "$MARS_DSH_BIN" && test ! -L "$MARS_DSH_BIN" || exit 1
+"$MARS_DSH_BIN" --version
 node --version
-"$MACO_DSH_BIN" --profile headless --help
+"$MARS_DSH_BIN" --profile headless --help
 ```
 
-`MACO_DSH_BIN` must be an absolute path to a non-symlink regular file. Ambient
+`MARS_DSH_BIN` must be an absolute path to a non-symlink regular file. Ambient
 `PATH` lookup and the bare name `dsh` are refused. There is no Nix store pin.
 The sandbox exposes the exact executable file. Runtime dependencies must
 already be visible through the standard system or Nix runtime bindings;
 adjacent installation files and the executable's parent directory are not exposed.
 
-`DEEPSEEK_API_KEY` is taken from the launch environment only. MACO checks its
+`DEEPSEEK_API_KEY` is taken from the launch environment only. MARS checks its
 length and rejects newlines, then passes that value to the child together with
 `DSH_TELEMETRY_DISABLED=1` and `DSH_TELEMETRY_MODE=DISABLED`. A missing or
 rejected key fails closed so headless cannot fall through to `<cwd>/.env` or
@@ -1212,7 +1212,7 @@ Launch also refuses any key whose raw, JSON-escaped, or nested JSON-escaped
 redaction form exceeds 64 KiB, or whose complete pattern set exceeds the
 redactor's count or aggregate-byte bound.
 
-Each assignment attempt exclusively creates its own MACO-owned patch beside
+Each assignment attempt exclusively creates its own MARS-owned patch beside
 the prompt. The launch records its digest and delivers an immutable read-only
 snapshot of those exact bytes. It disables
 `session-telemetry-otel` (`mode: DISABLED`) and the `session-log-deepseek`
@@ -1271,7 +1271,7 @@ archived run-scoped intent, accepted priors and frozen executable custody;
 automatic Worker selection and restored intent receipts grant no exception.
 
 Candidate selection does not release the target. The boundary unconditionally refuses
-execution with `writable_deepseek_profile_and_usage_unqualified`. MACO still needs
+execution with `writable_deepseek_profile_and_usage_unqualified`. MARS still needs
 an owned closed Worker profile, strict composition/package validation, immutable
 launch bindings and release-time revalidation. The [pinned profile loader](https://unpkg.com/@deepseek-ai/dsh-app-boot@0.2.2-alpha.3/lib/index.js)
 supports a custom manifest with `dsh.profile.bundles: []` and an owned complete
@@ -1298,7 +1298,7 @@ reservation, settled usage and quiescence remain
 independent requirements. There is no Coding Agent Manager provider.
 Codex-supervised selection requires a dated operator prior for the exact model/effort
 and a frozen executable binding: pass an absolute canonical Codex `--runtime-bin`
-and `--additional-runtime-bin "deepseek=$MACO_DSH_BIN"` with `--prior-data`.
+and `--additional-runtime-bin "deepseek=$MARS_DSH_BIN"` with `--prior-data`.
 The prior supplies model and effort evidence; the executable binding admits the
 Researcher catalog. Import dated public per-effort comparisons through the
 [public-benchmark prior mechanism](qualification/priors/README.md); catalog names
@@ -1347,20 +1347,20 @@ acceptance evidence.
 | Symptom | Action |
 | --- | --- |
 | Codex worker report with a `missing_executable` environment failure such as `bash: line 1: rg: command not found` | The run fails closed even when the edit itself is correct. Install ripgrep with `sudo apt-get install -y ripgrep`. |
-| Codex 0.162.0 journal wrapper is blocked by a read-only sandbox path and requests elevated permissions | Preserve the JSONL and refuse the approval. Use a MACO build that precreates all four empty journal-carrier mount targets: `.git`, `.agents`, `.codex`, and `.aws`. Version 0.162.0 added the `.aws` mask; its creation inside the read-only carrier fails before the wrapper can launch. The carrier and those empty targets stay read-only; only the bound journal file is writable. Do not grant credentials, make the carrier writable, or approve an expansion. |
-| `unexpected app-server message` / `unsupported method` | Keep the lens or worker JSONL and summary, check the trusted binary's `--version`, and report the exact method and captured stream for protocol qualification. Unknown methods still fail closed. On 0.162.0, `account/updated` during startup or inference is supported; a rejection of that valid notification indicates an older MACO build. Do not bypass the lens gate or treat missing usage as zero tokens. |
+| Codex 0.162.0 journal wrapper is blocked by a read-only sandbox path and requests elevated permissions | Preserve the JSONL and refuse the approval. Use a MARS build that precreates all four empty journal-carrier mount targets: `.git`, `.agents`, `.codex`, and `.aws`. Version 0.162.0 added the `.aws` mask; its creation inside the read-only carrier fails before the wrapper can launch. The carrier and those empty targets stay read-only; only the bound journal file is writable. Do not grant credentials, make the carrier writable, or approve an expansion. |
+| `unexpected app-server message` / `unsupported method` | Keep the lens or worker JSONL and summary, check the trusted binary's `--version`, and report the exact method and captured stream for protocol qualification. Unknown methods still fail closed. On 0.162.0, `account/updated` during startup or inference is supported; a rejection of that valid notification indicates an older MARS build. Do not bypass the lens gate or treat missing usage as zero tokens. |
 | `WorkerJournalPrelaunchRejected: no command launched; journal unchanged` | A Codex worker may correct only the rejected arguments and retry that invocation once through the same bound wrapper. An extra separator (`-- -- bash ...`) must become `-- bash ...`. Copy the exact assigned worktree into both wrapper `--cwd` and execution tool `workdir`. Preserve a successfully corrected input mistake as an informational finding; do not invent a journal row or suppress unresolved environment failures. A second rejection stops the worker. Grok workers retain their stop-on-error contract. |
 | Codex `exec_command` reports `CreateProcess` / `Failed to create unified exec process` before starting the journal wrapper | The worker may retry once with the exact assigned worktree as tool `workdir`, using the copyable call in its prompt. After a native edit, that corrected post-edit observation must be the next action; never reapply the edit or run an inspection first. The saved Codex stream may omit the rejected call's tool `workdir`; inspect stderr and the worker findings without guessing the missing path. |
 | `wrapped command failed to launch; journal retained`, a timeout, or an executed/possibly executed command fails | Stop and preserve the evidence. These errors do not authorize retry, journal repair, or discarding records, even if no changed paths were observed. The no-launch correction applies only to the explicit rejections above. |
 | `current cgroup <path> is not inside a delegated systemd user manager` | The process is outside `user@<uid>.service`. Re-run under `systemd-run --user --scope --quiet -p Delegate=yes` with `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` set as above. The user session must already be up. |
 | `spawned helper is missing a typed containment/quiescence receipt` | Preserve the failed attempt. Inspect the named helper inventory and bound command summary's original setup error, then run the [child-only helper observation check](qualification/helper-observation.md) from a supported host session before a fresh provider run. An isolated systemd scope alone does not prove helper containment; missing evidence cannot be reconstructed from cleanup text. |
 | Sandboxed or hosted runner with no systemd user manager. Tests print `SKIP <test>: current cgroup <path> is not inside a delegated systemd user manager`. | Same admission rule. GitHub-hosted runners do not provide that manager. The delegated-scope CI script is only for those ephemeral runners. |
-| `explicit Grok executable may not be a symlink` | `MACO_GROK_BIN` is a symlink. Set it with `readlink -f` to the real file, then `test -f` and `test ! -L`. |
+| `explicit Grok executable may not be a symlink` | `MARS_GROK_BIN` is a symlink. Set it with `readlink -f` to the real file, then `test -f` and `test ! -L`. |
 | `CAM model/effort metadata is unobserved or unusable` | CAM login completed but no usable model observation was supplied. Check the selected account's native `models_cache.json` and the saved selector catalog; a separate CLI listing does not replace CAM-bound metadata. |
 | `the loaded Grok priors explicitly prohibit this judgment authority` | Use the mixed Codex-control / Grok-Worker plan above. The bundled Grok priors do not authorize supervisors or other judgment roles. |
 | `You are not authenticated.` followed by a valid `grok models` listing, exit 0 | Grok 1.0.60 prints this banner even for a working CAM work2 session. Catalog discovery ignores auth banners and flags, records `auth=not_asserted_by_catalog` in catalog revision evidence, and checks only bounded valid model availability, successful exit and verified containment. Do not renew login based on this banner. |
 | `provider_auth_required` in a Grok worker failure | The worker inference emitted a 401/403/unauthenticated error in its stream or bounded private native inference log. The run fails closed as an environment authentication failure. Check the selected CAM account's native login; a model listing cannot establish authentication. |
-| `network_unavailable` with native `dns error: failed to lookup address information` | Grok's own `strict` profile prevented inference DNS on the WSL host, where `/etc/resolv.conf` resolves to `/mnt/wsl/resolv.conf`. An earlier resolver-profile run also returned no tool progress. MACO now passes `--sandbox off` for headless Grok workers and reviewers inside required outer containment (ACP stays strict); inspect the bounded redacted native inference tail. |
+| `network_unavailable` with native `dns error: failed to lookup address information` | Grok's own `strict` profile prevented inference DNS on the WSL host, where `/etc/resolv.conf` resolves to `/mnt/wsl/resolv.conf`. An earlier resolver-profile run also returned no tool progress. MARS now passes `--sandbox off` for headless Grok workers and reviewers inside required outer containment (ACP stays strict); inspect the bounded redacted native inference tail. |
 
 The round-1 `e2e-r34-readme` run was labeled Codex-only but its selection ledger
 chose `grok:grok-4.6:xhigh`. The worker timed out after 1200 seconds with only
@@ -1392,7 +1392,7 @@ native runtime evidence. Missing usage and missing final reports remain
 unknown/failed, respectively.
 
 The R37 capture (`e2e-mixed-r37v0`) instead stopped before any assignment started:
-`assignment 'readme-worker' has an invalid requested-plan maco-preclaim-v1 directive`.
+`assignment 'readme-worker' has an invalid requested-plan mars-preclaim-v1 directive`.
 The captured plan has the correct task digest and the direct-worker contract.
 The release executable found in the C target directory reports
 `source_revision=a3988f8a73e50e7749c223b3b67cd964648e7396`, `source_state=clean`;
@@ -1424,12 +1424,12 @@ Its R38 capture initially failed even `--help` with
 executable. The existing diagnostic's exact executable bind fixes that separate
 harness defect. Later H (AF_NETLINK allowed) and I (no SystemCallFilter) still
 stalled; J resolved `api.x.ai` and `grok.com` inside Grok's tool bwrap. Those
-results do not justify changing MACO's systemd or outer bwrap policy. The
+results do not justify changing MARS's systemd or outer bwrap policy. The
 uncommitted R38 diagnostic fixes are retained for their demonstrated harness
 issues; no additional diagnostics or speculative outer-policy changes are added.
 
 R39's parent-host isolation on WSL with Grok 1.0.60 established the inference
-failure independently of MACO. With `--sandbox strict`, the private native log
+failure independently of MARS. With `--sandbox strict`, the private native log
 recorded five `shell.turn.inference_retry` failures:
 `client error (Connect): dns error: failed to lookup address information: Try again`
 for `https://cli-chat-proxy.grok.com/v1/responses`; stdout contained only
@@ -1457,13 +1457,13 @@ Those probes supported disabling the inner profile. The subsequent
 the earlier claim that the inner profile was the only remaining cause.
 
 Headless Workers and reviewers explicitly select `--sandbox off`.
-ACP launches retain `--sandbox strict`: their MACO systemd profile does not
+ACP launches retain `--sandbox strict`: their MARS systemd profile does not
 prove an outer bubblewrap wrapper, so disabling the inner profile is not
 authorized for that path. The installed binary's embedded documentation lists
 `off, workspace, devbox, read-only, strict` and says
 `Sandbox disabled (profile: off)`; `--no-leader --sandbox off --help` parses
 successfully. `--no-leader` keeps tools in the contained process rather than
-attaching to a shared leader. The unused `maco-strict-resolver` profile and
+attaching to a shared leader. The unused `mars-strict-resolver` profile and
 its private-file generation are removed; regression tests assert headless
 selects `off` and ACP selects `strict`, with no custom resolver profile.
 Headless launches avoid the inner restriction on WSL's resolved resolver target.
@@ -1473,11 +1473,11 @@ existing bwrap/network policy remain required. Astra and the bundled Grok
 authority limits remain enforced. The command report's `stderr` records
 `inner_sandbox=disabled_outer_containment_enforced` for headless launches and
 `inner_sandbox=strict_outer_containment_enforced` for ACP; containment failure
-refuses release. The R34 plan and wrapper's `maco repo base run_id OUT`
+refuses release. The R34 plan and wrapper's `mars repo base run_id OUT`
 interface and byte-for-byte shared machine-global config remain unchanged.
 
 A bounded, successful headless Worker stream returning `pending`/not-started
-with no tool events or commands is `worker_no_progress`. MACO permits exactly
+with no tool events or commands is `worker_no_progress`. MARS permits exactly
 one `--resume <sessionId>` inside the same contained unit/private `GROK_HOME`,
 with the prompt `Perform the assignment now using your tools, then return the
 final report.` The continuation keeps the original total deadline, model,
@@ -1555,7 +1555,7 @@ cwd from the journal. Avoid reporting wrapper argv; repeated automatic-timestamp
 wrappers remain ambiguous and cannot be matched to a particular journal row.
 
 The same run invoked `tail -n 1 README.md` with `--changed-path README.md`.
-The wrapper printed `Hello from MACO` then correctly failed with
+The wrapper printed `Hello from MARS` then correctly failed with
 `declared --changed-path values do not match observed changed paths; mismatch
 preserved in journal; stop`. The command did not change any bytes. The worker
 subsequently claimed `status=succeeded` despite that failure. The plan and
@@ -1570,7 +1570,7 @@ The parent subsequently verified `e2e-mixed-r39x1` with `success=true`,
 complete native usage. The Codex-only `e2e-codex-r39x1` encountered HTTP 429 in
 all three auditor lenses; that is a transient provider failure. The follow-up
 `e2e-codex-r39x1b` exposed a separate guidance regression. Its native Codex log
-records a completed `fileChange` appending `Hello from MACO`. Its journal records
+records a completed `fileChange` appending `Hello from MARS`. Its journal records
 two `command:["true"]`, `phase:"native_edit"` observations, the second with
 `changed_paths:["README.md"]` and a content digest. But the worker's incoming
 report also listed `command:["apply_patch", "*** Begin Patch…"]` without a
@@ -1598,7 +1598,7 @@ The subsequent `e2e-mixed-r39r1` run stopped before worker launch with
 `Grok runtime model catalog requires owner authentication`. Its preclaim
 record says `clear_verification_path=yes`, `disposition=claim`; no worker
 transcript, native inference tail, or final report exists. The refusal came
-from MACO's pre-existing catalog-header check in `f57624fa`, not a new R38b2 or
+from MARS's pre-existing catalog-header check in `f57624fa`, not a new R38b2 or
 R39r1 authentication check. Comparing those patches shows cache projection,
 resolver-profile and failure-evidence changes, but no change to that check.
 
@@ -1639,7 +1639,7 @@ Successful response text mentioning those strings does not establish an auth
 failure. DNS/connect failures remain `network_unavailable`; timeout alone and
 missing evidence remain unknown. These environment failures cannot produce
 acceptance or model-quality evidence. Selected CAM binding, credential
-isolation and all MACO gates remain in force. The subsequent
+isolation and all MARS gates remain in force. The subsequent
 `e2e-mixed-r40s1` and `e2e-codex-r40s1` reports both recorded `success=true`
 and `accepted=true` on `91f416b7`, including the script relocation and
 stricter routing comparison documented here.
@@ -1647,13 +1647,13 @@ stricter routing comparison documented here.
 ### Development Codex network opt-in
 
 For an isolated development trial that needs the Codex named permission
-profile's network capability, add `--development-codex-network` to `maco supervise run`.
+profile's network capability, add `--development-codex-network` to `mars supervise run`.
 It applies to that invocation's Codex assignments, nested Workers, parent
 continuation turns, review lenses, and generated follow-up runs. It defaults
-to off and must be supplied again when using `maco supervise run` to resume; query commands
+to off and must be supplied again when using `mars supervise run` to resume; query commands
 do not enable it.
 
-This changes only `permissions.maco_external_codex.network.enabled`. The filesystem grants,
+This changes only `permissions.mars_external_codex.network.enabled`. The filesystem grants,
 private HOME/TMP, shell environment allowlist, approvals, native-agent
 controls, runtime/model binding, and review/test requirements retain their
 existing behavior. Permission evidence records the selected network value

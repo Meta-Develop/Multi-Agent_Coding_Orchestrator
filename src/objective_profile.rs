@@ -8,8 +8,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
-pub const OBJECTIVE_PROFILE_OVERRIDE_FILE: &str = "maco-objective-profiles.json";
-pub const DEFAULT_OBJECTIVE_PROFILE_ID: &str = "maco-default-objective-v2";
+pub const OBJECTIVE_PROFILE_OVERRIDE_FILE: &str = "mars-objective-profiles.json";
+pub const DEFAULT_OBJECTIVE_PROFILE_ID: &str = "mars-default-objective-v2";
 pub const DEFAULT_OBJECTIVE_PROFILE_VERSION: u32 = 2;
 pub const HELD_OUT_WEIGHT_PERCENT: u32 = 50;
 pub const BREADTH_WEIGHT_PERCENT: u32 = 25;
@@ -19,6 +19,7 @@ pub const DEFAULT_RUNTIME_CHANGE_SWITCH_COST_MICROUNITS: u64 = 25_000;
 pub const DEFAULT_QUALITY_BALANCE_PERCENT: u32 = 50;
 pub const DEFAULT_OPERATIONS_BALANCE_PERCENT: u32 = 50;
 
+const LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE: &str = "maco-objective-profiles.json";
 const OBJECTIVE_PROFILE_DOCUMENT_SCHEMA_VERSION: u32 = 1;
 const MAX_OBJECTIVE_PROFILE_FILE_BYTES: u64 = 256 * 1024;
 const MAX_OBJECTIVE_PROFILES: usize = 64;
@@ -413,26 +414,39 @@ pub fn resolve_objective_profile(
 }
 
 fn read_objective_profile_override(repo: &Path) -> Result<Option<Vec<u8>>> {
-    match BoundedRegularReader::read_relative(
-        repo,
-        OBJECTIVE_PROFILE_OVERRIDE_FILE,
-        MAX_OBJECTIVE_PROFILE_FILE_BYTES,
-    ) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error)
-            if error
-                .root_cause()
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error).with_context(|| {
+    let read_active = || {
+        BoundedRegularReader::read_relative_if_present(
+            repo,
+            OBJECTIVE_PROFILE_OVERRIDE_FILE,
+            MAX_OBJECTIVE_PROFILE_FILE_BYTES,
+        )
+        .with_context(|| {
             format!(
                 "failed to read bounded repository objective profile override {OBJECTIVE_PROFILE_OVERRIDE_FILE}"
             )
-        }),
+        })
+    };
+    if let Some(bytes) = read_active()? {
+        return Ok(Some(bytes));
     }
+    if BoundedRegularReader::read_relative_if_present(
+        repo,
+        LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE,
+        MAX_OBJECTIVE_PROFILE_FILE_BYTES,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read bounded legacy repository objective profile override {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE}"
+        )
+    })?
+    .is_some()
+    {
+        bail!(
+            "legacy repository objective profile override found; rename {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE} to {OBJECTIVE_PROFILE_OVERRIDE_FILE}"
+        );
+    }
+    // The legacy file may have moved to the active name between initial opens.
+    read_active()
 }
 
 fn validate_objective_profile_id(id: &str) -> Result<()> {
@@ -645,7 +659,7 @@ mod tests {
         let second = profile.content_hash().expect("hash");
         assert_eq!(first, second);
         assert_eq!(first.len(), 64);
-        assert_eq!(profile.id, "maco-default-objective-v2");
+        assert_eq!(profile.id, "mars-default-objective-v2");
         assert_eq!(profile.version, 2);
         assert_eq!(
             profile.switch_costs,
@@ -668,7 +682,7 @@ mod tests {
         decoded.validate().expect("round-tripped binding");
         assert_eq!(
             first,
-            "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9"
+            "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb"
         );
         assert_eq!(
             profile.quality_operations_balance,
@@ -753,6 +767,115 @@ mod tests {
             serde_json::to_value(resolved.source).expect("source JSON"),
             serde_json::json!("built_in")
         );
+    }
+
+    #[test]
+    fn legacy_override_without_current_override_requires_rename() {
+        let repo = tempfile::tempdir().expect("repo");
+        fs::write(
+            repo.path().join("maco-objective-profiles.json"),
+            br#"{"schema_version":1,"profiles":[]}"#,
+        )
+        .expect("write legacy override");
+
+        let error = resolve_objective_profile(repo.path(), None)
+            .expect_err("legacy override must prevent built-in fallback");
+        assert!(error
+            .to_string()
+            .contains("rename maco-objective-profiles.json to mars-objective-profiles.json"));
+    }
+
+    #[test]
+    fn objective_profile_rechecks_active_name_after_legacy_cutover() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?;
+        let profile = repository_override_profile(DEFAULT_OBJECTIVE_PROFILE_ID);
+        let active = repo.join(OBJECTIVE_PROFILE_OVERRIDE_FILE);
+        let legacy = repo.join(LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE);
+        write_override(&repo, vec![profile.clone()]);
+        fs::rename(&active, &legacy)?;
+        crate::safe_state::set_after_initial_relative_open_hook(active.clone(), move || {
+            fs::rename(legacy, active).expect("rename legacy override after active miss");
+        });
+
+        let resolved = resolve_objective_profile(&repo, None)?;
+        assert_eq!(resolved.source, ObjectiveProfileSource::RepositoryOverride);
+        assert_eq!(resolved.profile, profile.binding()?);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_objective_profile_requires_existing_checkout_for_default() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?.join("repo");
+        let error = resolve_objective_profile(&repo, None).expect_err("missing checkout must fail");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        fs::create_dir(&repo)?;
+        assert_eq!(
+            resolve_objective_profile(&repo, None)?,
+            default_resolved_objective_profile()?
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_checkout_resolves_default_and_refuses_legacy_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temp directory");
+        let repo = temp
+            .path()
+            .canonicalize()
+            .expect("canonical temp directory")
+            .join("repo");
+        fs::create_dir(&repo).expect("create checkout");
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o775))
+            .expect("make checkout group-writable");
+
+        assert_eq!(
+            resolve_objective_profile(&repo, None).expect("resolve shared checkout default"),
+            default_resolved_objective_profile().expect("built-in profile")
+        );
+
+        fs::write(
+            repo.join(LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE),
+            br#"{"schema_version":1,"profiles":[]}"#,
+        )
+        .expect("write legacy override");
+        let error = resolve_objective_profile(&repo, None)
+            .expect_err("legacy override must prevent built-in fallback in shared checkout");
+        assert!(error
+            .to_string()
+            .contains("rename maco-objective-profiles.json to mars-objective-profiles.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_legacy_override_symlink_fails_closed() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("temp directory");
+        let repo = temp
+            .path()
+            .canonicalize()
+            .expect("canonical temp directory");
+        symlink(
+            "missing.json",
+            repo.join(LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE),
+        )
+        .expect("create dangling legacy override symlink");
+
+        let error = resolve_objective_profile(&repo, None)
+            .expect_err("dangling legacy override must prevent built-in fallback");
+        assert!(error
+            .to_string()
+            .contains("failed to read bounded legacy repository objective profile override"));
     }
 
     #[test]

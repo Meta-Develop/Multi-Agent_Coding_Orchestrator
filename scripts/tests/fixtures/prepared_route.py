@@ -36,7 +36,7 @@ if operation:
 service.ADMIN_UID = os.stat('/').st_uid
 def home():
     return Path(%r)
-def prerequisites(maco):
+def prerequisites(mars):
     return {'fixture-existing-user-manager': {'available': True}}
 ''' % str(home)
     envelope["sources"]["workbench-prepare.py"] = entry.replace('\nif __name__ == "__main__":', shim + '\nif __name__ == "__main__":')

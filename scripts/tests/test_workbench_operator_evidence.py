@@ -66,12 +66,12 @@ class OperatorTests(unittest.TestCase):
         self.host.units[self.run["unit"]].update(ActiveState="failed", SubState="failed")
         result = self.status()
         self.assertTrue(result["terminal"])
-        self.assertEqual(result["maco"]["resume_gate_denial"]["reason"], native["resume_gate_denial"]["reason"])
-        self.assertEqual(result["maco"]["supported_next_action"], "inspect_authenticated_checkpoint")
-        self.assertEqual(result["maco"]["operator_evidence"], evidence())
+        self.assertEqual(result["mars"]["resume_gate_denial"]["reason"], native["resume_gate_denial"]["reason"])
+        self.assertEqual(result["mars"]["supported_next_action"], "inspect_authenticated_checkpoint")
+        self.assertEqual(result["mars"]["operator_evidence"], evidence())
         self.assertFalse(result["correction"]["available"])
         self.assertEqual(result["correction"]["assignments"], [])
-        self.assertIsNone(result["maco"]["source_report_success"])
+        self.assertIsNone(result["mars"]["source_report_success"])
         before = len(self.host.submissions)
         self.assertEqual(self.request("retry", run_id=self.run["run_id"], request_id="retry")[0], 1)
         self.assertEqual(len(self.host.submissions), before)
@@ -79,8 +79,8 @@ class OperatorTests(unittest.TestCase):
                                                 Result="success", ExecMainStatus="0")
         exited = self.status()
         self.assertEqual(exited["state"], "exited")
-        self.assertIsNone(exited["maco"]["source_report_success"])
-        self.assertEqual(exited["maco"]["operator_evidence"]["independent_review"], [])
+        self.assertIsNone(exited["mars"]["source_report_success"])
+        self.assertEqual(exited["mars"]["operator_evidence"]["independent_review"], [])
         self.assertFalse(exited["correction"]["available"])
 
     def test_active_targets_are_bounded_current_and_never_echo_argv_or_process_identity(self):
@@ -124,9 +124,9 @@ class OperatorTests(unittest.TestCase):
         self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
         result = self.status()
         self.assertEqual(result["state"], "running")
-        self.assertTrue(result["maco"]["available"])
-        self.assertEqual(result["maco"]["lifecycle"], "active")
-        self.assertEqual(result["maco"]["operator_evidence"], value)
+        self.assertTrue(result["mars"]["available"])
+        self.assertEqual(result["mars"]["lifecycle"], "active")
+        self.assertEqual(result["mars"]["operator_evidence"], value)
         self.assertTrue(result["correction"]["available"])
         rows = {row["assignment_id"]: row for row in result["correction"]["assignments"]}
         self.assertEqual(set(rows), {"worker-1", "w" * 128})
@@ -178,9 +178,9 @@ class OperatorTests(unittest.TestCase):
         self.agents.append(worker)
         result = self.status()
         self.assertEqual(result["state"], "running")
-        self.assertTrue(result["maco"]["available"])
-        self.assertEqual(result["maco"]["lifecycle"], "active")
-        self.assertEqual(result["maco"]["operator_evidence"], evidence())
+        self.assertTrue(result["mars"]["available"])
+        self.assertEqual(result["mars"]["lifecycle"], "active")
+        self.assertEqual(result["mars"]["operator_evidence"], evidence())
         self.assertNotIn("persistence", result)
         self.assertTrue(result["correction"]["available"])
         self.assertEqual({r["assignment_id"]: r["eligible"] for r in result["correction"]["assignments"]}, expected)
@@ -205,7 +205,7 @@ class OperatorTests(unittest.TestCase):
                 self.assertEqual(len(row["task_id"].encode()), 513)
                 self.agents.insert(0, row)
                 result = self.status()
-                self.assertTrue(result["maco"]["available"])
+                self.assertTrue(result["mars"]["available"])
                 self.assertFalse(result["correction"]["available"])
                 self.assertEqual(result["correction"]["assignments"], [])
                 target = result["correction_target"]
@@ -279,10 +279,10 @@ class OperatorTests(unittest.TestCase):
                     {"assignment_id": agent["task_id"], "checkpoint_state": "pending", "report_status": None}
                     for agent in self.agents]
                 self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
-                maco = service.maco_status(self.run["run_id"])
-                self.assertTrue(maco["available"])
-                self.assertEqual(maco["operator_evidence"], value)
-                correction = service.correction_targets(run, {"state": "running"}, maco)
+                mars = service.mars_status(self.run["run_id"])
+                self.assertTrue(mars["available"])
+                self.assertEqual(mars["operator_evidence"], value)
+                correction = service.correction_targets(run, {"state": "running"}, mars)
                 self.assertTrue(correction["available"])
                 expected = {agent["task_id"]: True for agent in neighbors}
                 expected.update({assignment: role == "worker" for assignment, addressable in cases if addressable})
@@ -372,7 +372,7 @@ class OperatorTests(unittest.TestCase):
             with self.subTest(role=role, assignment=assignment):
                 self.agents = [long_worker, worker, dict(worker, role=role, task_id=assignment, pid=3456)]
                 result = self.status()
-                self.assertTrue(result["maco"]["available"])
+                self.assertTrue(result["mars"]["available"])
                 self.assertFalse(result["correction"]["available"])
                 self.assertEqual(result["correction"]["assignments"], [])
                 target = result["correction_target"]
@@ -414,7 +414,7 @@ class OperatorTests(unittest.TestCase):
                 self.host.statuses[self.run["run_id"]] = {
                     "lifecycle": "active", "final_report_exists": False, **changes}
                 result = self.status()
-                self.assertFalse(result["maco"]["available"])
+                self.assertFalse(result["mars"]["available"])
                 self.assertFalse(result["correction"]["available"])
                 self.assertEqual(result["correction"]["assignments"], [])
                 self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"],
@@ -461,7 +461,7 @@ class OperatorTests(unittest.TestCase):
         original = self.host.respond
 
         def respond(argv):
-            if argv[0] == str(self.maco) and argv[1:3] == ["steer", "submit"]:
+            if argv[0] == str(self.mars) and argv[1:3] == ["steer", "submit"]:
                 # This interval was previously uncovered: Workbench has already
                 # rechecked and durably reserved, but native dispatch is pending.
                 self.assertTrue(any(row["state"] == "dispatch_uncertain" for row in self.db()["actions"].values()))
@@ -490,7 +490,7 @@ class OperatorTests(unittest.TestCase):
         original = self.host.respond
 
         def respond(argv):
-            if argv[0] == str(self.maco) and argv[1:3] == ["steer", "submit"]:
+            if argv[0] == str(self.mars) and argv[1:3] == ["steer", "submit"]:
                 self.assertIn("--require-process-generation", argv)
                 # Older clap rejects the flag before reading/submitting JSON.
                 return action_tests.subprocess.CompletedProcess(argv, 2, b"")
@@ -525,10 +525,10 @@ class OperatorTests(unittest.TestCase):
                 # and native lifecycle remain authoritative.
                 self.final.update(success=False, accepted=False, rejected=True, status="failed")
                 result = self.status()
-                self.assertTrue(result["maco"]["available"])
-                self.assertEqual(result["maco"]["lifecycle"], "finalized")
-                self.assertIs(result["maco"]["source_report_success"], False)
-                projected = result["maco"]["operator_evidence"]
+                self.assertTrue(result["mars"]["available"])
+                self.assertEqual(result["mars"]["lifecycle"], "finalized")
+                self.assertIs(result["mars"]["source_report_success"], False)
+                projected = result["mars"]["operator_evidence"]
                 self.assertEqual(projected["independent_review"], [row] if case["native_consumer_accepts"] else [])
                 self.assertEqual(projected["progress"]["assignments"],
                                  value["progress"]["assignments"] if len(assignment) <= 512 else [])
@@ -545,23 +545,23 @@ class OperatorTests(unittest.TestCase):
         self.host.statuses[self.run["run_id"]] = {"lifecycle": "interrupted", "final_report_exists": False,
             "resume_gate_denial": denial(self.run["run_id"]), "operator_evidence": value}
         result = self.status()
-        self.assertTrue(result["maco"]["available"])
-        self.assertEqual(result["maco"]["lifecycle"], "interrupted")
-        self.assertEqual(result["maco"]["resume_gate_denial"]["reason"]["denial"], "integrity_failure")
-        self.assertEqual(result["maco"]["supported_next_action"], "inspect_authenticated_checkpoint")
-        projected = result["maco"]["operator_evidence"]
+        self.assertTrue(result["mars"]["available"])
+        self.assertEqual(result["mars"]["lifecycle"], "interrupted")
+        self.assertEqual(result["mars"]["resume_gate_denial"]["reason"]["denial"], "integrity_failure")
+        self.assertEqual(result["mars"]["supported_next_action"], "inspect_authenticated_checkpoint")
+        projected = result["mars"]["operator_evidence"]
         self.assertEqual(projected["progress"], evidence()["progress"])
         self.assertEqual(projected["independent_review"], [valid])
         self.assertTrue(projected["truncated"])
         self.assertFalse(result["correction"]["available"])
-        self.assertIsNone(result["maco"]["source_report_success"])
+        self.assertIsNone(result["mars"]["source_report_success"])
 
     def test_native_refusal_stays_refused_even_after_eligible_target_and_synchronous_ack(self):
         target = self.live()["correction_target"]
         original = self.host.respond
         def respond(argv):
             response = original(argv)
-            if argv[0] == str(self.maco) and argv[1:3] == ["steer", "submit"]:
+            if argv[0] == str(self.mars) and argv[1:3] == ["steer", "submit"]:
                 self.evidence.append(dict(self.evidence[-1], event="refuse", outcome="refused", steered=False))
                 response.returncode = 1
             return response
@@ -605,7 +605,7 @@ class OperatorTests(unittest.TestCase):
         result = self.status()
         self.assertNotIn("persistence", result)
         saved = self.db()["runs"][self.run["run_id"]]["snapshot"]
-        self.assertEqual(saved["maco"]["operator_evidence"], value)
+        self.assertEqual(saved["mars"]["operator_evidence"], value)
         self.assertGreater(len(json.dumps(saved)), 16 * 1024)
         self.assertLess(len(json.dumps(saved)), S.MAX_ATTEMPT)
         self.host.statuses[self.run["run_id"]] = {"lifecycle": "active", "final_report_exists": False}
@@ -629,13 +629,13 @@ class OperatorTests(unittest.TestCase):
         self.prepare()
         self.final["run_id"] = "wb-" + "f" * 32
         result = self.status()
-        self.assertFalse(result["maco"]["available"])
+        self.assertFalse(result["mars"]["available"])
         self.assertFalse(result["correction"]["available"])
         self.final["run_id"] = self.run["run_id"]
         result = self.status()
-        self.assertIsNone(result["maco"]["operator_evidence"])
+        self.assertIsNone(result["mars"]["operator_evidence"])
         # The adapter does not reconstruct independent acceptance from raw bits.
-        self.assertNotIn("independent_review", result["maco"])
+        self.assertNotIn("independent_review", result["mars"])
 
     def test_malformed_native_projection_preserves_terminal_execution_without_indicators(self):
         self.prepare()
@@ -645,7 +645,7 @@ class OperatorTests(unittest.TestCase):
         self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
         result = self.status()
         self.assertTrue(result["terminal"])
-        self.assertFalse(result["maco"]["available"])
+        self.assertFalse(result["mars"]["available"])
         self.assertFalse(result["correction"]["available"])
 
     def test_fake_runtime_has_no_task_success_or_qualified_review_indicator(self):
@@ -656,10 +656,10 @@ class OperatorTests(unittest.TestCase):
             "qualified": False, "status": "succeeded", "outcome": None, "rejection_kind": None}]
         self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
         result = self.status()
-        self.assertIsNone(result["maco"]["source_report_success"])
-        self.assertFalse(result["maco"]["operator_evidence"]["independent_review"][0]["qualified"])
+        self.assertIsNone(result["mars"]["source_report_success"])
+        self.assertFalse(result["mars"]["operator_evidence"]["independent_review"][0]["qualified"])
         value["independent_review"][0].update(qualified=True, outcome="accept")
-        self.assertFalse(self.status()["maco"]["available"])
+        self.assertFalse(self.status()["mars"]["available"])
 
     def test_review_wire_is_projected_as_recorded_status_without_approval(self):
         self.prepare()
@@ -672,7 +672,7 @@ class OperatorTests(unittest.TestCase):
             {"assignment_id": "worker-1", "auditor_id": "unqualified", "qualified": False,
              "status": "succeeded", "rejection_kind": None}]
         self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
-        projected = self.status()["maco"]["operator_evidence"]["independent_review"]
+        projected = self.status()["mars"]["operator_evidence"]["independent_review"]
         self.assertTrue(projected[0]["qualified"])
         self.assertEqual(projected[0]["status"], "succeeded")
         self.assertEqual(projected[0]["outcome"], "reject")
@@ -683,8 +683,8 @@ class OperatorTests(unittest.TestCase):
     def test_observation_race_before_reservation_refuses(self):
         target = self.live()["correction_target"]
         original = S.Service.correction_targets
-        def raced(service, run, observation, maco, processes=None):
-            value = original(service, run, observation, maco, processes)
+        def raced(service, run, observation, mars, processes=None):
+            value = original(service, run, observation, mars, processes)
             path = self.state / (run["run_id"] + ".attempt-1.json")
             saved = json.loads(path.read_text())
             saved["revision"] = "new-observation"
@@ -780,20 +780,20 @@ class ScopedIntakeTests(unittest.TestCase):
         self.assertFalse(self.host.submissions)
 
 
-@unittest.skipUnless(os.environ.get("WORKBENCH_TEST_MACO"), "optional existing native deterministic planner")
+@unittest.skipUnless(os.environ.get("WORKBENCH_TEST_MARS"), "optional existing native deterministic planner")
 class NativeIntakeTests(unittest.TestCase):
     run_cli = action_tests.RealCliTests.run_cli
     git = action_tests.RealCliTests.git
 
     def setUp(self):
-        # The deterministic planner needs Git inventory, not a MACO runtime,
+        # The deterministic planner needs Git inventory, not a MARS runtime,
         # account configuration or initialized authenticated run-artifact store.
         owner = tempfile.TemporaryDirectory(prefix="workbench-intake-")
         self.addCleanup(owner.cleanup)
         self.base = Path(owner.name)
         self.repo = self.base / "repo"
         self.repo.mkdir()
-        self.maco = str(Path(os.environ["WORKBENCH_TEST_MACO"]).resolve())
+        self.mars = str(Path(os.environ["WORKBENCH_TEST_MARS"]).resolve())
         self.env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "TMPDIR": str(self.base)}
@@ -807,7 +807,7 @@ class NativeIntakeTests(unittest.TestCase):
                  "commit", "-m", "fixture")
 
     def test_exact_free_goal_has_native_single_file_verification(self):
-        help_text = self.run_cli([self.maco, "supervise", "--help"]).stdout.decode()
+        help_text = self.run_cli([self.mars, "supervise", "--help"]).stdout.decode()
         self.assertIn("plan", help_text)
         task = ("Update `unit.txt`: append one final line that reads exactly "
                 "`Verified.`. Do not change any other file.")
@@ -830,7 +830,7 @@ class NativeIntakeTests(unittest.TestCase):
         argv = service.launch_new({"kind": "task", "task": task}, "key", "fp", run_id)
         goal = argv[argv.index("--from-goal") + 1]
         self.assertEqual(Path(goal).read_bytes(), task.encode())
-        planned = self.run_cli([self.maco, "supervise", "plan", "--from-goal", goal,
+        planned = self.run_cli([self.mars, "supervise", "plan", "--from-goal", goal,
                                 "--repo", str(self.repo), "--json"])
         self.assertEqual(planned.returncode, 0, planned.stderr.decode(errors="replace")[:1000])
         plan = json.loads(planned.stdout)

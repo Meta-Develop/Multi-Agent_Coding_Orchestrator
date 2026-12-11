@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/src/optimizer/data/preference-profile-v1.schema.json",
-  "title": "MACO Optimizer Preference Profile v1",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/src/optimizer/data/preference-profile-v1.schema.json",
+  "title": "MARS Optimizer Preference Profile v1",
   "description": "Versioned operator-tunable soft-objective weights. Quality floors, validators, and fail-closed bypasses are not expressible.",
   "type": "object",
   "additionalProperties": false,

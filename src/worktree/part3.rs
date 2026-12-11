@@ -2808,7 +2808,7 @@ fn recover_create_operation_in(
             &root,
             &operation.name,
             &operation.branch,
-            operation.branch_ownership == ManagedBranchOwnership::CreatedByMaco,
+            operation.branch_ownership == ManagedBranchOwnership::CreatedByMars,
             base_oid,
             expected_branch_oid,
         )?;
@@ -2863,7 +2863,7 @@ fn recover_create_operation_in(
             &root,
             &operation.name,
             &operation.branch,
-            operation.branch_ownership == ManagedBranchOwnership::CreatedByMaco,
+            operation.branch_ownership == ManagedBranchOwnership::CreatedByMars,
             base_oid,
             expected_branch_oid,
         )?;
@@ -3023,7 +3023,7 @@ fn expected_create_branch_oid(operation: &ManagedWorktreeOperation) -> Result<Oi
         ManagedBranchOwnership::Unknown => {
             bail!("create operation branch ownership is unknown; refusing finalization")
         }
-        ManagedBranchOwnership::CreatedByMaco => {
+        ManagedBranchOwnership::CreatedByMars => {
             let expected = operation
                 .owned_branch_oid
                 .as_deref()
@@ -3034,7 +3034,7 @@ fn expected_create_branch_oid(operation: &ManagedWorktreeOperation) -> Result<Oi
             let base = Oid::from_str(&operation.base_oid)
                 .context("create operation base OID is malformed")?;
             if expected != base {
-                bail!("MACO-created branch did not remain at its requested base OID");
+                bail!("MARS-created branch did not remain at its requested base OID");
             }
             Ok(expected)
         }
@@ -3292,9 +3292,9 @@ fn recover_remove_operation(
         .map(Oid::from_str)
         .transpose()
         .context("remove operation has malformed expected branch OID")?;
-    if operation.delete_branch && !binding.branch_created_by_maco {
+    if operation.delete_branch && !binding.branch_created_by_mars {
         bail!(
-            "remove operation '{}' cannot delete a branch that predates MACO",
+            "remove operation '{}' cannot delete a branch that predates MARS",
             operation.name
         );
     }
@@ -3558,14 +3558,43 @@ fn deterministic_remove_quarantine_path(
     name: &str,
     identity: &FileIdentity,
 ) -> PathBuf {
+    remove_quarantine_path_with_prefix(root, ".mars-remove-", kind, name, identity)
+}
+
+fn remove_quarantine_path_with_prefix(
+    root: &Path,
+    prefix: &str,
+    kind: &str,
+    name: &str,
+    identity: &FileIdentity,
+) -> PathBuf {
     let payload = format!(
         "{kind}\0{name}\0{:016x}\0{:016x}",
         identity.device, identity.file
     );
     root.join(format!(
-        ".maco-remove-{kind}-{}",
+        "{prefix}{kind}-{}",
         stable_checksum(payload.as_bytes())
     ))
+}
+
+fn verify_remove_quarantine_path(
+    observed: &Path,
+    root: &Path,
+    kind: &str,
+    name: &str,
+    identity: &FileIdentity,
+) -> Result<PathBuf> {
+    // The authenticated journal retains the coordinates written before the rename.
+    let current = deterministic_remove_quarantine_path(root, kind, name, identity);
+    if observed == current {
+        return Ok(current);
+    }
+    let legacy = remove_quarantine_path_with_prefix(root, ".maco-remove-", kind, name, identity);
+    if observed == legacy {
+        return Ok(legacy);
+    }
+    bail!("remove operation {kind} quarantine path is not deterministic");
 }
 
 fn operation_worktree_quarantine_path(operation: &ManagedWorktreeOperation) -> Result<PathBuf> {
@@ -3573,20 +3602,17 @@ fn operation_worktree_quarantine_path(operation: &ManagedWorktreeOperation) -> R
         .binding
         .as_ref()
         .context("remove operation lacks its managed binding")?;
-    let expected = deterministic_remove_quarantine_path(
-        &binding.root,
-        "worktree",
-        &binding.name,
-        &binding.path_identity,
-    );
     let observed = operation
         .worktree_quarantine_path
         .as_ref()
         .context("remove operation lacks its worktree quarantine path")?;
-    if observed != &expected {
-        bail!("remove operation worktree quarantine path is not deterministic");
-    }
-    Ok(expected)
+    verify_remove_quarantine_path(
+        observed,
+        &binding.root,
+        "worktree",
+        &binding.name,
+        &binding.path_identity,
+    )
 }
 
 fn operation_metadata_quarantine_path(operation: &ManagedWorktreeOperation) -> Result<PathBuf> {
@@ -3598,20 +3624,17 @@ fn operation_metadata_quarantine_path(operation: &ManagedWorktreeOperation) -> R
         .metadata_dir
         .parent()
         .context("managed metadata binding has no parent")?;
-    let expected = deterministic_remove_quarantine_path(
-        metadata_root,
-        "metadata",
-        &binding.name,
-        &binding.metadata_dir_identity,
-    );
     let observed = operation
         .metadata_quarantine_path
         .as_ref()
         .context("remove operation lacks its metadata quarantine path")?;
-    if observed != &expected {
-        bail!("remove operation metadata quarantine path is not deterministic");
-    }
-    Ok(expected)
+    verify_remove_quarantine_path(
+        observed,
+        metadata_root,
+        "metadata",
+        &binding.name,
+        &binding.metadata_dir_identity,
+    )
 }
 
 fn quarantine_bound_directory(
@@ -3693,6 +3716,10 @@ fn ensure_original_binding_absent(path: &Path, kind: &str) -> Result<()> {
 }
 
 fn ensure_removal_worktree_lock(repo: &Repository, binding: &ManagedWorktreeBinding) -> Result<()> {
+    const LEGACY_REMOVAL_LOCK_REASON: &str =
+        "MACO removal quarantine; child process must be stopped";
+    let is_removal_reason =
+        |reason: &str| matches!(reason, REMOVAL_LOCK_REASON | LEGACY_REMOVAL_LOCK_REASON);
     if path_entry_exists(&binding.metadata_dir.join("index.lock"))? {
         bail!(
             "managed worktree '{}' has an active Git index lock; stop the child before removal",
@@ -3712,7 +3739,7 @@ fn ensure_removal_worktree_lock(repo: &Repository, binding: &ManagedWorktreeBind
         WorktreeLockStatus::Unlocked => worktree
             .lock(Some(REMOVAL_LOCK_REASON))
             .with_context(|| format!("failed to lock worktree '{}' for removal", binding.name))?,
-        WorktreeLockStatus::Locked(Some(reason)) if reason == REMOVAL_LOCK_REASON => {}
+        WorktreeLockStatus::Locked(Some(reason)) if is_removal_reason(&reason) => {}
         WorktreeLockStatus::Locked(_) => bail!(
             "managed worktree '{}' is locked by another owner; stop it before removal",
             binding.name
@@ -3722,7 +3749,7 @@ fn ensure_removal_worktree_lock(repo: &Repository, binding: &ManagedWorktreeBind
         .is_locked()
         .with_context(|| format!("failed to recheck worktree lock for '{}'", binding.name))?
     {
-        WorktreeLockStatus::Locked(Some(reason)) if reason == REMOVAL_LOCK_REASON => Ok(()),
+        WorktreeLockStatus::Locked(Some(reason)) if is_removal_reason(&reason) => Ok(()),
         _ => bail!("managed worktree removal lock was not retained"),
     }
 }
@@ -3731,7 +3758,7 @@ fn cleanup_create_branch_if_owned(
     repo: &Repository,
     operation: &ManagedWorktreeOperation,
 ) -> Result<()> {
-    if operation.branch_ownership != ManagedBranchOwnership::CreatedByMaco {
+    if operation.branch_ownership != ManagedBranchOwnership::CreatedByMars {
         return Ok(());
     }
     let expected = operation
@@ -4048,7 +4075,7 @@ fn capture_managed_worktree_binding(
     root: &SafeRoot,
     name: &str,
     branch: &str,
-    branch_created_by_maco: bool,
+    branch_created_by_mars: bool,
     base_oid: Oid,
     created_branch_oid: Oid,
 ) -> Result<ManagedWorktreeBinding> {
@@ -4100,7 +4127,7 @@ fn capture_managed_worktree_binding(
         metadata_gitdir_file_identity: BoundedRegularReader::identity(&metadata_gitdir_file)?,
         metadata_head_file_identity: BoundedRegularReader::identity(&metadata_head_file)?,
         branch: branch.to_string(),
-        branch_created_by_maco,
+        branch_created_by_mars,
         base_oid: base_oid.to_string(),
         created_branch_oid: created_branch_oid.to_string(),
         created_at_unix_nanos: None,
@@ -4191,7 +4218,7 @@ fn verify_managed_worktree_binding(
     let base_oid = Oid::from_str(&binding.base_oid).context("managed base OID is malformed")?;
     let created_oid =
         Oid::from_str(&binding.created_branch_oid).context("managed branch OID is malformed")?;
-    if binding.branch_created_by_maco
+    if binding.branch_created_by_mars
         && created_oid != base_oid
         && !repo
             .graph_descendant_of(created_oid, base_oid)
@@ -4209,7 +4236,7 @@ fn verify_managed_worktree_binding(
             binding.branch
         );
     }
-    if delete_branch && !binding.branch_created_by_maco {
+    if delete_branch && !binding.branch_created_by_mars {
         bail!(
             "refusing to delete branch '{}' because it predated this managed worktree",
             binding.branch
@@ -4356,7 +4383,7 @@ fn validate_branch_name(branch_name: &str) -> Result<()> {
 
 fn is_reserved_worktree_root_child(name: impl AsRef<OsStr>) -> bool {
     let name = name.as_ref();
-    name.to_string_lossy().starts_with(".maco-")
+    name.to_string_lossy().starts_with(".mars-")
         || crate::lane_build::is_lane_build_config_directory(name)
 }
 
@@ -4367,7 +4394,7 @@ fn default_worktree_root(repo: &Repository) -> PathBuf {
         .and_then(|name| name.to_str())
         .map(sanitize_path_segment)
         .unwrap_or_else(|| "repository".to_string());
-    repo_root.join(".maco").join("worktrees").join(repo_name)
+    repo_root.join(".mars").join("worktrees").join(repo_name)
 }
 
 fn default_worktree_exclude_rule(repo: &Repository) -> Result<String> {
@@ -4383,7 +4410,7 @@ fn default_worktree_exclude_rule(repo: &Repository) -> Result<String> {
     {
         bail!("default worktree group is not a literal Git ignore path");
     }
-    Ok(format!("/.maco/worktrees/{name}/"))
+    Ok(format!("/.mars/worktrees/{name}/"))
 }
 
 fn append_default_worktree_exclude(prior: &[u8], rule: &str) -> Result<Vec<u8>> {
@@ -4424,7 +4451,7 @@ fn validate_default_exclude_text_budget(
         .info_exclude
         .as_ref()
         .map_or(0, Vec::len)
-        .saturating_sub(MACO_STATUS_EXCLUDES.len()) as u64;
+        .saturating_sub(MARS_STATUS_EXCLUDES.len()) as u64;
     total = total
         .checked_add(additional_bytes as u64)
         .context("Git text byte count overflowed")?;
@@ -4964,7 +4991,7 @@ fn ensure_default_worktree_exclude(
     )?;
     let scratch = store
         .state_root
-        .reserve_random_direct_child_directory("maco-exclude-preview")?;
+        .reserve_random_direct_child_directory("mars-exclude-preview")?;
     let result = (|| -> Result<RegularFileBindingGuard> {
         let runtime = SafeRoot::open_existing(scratch.path())?;
         let preview_directory = runtime.reserve_direct_child_directory("git")?;
@@ -4975,7 +5002,7 @@ fn ensure_default_worktree_exclude(
         AtomicStateWriter::write_direct(
             &preview,
             "HEAD",
-            b"ref: refs/heads/maco-exclude-preview\n",
+            b"ref: refs/heads/mars-exclude-preview\n",
         )?;
         AtomicStateWriter::write_direct(
             &preview,
@@ -5168,8 +5195,8 @@ type DefaultIgnoreFiles = Vec<(PathBuf, Option<RegularFileBindingGuard>)>;
 fn bind_default_ignore_ancestors(binding: &RepositoryBindingGuard) -> Result<DefaultIgnoreFiles> {
     [
         ".gitignore",
-        ".maco/.gitignore",
-        ".maco/worktrees/.gitignore",
+        ".mars/.gitignore",
+        ".mars/worktrees/.gitignore",
     ]
     .into_iter()
     .map(|relative| {
@@ -5243,7 +5270,7 @@ fn legacy_workspace_worktree_root(repo: &Repository) -> PathBuf {
     repo_root
         .parent()
         .unwrap_or(repo_root)
-        .join(".maco")
+        .join(".mars")
         .join("worktrees")
         .join(repo_name)
 }

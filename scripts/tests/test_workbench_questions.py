@@ -2,7 +2,7 @@
 
 Optional native tests query an operator-provided existing run, read-only. They
 never answer/start a live run. Fixture evidence exercises adapter policy only;
-MACO remains responsible for authenticating real finalized artifacts.
+MARS remains responsible for authenticating real finalized artifacts.
 """
 import copy
 import concurrent.futures
@@ -84,7 +84,7 @@ class QuestionTests(unittest.TestCase):
                     paths = argv[argv.index("--") + 1:]
                     return result("".join("100644 " + "a" * 40 + " 0\t" + p + "\0"
                                           for p in paths if (self.repo / p).exists()))
-            if argv[0] == str(self.maco):
+            if argv[0] == str(self.mars):
                 if argv[1:] == ["--help"]:
                     return result("Commands:\n  supervise  runs\n")
                 if argv[1:] == ["supervise", "plan", "--help"]:
@@ -145,7 +145,7 @@ class QuestionTests(unittest.TestCase):
                         "assigned_path": path, "execution_assignment": binding(worker)}
             if not direct:
                 contract["planning_assignment"] = binding(planning)
-            worker["notes"] = planning["notes"] = "maco-preclaim-v1:" + json.dumps({"verification_contract": contract})
+            worker["notes"] = planning["notes"] = "mars-preclaim-v1:" + json.dumps({"verification_contract": contract})
             assignments.append(worker)
             if not direct:
                 assignments.append(planning)
@@ -281,9 +281,9 @@ class QuestionTests(unittest.TestCase):
         self.assertEqual(result["attempt"], 2)
         self.assertEqual(result["state"], "running")
         self.assertTrue(result["answer_recorded"])
-        self.assertFalse(result["maco"]["available"])
+        self.assertFalse(result["mars"]["available"])
         argv = self.host.submissions[-1]
-        native = argv[argv.index(str(self.maco)) + 1:]
+        native = argv[argv.index(str(self.mars)) + 1:]
         self.assertEqual(native[:2], ["supervise", "run"])
         self.assertEqual(json.loads(Path(native[2]).read_text()), self.plan)
         self.assertEqual(native[3:], ["--repo", str(self.repo), "--run-id", result["native_run_id"],
@@ -316,7 +316,7 @@ class QuestionTests(unittest.TestCase):
         self.assertEqual(self.planner_goal_bytes, [task.encode("utf-8")])
         self.assertEqual(response["capabilities"]["answer_verification"],
                          "native_typed_existing_file_contracts_required")
-        self.assertEqual(response["result"]["admission"], "native_maco_gates_no_acceptance_inferred")
+        self.assertEqual(response["result"]["admission"], "native_mars_gates_no_acceptance_inferred")
         record = self.db()["planning_questions"][question["question_id"]]
         self.assertEqual(record["confirmed_answer"], self.answer_data)
         argv = self.host.submissions[-1]
@@ -341,7 +341,7 @@ class QuestionTests(unittest.TestCase):
         mutations = {
             "missing notes": lambda w: w.pop("notes"),
             "ordinary notes": lambda w: w.update(notes="verified by tests"),
-            "bad JSON": lambda w: w.update(notes="maco-preclaim-v1:{"),
+            "bad JSON": lambda w: w.update(notes="mars-preclaim-v1:{"),
             "wrong task hash": lambda w: w.update(task=w["task"] + " changed"),
             "wrong phase": lambda w: w.update(phase="planning"),
             "wrong category": lambda w: w.update(role_category="delegating_coordinator"),
@@ -412,13 +412,13 @@ class QuestionTests(unittest.TestCase):
                 worker = self.plan["assignments"][0]
                 directive = json.loads(worker["notes"].split(":", 1)[1])
                 mutation(directive["verification_contract"])
-                worker["notes"] = "maco-preclaim-v1:" + json.dumps(directive)
+                worker["notes"] = "mars-preclaim-v1:" + json.dumps(directive)
                 self.assertEqual(self.answer(question)[1]["error"]["code"], "planning_verification_missing")
         self.plan = copy.deepcopy(original)
         worker = self.plan["assignments"][0]
         directive = json.loads(worker["notes"].split(":", 1)[1])
         directive["operator_override"] = {"disposition": "admit", "rationale": "confirmed"}
-        worker["notes"] = "maco-preclaim-v1:" + json.dumps(directive)
+        worker["notes"] = "mars-preclaim-v1:" + json.dumps(directive)
         self.assertEqual(self.answer(question)[1]["error"]["code"], "planning_verification_missing")
         self.assertEqual(len(self.host.submissions), 1)
 
@@ -436,7 +436,7 @@ class QuestionTests(unittest.TestCase):
         result = response["result"]
         self.assertTrue(result["answer_recorded"])
         self.assertEqual(result["state"], "unknown")
-        self.assertFalse(result["maco"]["available"])
+        self.assertFalse(result["mars"]["available"])
         self.assertEqual(result["persistence"], {"saved": False, "stage": "dispatch_outcome",
                                                 "error": "disk_full", "execution_saved": False})
         self.assertEqual(self.answer(question)[0], 0)
@@ -483,7 +483,7 @@ class QuestionTests(unittest.TestCase):
 
         def invoke(argv, timeout=30):
             if (threading.current_thread().name == "answer-enrichment"
-                    and argv[:3] == [str(self.maco), "supervise", "status"]
+                    and argv[:3] == [str(self.mars), "supervise", "status"]
                     and argv[3] != self.run["run_id"]):
                 entered.set()
                 release.wait()
@@ -545,7 +545,7 @@ class QuestionTests(unittest.TestCase):
         response = self.answer(question, request_id="reconnect")[1]
         self.assertEqual(response["result"]["state"], "unknown")
         self.assertFalse(response["result"]["terminal"])
-        self.assertFalse(response["result"]["maco"]["available"])
+        self.assertFalse(response["result"]["mars"]["available"])
         self.assertEqual(len(self.host.submissions), 2)
         self.assertEqual(self.plan_calls, 1)
 
@@ -570,7 +570,7 @@ class QuestionTests(unittest.TestCase):
         code, response = self.request("retry", run_id=self.run["run_id"], request_id="finalize")
         self.assertEqual(code, 0, response)
         argv = self.host.submissions[-1]
-        self.assertEqual(argv[argv.index(str(self.maco)) + 1:][:3], ["supervise", "resume", native_id])
+        self.assertEqual(argv[argv.index(str(self.mars)) + 1:][:3], ["supervise", "resume", native_id])
         self.assertEqual(response["result"]["native_run_id"], native_id)
         historical = self.answer(question, request_id="reconnected")[1]["result"]
         self.assertEqual(historical["attempt"], 2)
@@ -679,7 +679,7 @@ class QuestionTests(unittest.TestCase):
         question = self.question()
         original = self.host.respond
         def old_help(argv):
-            if argv == [str(self.maco), "supervise", "--help"]:
+            if argv == [str(self.mars), "supervise", "--help"]:
                 return subprocess.CompletedProcess(argv, 0, b"Commands:\n  status  status\n")
             return original(argv)
         self.host.respond = old_help
@@ -890,12 +890,12 @@ class LiveQuestionsTests(unittest.TestCase):
             service.store.close()
 
 
-@unittest.skipUnless(os.environ.get("WORKBENCH_TEST_MACO"), "set WORKBENCH_TEST_MACO for native CLI shape checks")
+@unittest.skipUnless(os.environ.get("WORKBENCH_TEST_MARS"), "set WORKBENCH_TEST_MARS for native CLI shape checks")
 class NativeCommandShapeTests(unittest.TestCase):
     def test_real_native_service_and_planning_command_contract(self):
-        maco = os.environ["WORKBENCH_TEST_MACO"]
+        mars = os.environ["WORKBENCH_TEST_MARS"]
         def help_text(*args):
-            result = subprocess.run([maco, *args, "--help"], stdin=subprocess.DEVNULL,
+            result = subprocess.run([mars, *args, "--help"], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
             self.assertEqual(result.returncode, 0)
             return result.stdout.decode()
@@ -943,7 +943,7 @@ class BoundedCodeQuestionTests(unittest.TestCase):
                          "command_sha256": self.answer_data["check"]["command_sha256"],
                          "argv": [str(Path("/usr/bin/python3").resolve()), "-I", "-B", "tests/test_parser.py"],
                          "executable_sha256": "a" * 64, "execution_assignment": binding, "planning_assignment": None}
-        worker["notes"] = "maco-preclaim-v1:" + json.dumps({"verification_contract": {
+        worker["notes"] = "mars-preclaim-v1:" + json.dumps({"verification_contract": {
             "kind": "bounded_code_change", "contract": self.contract}})
         self.plan = {"version": 1, "assignments": [worker], "review_lenses": [{"id": "parent-acceptance"}],
                      "bounded_code_change": self.contract}
@@ -1018,7 +1018,7 @@ class BoundedCodeQuestionTests(unittest.TestCase):
             elif mutation == "target": contract["verification_target"] = "src/lib.rs"
             elif mutation == "phase": worker["phase"] = "foreign"
             if mutation == "missing": worker["notes"] = None
-            else: worker["notes"] = "maco-preclaim-v1:" + json.dumps({"verification_contract": {"kind": "bounded_code_change", "contract": contract}})
+            else: worker["notes"] = "mars-preclaim-v1:" + json.dumps({"verification_contract": {"kind": "bounded_code_change", "contract": contract}})
             if mutation == "marker": plan.pop("bounded_code_change")
             with self.subTest(mutation=mutation), self.assertRaises(SESSION.Refusal):
                 service.validate_code_plan(plan, self.answer_data)

@@ -130,7 +130,7 @@ pub(super) fn capture(
     let mut compiler = boon::Compiler::new();
     compiler.set_default_draft(boon::Draft::V2020_12);
     let mut schemas = boon::Schemas::new();
-    let id = "https://maco.invalid/held-grok-worker-schema";
+    let id = "https://mars.invalid/held-grok-worker-schema";
     compiler
         .add_resource(id, schema.clone())
         .map_err(|_| anyhow::anyhow!("Grok held output schema could not be registered"))?;

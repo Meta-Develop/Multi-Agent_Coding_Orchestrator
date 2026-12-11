@@ -9,10 +9,14 @@ pub(super) fn discover_repo_root(repo_path: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn run_dir(repo: &Path, run_id: &RunId) -> PathBuf {
-    repo.join(".maco")
+    repo.join(".mars")
         .join("o2")
         .join("runs")
         .join(run_id.as_str())
+}
+
+pub(super) fn resolve_supervisor_run(repo: &Path, run_id: &RunId) -> Result<Option<SafeRoot>> {
+    crate::artifacts::resolve_existing_run(repo, RunArtifactFamily::Supervise, run_id)
 }
 
 pub(super) fn supervisor_final_report_path(run_dir: &Path) -> PathBuf {

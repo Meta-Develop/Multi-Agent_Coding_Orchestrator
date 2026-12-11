@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn nested_worktree_and_metadata_links_have_the_expected_direction() -> Result<()> {
-        let worktree = "/checkout/.maco/worktrees/repo/worker";
+        let worktree = "/checkout/.mars/worktrees/repo/worker";
         let metadata = "/checkout/.git/worktrees/worker";
         assert_eq!(
             compute_relative_git_path_text(worktree, metadata)?,
@@ -188,7 +188,7 @@ mod tests {
         );
         assert_eq!(
             compute_relative_git_path_text(metadata, &format!("{worktree}/.git"))?,
-            "../../../.maco/worktrees/repo/worker/.git"
+            "../../../.mars/worktrees/repo/worker/.git"
         );
         Ok(())
     }
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn spaces_and_unicode_survive_computation_and_both_formats() -> Result<()> {
         let relative = compute_relative_git_path_text(
-            "/checkout/.maco/worktrees/repo/worker",
+            "/checkout/.mars/worktrees/repo/worker",
             "/checkout/.git/worktrees/作業 ワークツリー",
         )?;
         assert_eq!(relative, "../../../../.git/worktrees/作業 ワークツリー");
@@ -219,7 +219,7 @@ mod tests {
     fn windows_drive_paths_are_exercised_on_every_platform() -> Result<()> {
         assert_eq!(
             compute_relative_git_path_text(
-                r"C:\checkout\.maco\worktrees\repo\worker",
+                r"C:\checkout\.mars\worktrees\repo\worker",
                 r"c:\checkout\.git\worktrees\worker",
             )?,
             "../../../../.git/worktrees/worker"
@@ -227,9 +227,9 @@ mod tests {
         assert_eq!(
             compute_relative_git_path_text(
                 r"C:\checkout\.git\worktrees\worker",
-                r"C:\checkout\.maco\worktrees\repo\worker\.git",
+                r"C:\checkout\.mars\worktrees\repo\worker\.git",
             )?,
-            "../../../.maco/worktrees/repo/worker/.git"
+            "../../../.mars/worktrees/repo/worker/.git"
         );
         assert_eq!(
             compute_relative_git_path_text(
@@ -380,7 +380,7 @@ mod tests {
     fn native_windows_paths_use_forward_slashes_and_reject_cross_drive() -> Result<()> {
         assert_eq!(
             compute_relative_git_path(
-                Path::new(r"C:\checkout\.maco\worktrees\repo\worker"),
+                Path::new(r"C:\checkout\.mars\worktrees\repo\worker"),
                 Path::new(r"C:\checkout\.git\worktrees\作業 ワークツリー"),
             )?,
             "../../../../.git/worktrees/作業 ワークツリー"

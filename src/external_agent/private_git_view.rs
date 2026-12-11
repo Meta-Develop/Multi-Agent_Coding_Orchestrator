@@ -112,7 +112,7 @@ impl ManagedChildGitView {
         }
         let runtime =
             SafeRoot::open_existing(crate::process_runner::trusted_linux_runtime_root()?)?;
-        let carrier = runtime.reserve_random_direct_child_directory("maco-private-git-view")?;
+        let carrier = runtime.reserve_random_direct_child_directory("mars-private-git-view")?;
         let root = SafeRoot::open_existing(carrier.path())?;
         let target = root.reserve_direct_child_directory("git")?;
         let target_root = SafeRoot::open_existing(target.path())?;

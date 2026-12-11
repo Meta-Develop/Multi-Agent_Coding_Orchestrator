@@ -1,4 +1,4 @@
-//! Local provider selection through Orca's official CLI, separate from MACO custody.
+//! Local provider selection through Orca's official CLI, separate from MARS custody.
 use crate::workbench::{self, Cli, NativeCli, Runtime, RuntimeChoice, WorkbenchError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

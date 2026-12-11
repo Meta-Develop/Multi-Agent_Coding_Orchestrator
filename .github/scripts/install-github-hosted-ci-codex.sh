@@ -72,7 +72,7 @@ extract_authenticated_member() {
 [[ -n "${RUNNER_TEMP:-}" && -d "${RUNNER_TEMP}" ]] || \
   die "refusing: RUNNER_TEMP is not a usable directory"
 
-scratch="$(mktemp -d "${RUNNER_TEMP}/maco-ci-codex.XXXXXX")"
+scratch="$(mktemp -d "${RUNNER_TEMP}/mars-ci-codex.XXXXXX")"
 codex_archive="${scratch}/codex-x86_64-unknown-linux-musl.tar.gz"
 bwrap_archive="${scratch}/bwrap-x86_64-unknown-linux-musl.tar.gz"
 codex_staging="${scratch}/codex-staging"

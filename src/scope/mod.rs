@@ -378,7 +378,7 @@ mod tests {
     fn coalesces_cache_validation_within_the_refresh_interval() {
         let temp = TempDir::new().expect("tempdir");
         let repo = temp.path().join("fixture-repo");
-        let journal = repo.join(".maco/o2/runs/run-1/events/orchestration.jsonl");
+        let journal = repo.join(".mars/o2/runs/run-1/events/orchestration.jsonl");
         fs::create_dir_all(journal.parent().expect("journal parent"))
             .expect("fixture event directory");
         let first_event = concat!(
@@ -434,7 +434,7 @@ mod tests {
     fn events_refresh_preserves_projects_invalidation() {
         let temp = TempDir::new().expect("tempdir");
         let repo = temp.path().join("fixture-repo");
-        let first_journal = repo.join(".maco/o2/runs/run-1/events/orchestration.jsonl");
+        let first_journal = repo.join(".mars/o2/runs/run-1/events/orchestration.jsonl");
         fs::create_dir_all(first_journal.parent().expect("first journal parent"))
             .expect("first fixture event directory");
         fs::write(
@@ -457,7 +457,7 @@ mod tests {
             Some(1)
         );
 
-        let second_journal = repo.join(".maco/o2/runs/run-2/events/orchestration.jsonl");
+        let second_journal = repo.join(".mars/o2/runs/run-2/events/orchestration.jsonl");
         fs::create_dir_all(second_journal.parent().expect("second journal parent"))
             .expect("second fixture event directory");
         fs::write(
@@ -490,7 +490,7 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let repo = temp.path().join("fixture-repo");
         let events_dir = repo
-            .join(".maco")
+            .join(".mars")
             .join("o2")
             .join("runs")
             .join("run-1")

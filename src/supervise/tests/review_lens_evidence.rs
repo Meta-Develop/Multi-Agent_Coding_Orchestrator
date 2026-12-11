@@ -35,7 +35,7 @@ fn verdict(report: &AuditorReport, parent: &CommandRunRecord) -> Result<ReviewLe
         &lens,
         ReviewLensRequestSources {
             child_transcript: "Worker appended the requested README line.",
-            diff: "+Hello from MACO\n",
+            diff: "+Hello from MARS\n",
             output_report: "Worker report accepted.",
         },
     )?;
