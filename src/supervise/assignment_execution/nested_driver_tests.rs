@@ -273,6 +273,10 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
     let capacity_worker = case.starts_with("managed-cycle-isolated-capacity-");
     let capacity_serial = case == "continuation-capacity-retry";
     let grok_continuation = case == "continuation-grok-happy";
+    let weekly_selector = matches!(
+        case,
+        "managed-cycle-isolated-weekly-chained" | "managed-cycle-isolated-weekly-launch-binding"
+    );
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("repo");
     WorktreeManager::init_repository(&repo, "main")?;
@@ -477,6 +481,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         fs::set_permissions(&grok_program, fs::Permissions::from_mode(0o755))?;
         let (lock, guard) = GrokBinaryEnvironmentGuard::install(&grok_program);
         (Some(lock), Some(guard))
+    } else if weekly_selector {
+        let (lock, guard) = GrokBinaryEnvironmentGuard::install(&grok_program);
+        (Some(lock), Some(guard))
     } else {
         (None, None)
     };
@@ -529,7 +536,33 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             ..Default::default()
         },
     )?;
-    let ledger = RunBudgetLedger::new(RunBudgetLimits {
+    let _weekly_routes = if weekly_selector {
+        use crate::account_admission::CoordinatorAccountAdmission;
+        use crate::peer_quota::authority::PeerQuotaClient;
+        use crate::supervise::account_quota::{
+            bind_shared_account_routes, tests::fixture, SharedAccountRoute,
+        };
+
+        let (directory, store, mut current) = fixture(100);
+        current.runtime = "codex".into();
+        let route = |runtime: &str, account_id| -> Result<_> {
+            Ok(SharedAccountRoute {
+                runtime: runtime.into(),
+                admission: CoordinatorAccountAdmission::new(
+                    PeerQuotaClient::CoordinatorLocal(store.clone()),
+                    account_id,
+                    11,
+                    10,
+                )?,
+            })
+        };
+        let guard =
+            bind_shared_account_routes(vec![current, route("cursor", 2)?, route("grok", 3)?])?;
+        Some((directory, guard))
+    } else {
+        None
+    };
+    let mut ledger = RunBudgetLedger::new(RunBudgetLimits {
         hard_tokens: (interrupted_worker || clean_budget_stop || managed_process).then_some(65_000),
         ..Default::default()
     })?;
@@ -623,6 +656,7 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(["gpt-6.1-sol"])?);
     // This fixture exercises the actual loaded selector and controller path.
     // Its policy preferences are test inputs, not product effort defaults.
+    let mut weekly_selector_state = None;
     let _routing_policy = if isolated {
         use crate::selection::routing_policy::{bind_routing_policy, load_routing_policy};
         let mut frozen = load_routing_policy(&repo)?;
@@ -710,6 +744,17 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             "fixture selector refused: {:?}",
             selected.selection_preflight_failure
         );
+        if weekly_selector {
+            weekly_selector_state = Some(
+                super::super::selection_bridge::tests::weekly_continuation_selector_fixture(
+                    &selected.decisions,
+                    &mut ledger,
+                    &repo,
+                    run_id.as_str(),
+                    case == "managed-cycle-isolated-weekly-launch-binding",
+                )?,
+            );
+        }
         Some(guard)
     } else {
         None
@@ -1419,6 +1464,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             };
             if capacity_worker {
                 policy.set_selected_runtime_for_test(AgentRole::Worker, SupervisorRuntime::Vibe);
+            }
+            if let Some(state) = weekly_selector_state {
+                policy.set_selector_state_for_test(state);
             }
             policy
         },

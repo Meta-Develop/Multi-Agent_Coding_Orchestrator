@@ -1198,7 +1198,7 @@ fn initialize_supervisor_selection_with_task_binding(
     let frozen_quota_ledger =
         selection_preflight::freeze_quota_ledger(quota_context, quota_ledger)?;
     let shared_account = match quota_ledger {
-        Some(ledger) => ledger.shared_account.clone(),
+        Some(ledger) => Some(ledger.shared_account.clone()),
         None => super::account_quota::capture()?,
     };
     for role in roles.iter().copied() {
@@ -1287,18 +1287,18 @@ fn initialize_supervisor_selection_with_task_binding(
                 frozen_quota_ledger.as_ref(),
             )?;
             if let Some(shared) = &shared_account {
-                let source_runtime = input
+                let now = crate::budget_ledger::unix_now()?;
+                let requested_runtime = input
                     .debug_override
                     .as_ref()
                     .map_or(runtime_name(runtime), |request| {
                         request.candidate.runtime.as_str()
-                    })
+                    });
+                let source_runtime = shared
+                    .fenced_quota_source(&input, now)
+                    .unwrap_or(requested_runtime)
                     .to_owned();
-                shared.constrain_weekly_selection(
-                    &mut input,
-                    &source_runtime,
-                    crate::budget_ledger::unix_now()?,
-                );
+                shared.constrain_weekly_selection(&mut input, &source_runtime, now);
             }
             let routing_policy = frozen_policy.as_ref().map(|frozen| {
                 crate::selection::routing_policy::RoutingPolicyReceipt {
@@ -1718,6 +1718,7 @@ pub(super) fn reselect_roles_from_supplied_catalog_snapshot(
         budget_signal,
         environment_rejections,
         None,
+        None,
     )
 }
 
@@ -1731,6 +1732,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
     budget_signal: BudgetSignal,
     environment_rejections: &[TypedSelectorEnvironmentRejection],
     assignment_id: Option<&str>,
+    weekly_continuation_source: Option<SupervisorRuntime>,
 ) -> Result<SupervisorReselection> {
     let advertised = state.advertised.clone();
     let mut next_decisions = state.decisions.clone();
@@ -1836,26 +1838,22 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
         let shared = state
             .quota_ledger
             .as_ref()
-            .and_then(|ledger| ledger.shared_account.as_ref());
+            .map(|ledger| &ledger.shared_account);
         if state.quota_context.is_some() || shared.is_some() {
             let now = crate::budget_ledger::unix_now()?;
-            let weekly_source = input.quota_source.as_ref().filter(|source| {
-                shared.is_some_and(|shared| {
-                    shared
-                        .weekly_admission_error(source.runtime.as_str(), now)
-                        .is_some()
-                })
-            });
-            let source_runtime = weekly_source
-                .map(|source| source.runtime.as_str().to_owned())
-                .or_else(|| {
-                    input
-                        .signals
-                        .previous_choice
-                        .as_ref()
-                        .map(|choice| choice.runtime.clone())
-                })
-                .unwrap_or_else(|| runtime_name(runtime).to_string());
+            let previous_runtime = input
+                .signals
+                .previous_choice
+                .as_ref()
+                .map_or(runtime_name(runtime), |choice| choice.runtime.as_str());
+            let source_runtime = if let Some(source) = weekly_continuation_source {
+                runtime_name(source)
+            } else {
+                shared
+                    .and_then(|shared| shared.fenced_quota_source(&input, now))
+                    .unwrap_or(previous_runtime)
+            }
+            .to_owned();
             if let Some(quota_context) = &state.quota_context {
                 apply_live_quota_selection_input(
                     &mut input,
@@ -9157,6 +9155,105 @@ pub(super) mod tests {
             &crate::runtime_adapter::grok::GrokCatalogCommandSpec::new("/workspace"),
             Some(CAPTURED_CURSOR_AT_UNIX_MILLIS),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::supervise) fn weekly_continuation_selector_fixture(
+        initial: &[SupervisorSelectionEvent],
+        ledger: &mut RunBudgetLedger,
+        repo: &Path,
+        run_id: &str,
+        allow_current_fallback: bool,
+    ) -> Result<SupervisorAutomaticSelectionState> {
+        use crate::optimizer::{
+            ids::RuntimeSlug,
+            quota_pools::{
+                AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity, PoolKind,
+                PoolReference, QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+            },
+        };
+
+        let pool = |runtime: &str| -> Result<_> {
+            Ok(EntitlementDescriptor {
+                runtime: RuntimeSlug::new(runtime)?,
+                account: AccountId::new(runtime)?,
+                pool_kind: PoolKind::SubscriptionIncluded,
+                window: ResetWindow::None,
+                nominal_capacity: NominalCapacity::Units(10_000_000),
+                rate_limits: RateLimits::default(),
+                priority_tier: None,
+                exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                authorized_alternatives: Vec::new(),
+                declared_list_price_microunits: None,
+            })
+        };
+        let reference = |pool: &EntitlementDescriptor| PoolReference {
+            runtime: pool.runtime.clone(),
+            account: pool.account.clone(),
+            window: pool.window,
+        };
+        let mut original = pool("cursor")?;
+        let mut current = pool("codex")?;
+        let next = pool("grok")?;
+        original.exhaustion_behavior = ExhaustionBehavior::Degrade;
+        original.authorized_alternatives = vec![reference(&current), reference(&next)];
+        if allow_current_fallback {
+            current.exhaustion_behavior = ExhaustionBehavior::Degrade;
+            current.authorized_alternatives = vec![reference(&next)];
+        }
+        let context = LiveQuotaSelectionContext {
+            repo: repo.to_path_buf(),
+            relative_path: "fixture-quota.json".into(),
+            config: QuotaConfig {
+                version: QUOTA_CONFIG_VERSION,
+                pools: vec![original, current, next],
+            },
+        };
+        ledger.attach_quota_config(repo, run_id, &context.config)?;
+
+        let model = "grok-weekly-fixture";
+        let advertised = AdvertisedCatalogSet {
+            cursor: Some(captured_cursor_observation()?),
+            grok: Some(discover_grok_observation(&grok_listing(
+                model,
+                &[&format!("  * {model} (default)")],
+            ))?),
+            cursor_evidence_gap: None,
+        };
+        let role = AgentRole::ChildOrchestrator;
+        let mut state = SupervisorAutomaticSelectionState::from_initial_decisions(
+            initial,
+            advertised,
+            Some(context.clone()),
+            Some(ledger.clone()),
+            None,
+            Vec::new(),
+            &[role],
+        )?;
+        let decision = state
+            .decisions
+            .get_mut(&role)
+            .context("initial parent decision")?;
+        let choice = decision.choice.as_ref().context("initial parent choice")?;
+        assert_eq!(choice.candidate.runtime, "codex");
+        let input = &mut decision.normalized_input;
+        // Model the prior A -> B choice, with B already selected under A's grant.
+        input.quota_source = Some(reference(&context.config.pools[0]));
+        // The synthetic alternate has the same selector evidence as the known
+        // parent candidate. It still has to pass the real command launch binding.
+        let mut alternate = input
+            .priors
+            .models
+            .iter()
+            .find(|prior| prior.runtime == "codex" && prior.model == choice.candidate.model)
+            .cloned()
+            .context("initial parent prior")?;
+        alternate.runtime = "grok".into();
+        alternate.model = model.into();
+        alternate.source_id = "synthetic-weekly-fallback-fixture".into();
+        alternate.one_shot_environment_fallbacks.clear();
+        input.priors.models.push(alternate);
+        Ok(state)
     }
 
     fn advertised_with_grok(

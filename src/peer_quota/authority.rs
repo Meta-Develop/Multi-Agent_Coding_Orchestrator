@@ -266,6 +266,10 @@ impl PeerQuotaStore {
             // The admission replay checks freshness and clock without minting a
             // reservation. Never let a replay recreate a missing reservation.
             snapshot.ledger.admit(request, now)?;
+            #[cfg(all(test, unix))]
+            if let Some(hook) = CLAIM_HOOK_FOR_TEST.with(std::cell::RefCell::take) {
+                hook();
+            }
             snapshot.claimed.insert(request.reservation_id);
             Ok(())
         })
@@ -332,6 +336,19 @@ impl PeerQuotaStore {
                 .reconcile_account(account, ceiling, used, observed_at)
         })
     }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static CLAIM_HOOK_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_claim_hook_for_test(hook: impl FnOnce() + 'static) {
+    CLAIM_HOOK_FOR_TEST.with(|slot| {
+        assert!(slot.replace(Some(Box::new(hook))).is_none());
+    });
 }
 
 #[cfg(target_os = "linux")]

@@ -767,6 +767,16 @@ impl AssignmentBudgetPolicy {
         catalog: &RuntimeModelCatalog,
         request: SelectorReselectionRequest<'_>,
     ) -> Result<Vec<SupervisorSelectionEvent>> {
+        self.reselect_with_weekly_source(runtime, catalog, request, None)
+    }
+
+    pub(super) fn reselect_with_weekly_source(
+        &mut self,
+        runtime: SupervisorRuntime,
+        catalog: &RuntimeModelCatalog,
+        request: SelectorReselectionRequest<'_>,
+        weekly_continuation_source: Option<SupervisorRuntime>,
+    ) -> Result<Vec<SupervisorSelectionEvent>> {
         let SelectorReselectionRequest {
             roles,
             assignment_id,
@@ -792,6 +802,7 @@ impl AssignmentBudgetPolicy {
             budget_signal,
             environment_rejections,
             assignment_id,
+            weekly_continuation_source,
         )?;
         self.selector_overrides.extend(reselection.overrides);
         self.selector_runtime_overrides
@@ -882,6 +893,11 @@ impl AssignmentBudgetPolicy {
         runtime: SupervisorRuntime,
     ) {
         self.selector_runtime_overrides.insert(role, runtime);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn set_selector_state_for_test(&mut self, state: SupervisorAutomaticSelectionState) {
+        self.selector_state = Some(state);
     }
 }
 
@@ -4685,8 +4701,7 @@ fn prepare_supervisor_run(
                 admission_policy_input: &admission_policy_input,
                 quota: SupervisorQuotaSelectionInput {
                     context: quota_context.as_ref(),
-                    ledger: (quota_context.is_some() || budget_ledger.shared_account.is_some())
-                        .then_some(&budget_ledger),
+                    ledger: Some(&budget_ledger),
                 },
             },
         )?
@@ -8079,8 +8094,8 @@ fn persist_supervisor_predispatch_failure(
                 .find(|event| event.role == failure.role)
                 .and_then(|event| event.provenance.normalized_input.quota_source.as_ref())
                 .map_or_else(|| runtime_name(options.runtime), |source| source.runtime.as_str());
-            if let Some(observed) = budget_ledger.shared_account.as_ref().and_then(|shared| {
-                shared.weekly_exhaustion(runtime, crate::budget_ledger::unix_now().ok()?)
+            if let Some(observed) = crate::budget_ledger::unix_now().ok().and_then(|now| {
+                budget_ledger.shared_account.weekly_exhaustion(runtime, now)
             }) {
                 collected.findings.push(account_quota::weekly_finding(
                     observed, runtime, failure.role.as_str(),

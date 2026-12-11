@@ -1261,7 +1261,13 @@ mod tests {
             RunBudgetLimits::default()
         };
         #[cfg(target_os = "linux")]
-        let _weekly_routes = if case.starts_with("weekly-") {
+        let _weekly_routes = if case == "weekly-local-only" {
+            // Mirror supervise run with --shared-account-trust omitted.
+            Some((
+                tempfile::tempdir()?,
+                account_quota::bind_shared_account_routes(Vec::new())?,
+            ))
+        } else if case.starts_with("weekly-") {
             let (directory, store, alias) = account_quota::tests::fixture(100);
             let codex = account_quota::SharedAccountRoute {
                 runtime: "codex".into(),
@@ -1667,13 +1673,15 @@ mod tests {
                 PeerQuotaError::QuotaExhausted
             };
             let now = crate::budget_ledger::unix_now()?;
-            let shared = ledger.shared_account.as_ref().unwrap();
-            for runtime in ["codex", "fake"] {
-                assert_eq!(
-                    shared.weekly_admission_error(runtime, now),
-                    Some(expected_error)
-                );
-            }
+            let shared = &ledger.shared_account;
+            assert_eq!(
+                shared.weekly_admission_error("codex", now),
+                Some(expected_error)
+            );
+            assert_eq!(
+                shared.weekly_admission_error("fake", now),
+                (case != "weekly-local-only").then_some(expected_error)
+            );
             assert_eq!(shared.weekly_admission_error("grok", now), None);
             assert_eq!(outcome.findings.len(), usize::from(!stale));
             if !stale {
@@ -2122,6 +2130,13 @@ mod tests {
             execution_fixture(case)?;
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_worker_weekly_observation_blocks_same_route_without_shared_account_trust(
+    ) -> Result<()> {
+        execution_fixture("weekly-local-only")
     }
 
     #[test]

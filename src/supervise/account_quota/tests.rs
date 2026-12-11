@@ -290,7 +290,7 @@ fn two_runtime_routes_share_the_same_entitlement_and_cannot_refill_each_other() 
 fn unconfigured_dispatch_keeps_existing_local_admission() {
     let _guard = bind_shared_account_routes(Vec::new()).unwrap();
     let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
-    assert!(ledger.shared_account.is_none());
+    assert!(ledger.shared_account.routes.is_empty());
     let directory = tempfile::tempdir().unwrap();
     let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
         &plan(),
@@ -332,7 +332,7 @@ fn weekly_prelaunch_observation_blocks_an_alias_before_coordinator_reserve() {
     );
     assert!(matches!(result, Err(error)
         if error.downcast_ref::<PeerQuotaError>() == Some(&PeerQuotaError::QuotaExhausted)));
-    let dispatch = ledger.shared_account.as_ref().unwrap();
+    let dispatch = &ledger.shared_account;
     let observed = dispatch.weekly_exhaustion("codex", now).unwrap();
     let warning = weekly_finding(
         observed,
@@ -395,6 +395,75 @@ fn weekly_mid_execution_observation_blocks_a_pending_claim_and_keeps_reset_unkno
         .contains("reconcile a verified restart point"));
     dispatch.finish(2);
     dispatch.finish(1);
+}
+
+#[cfg(unix)]
+#[test]
+fn weekly_exhaustion_during_coordinator_claim_refuses_provider_release() {
+    use std::{sync::mpsc::sync_channel, time::Duration};
+
+    let (directory, store, source) = fixture(10);
+    let alias = SharedAccountRoute {
+        runtime: "codex".into(),
+        admission: source.admission.clone(),
+    };
+    let _guard = bind_shared_account_routes(vec![source, alias]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let (claim_entered, entered) = sync_channel(0);
+    let (resume_claim, resume) = sync_channel(0);
+    std::thread::scope(|scope| {
+        let ledger = &ledger;
+        let path = directory.path();
+        let dispatch = scope.spawn(move || {
+            let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+                &plan(),
+                &budget(),
+                ledger,
+                (AgentRole::Worker, SupervisorRuntime::Codex),
+                &command(path),
+            )
+            .unwrap() else {
+                panic!("dispatch must reserve before the notice");
+            };
+            crate::peer_quota::authority::set_claim_hook_for_test(move || {
+                claim_entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            let error = held
+                .mark_invoked_for_runtime(SupervisorRuntime::Codex)
+                .expect_err("a completed claim must still pass the provider release fence");
+            assert_eq!(
+                error.downcast_ref::<PeerQuotaError>(),
+                Some(&PeerQuotaError::QuotaExhausted)
+            );
+            assert_eq!(
+                held.state,
+                DispatchBudgetReservationState::Reserved(SupervisorRuntime::Codex)
+            );
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let now = crate::budget_ledger::unix_now().unwrap();
+        assert!(observe_weekly_exhaustion(
+            ledger,
+            AgentRole::Worker,
+            SupervisorRuntime::Fake,
+            Some(WeeklyAllowanceExhausted {
+                observed_at_secs: now,
+                reset_at_secs: None,
+            }),
+        )
+        .is_some());
+        resume_claim.send(()).unwrap();
+        dispatch.join().unwrap();
+    });
+    let report = ledger.report().unwrap();
+    assert_eq!(report.active_reservations, 0);
+    assert!(report.charges.is_empty());
+    assert_eq!(
+        store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+        Err(PeerQuotaError::QuotaExhausted),
+        "the durable claim remains charged to the shared allowance"
+    );
 }
 
 #[cfg(unix)]
@@ -559,8 +628,12 @@ fn stale_weekly_source_cannot_select_an_otherwise_eligible_paid_runtime() {
         dispatch.weekly_admission_error("codex", now),
         Some(PeerQuotaError::LedgerStale)
     );
-    // The paid runtime can be the previous choice during a selector replay.
-    dispatch.constrain_weekly_selection(&mut stale, "grok", now);
+    // The paid runtime can be the previous choice during ordinary replay.
+    let source = dispatch
+        .fenced_quota_source(&stale, now)
+        .unwrap_or("grok")
+        .to_owned();
+    dispatch.constrain_weekly_selection(&mut stale, &source, now);
     let decision = select(&stale).unwrap();
     assert!(decision.choice.is_none());
     assert!(!decision.quota.unwrap().source_exhausted);

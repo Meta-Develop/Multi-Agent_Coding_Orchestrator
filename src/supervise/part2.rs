@@ -254,11 +254,16 @@ impl DispatchBudgetReservation<'_> {
                 self.reservation.role.as_str()
             );
         }
-        if let Some(shared) = &self.ledger.shared_account {
-            shared
-                .claim(self.reservation.id.get(), runtime_name(launch_runtime))
-                .context("shared account dispatch claim refused before provider invocation")?;
-        }
+        let runtime = runtime_name(launch_runtime);
+        let shared = &self.ledger.shared_account;
+        shared
+            .claim(self.reservation.id.get(), runtime)
+            .context("shared account dispatch claim refused before provider invocation")?;
+        // The coordinator may have been blocked while a sibling observed exhaustion.
+        // A completed claim stays charged, but a refused launch never enters Invoked.
+        shared
+            .check_weekly_admission(runtime)
+            .context("weekly allowance fence closed before provider invocation")?;
         self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
         Ok(())
     }
@@ -589,9 +594,7 @@ impl DispatchBudgetReservation<'_> {
 
 impl Drop for DispatchBudgetReservation<'_> {
     fn drop(&mut self) {
-        if let Some(shared) = &self.ledger.shared_account {
-            shared.finish(self.reservation.id.get());
-        }
+        self.ledger.shared_account.finish(self.reservation.id.get());
         let result = match self.state {
             DispatchBudgetReservationState::Reserved(_) => {
                 self.ledger.release(self.reservation.id).map(|_| ())

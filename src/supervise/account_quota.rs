@@ -3,7 +3,7 @@
 //!
 //! Bind before entering supervise/autopilot. All runtimes using one entitlement
 //! must map to its SAME account ID and authority, irrespective of execution
-//! host/workspace. No binding leaves existing local admission unchanged.
+//! host/workspace. Unmapped runtimes fence only their own observed route.
 
 use super::{
     runtime_name, AgentRole, Finding, FindingSeverity, RunBudgetLedger, SupervisorRuntime,
@@ -88,17 +88,23 @@ fn validate_routes(routes: &[SharedAccountRoute]) -> Result<(), PeerQuotaError> 
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SharedAccountDispatch {
     routes: BTreeMap<String, CoordinatorAccountAdmission>,
     reservations: Arc<Mutex<DispatchReservations>>,
-    weekly_exhaustions: Arc<Mutex<BTreeMap<u64, WeeklyAllowanceExhausted>>>,
+    weekly_exhaustions: Arc<Mutex<BTreeMap<WeeklyAllowance, WeeklyAllowanceExhausted>>>,
 }
 
 type DispatchReservations = BTreeMap<u64, (String, Option<CoordinatorAccountReservation>)>;
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WeeklyAllowance {
+    SharedAccount(u64),
+    Runtime(String),
+}
+
 // Freshness bounds warnings and fallback authorization. A stale notice still
-// closes admission until the known reset, after which the coordinator must admit.
+// closes admission until the known reset. Configured routes still require coordinator admission.
 pub(crate) const WEEKLY_NOTICE_MAX_AGE_SECS: u64 = 300;
 pub(crate) const WEEKLY_WARNING_PREFIX: &str = "Weekly account allowance exhausted";
 
@@ -109,10 +115,7 @@ pub(super) fn weekly_launch_refusal(
 ) -> Option<Finding> {
     let now = crate::budget_ledger::unix_now().ok()?;
     let runtime = runtime_name(runtime);
-    let observed = ledger
-        .shared_account
-        .as_ref()?
-        .weekly_exhaustion(runtime, now)?;
+    let observed = ledger.shared_account.weekly_exhaustion(runtime, now)?;
     Some(weekly_finding(
         observed,
         runtime,
@@ -132,9 +135,9 @@ pub(super) fn observe_weekly_exhaustion(
     let observation = observation?;
     let now = crate::budget_ledger::unix_now().ok()?;
     let runtime = runtime_name(runtime);
-    if let Some(shared) = &ledger.shared_account {
-        shared.record_weekly_exhaustion(runtime, observation, now);
-    }
+    ledger
+        .shared_account
+        .record_weekly_exhaustion(runtime, observation, now);
     observation
         .is_current(now, WEEKLY_NOTICE_MAX_AGE_SECS)
         .then(|| {
@@ -218,6 +221,13 @@ pub(crate) fn capture() -> Result<Option<SharedAccountDispatch>, PeerQuotaError>
 }
 
 impl SharedAccountDispatch {
+    fn weekly_allowance(&self, runtime: &str) -> WeeklyAllowance {
+        match self.routes.get(runtime) {
+            Some(route) => WeeklyAllowance::SharedAccount(route.account_id()),
+            None => WeeklyAllowance::Runtime(runtime.to_owned()),
+        }
+    }
+
     pub(super) fn record_weekly_exhaustion(
         &self,
         runtime: &str,
@@ -232,15 +242,12 @@ impl SharedAccountDispatch {
         {
             return;
         }
-        let Some(route) = self.routes.get(runtime) else {
-            return;
-        };
         let mut observations = self
             .weekly_exhaustions
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let current = observations
-            .entry(route.account_id())
+            .entry(self.weekly_allowance(runtime))
             .or_insert(observation);
         if observation.observed_at_secs >= current.observed_at_secs {
             let previous_reset = current
@@ -263,11 +270,10 @@ impl SharedAccountDispatch {
     }
 
     fn last_weekly_exhaustion(&self, runtime: &str) -> Option<WeeklyAllowanceExhausted> {
-        let account = self.routes.get(runtime)?.account_id();
         self.weekly_exhaustions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(&account)
+            .get(&self.weekly_allowance(runtime))
             .copied()
     }
 
@@ -294,6 +300,18 @@ impl SharedAccountDispatch {
         )
     }
 
+    pub(super) fn fenced_quota_source<'a>(
+        &self,
+        input: &'a crate::selection::SelectionInput,
+        now_secs: u64,
+    ) -> Option<&'a str> {
+        input
+            .quota_source
+            .as_ref()
+            .map(|source| source.runtime.as_str())
+            .filter(|runtime| self.weekly_admission_error(runtime, now_secs).is_some())
+    }
+
     /// Require both the exact operator pool grant and a distinct coordinator
     /// account. The actual target still reserves and claims that account.
     pub(super) fn constrain_weekly_selection(
@@ -302,12 +320,6 @@ impl SharedAccountDispatch {
         source_runtime: &str,
         now_secs: u64,
     ) {
-        let source_runtime = input
-            .quota_source
-            .as_ref()
-            .map(|source| source.runtime.as_str())
-            .filter(|runtime| self.weekly_admission_error(runtime, now_secs).is_some())
-            .unwrap_or(source_runtime);
         self.constrain_weekly_pools(
             &mut input.pools,
             input.quota_source.as_ref(),
@@ -326,8 +338,12 @@ impl SharedAccountDispatch {
         use crate::optimizer::quota_pools::{ExhaustionBehavior, PoolKind};
 
         let source_error = self.weekly_admission_error(source_runtime, now_secs);
-        if source_error != Some(PeerQuotaError::QuotaExhausted) {
-            // Unknown source capacity cannot authorize any fallback.
+        let Some(source_account) = self
+            .routes
+            .get(source_runtime)
+            .filter(|_| source_error == Some(PeerQuotaError::QuotaExhausted))
+        else {
+            // Stale observations and unmapped allowances cannot authorize fallback.
             for pool in pools {
                 if source_error.is_some()
                     || self
@@ -337,9 +353,6 @@ impl SharedAccountDispatch {
                     pool.admission_open = false;
                 }
             }
-            return;
-        }
-        let Some(source_account) = self.routes.get(source_runtime) else {
             return;
         };
         let authorized = pools
@@ -390,14 +403,17 @@ impl SharedAccountDispatch {
         }
     }
 
+    pub(super) fn check_weekly_admission(&self, runtime: &str) -> Result<(), PeerQuotaError> {
+        let now = crate::budget_ledger::unix_now().map_err(|_| PeerQuotaError::ClockSkew)?;
+        self.weekly_admission_error(runtime, now)
+            .map_or(Ok(()), Err)
+    }
+
     pub(crate) fn reserve(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
+        self.check_weekly_admission(runtime)?;
         let Some(route) = self.routes.get(runtime) else {
             return Ok(());
         };
-        let now = crate::budget_ledger::unix_now().map_err(|_| PeerQuotaError::ClockSkew)?;
-        if let Some(error) = self.weekly_admission_error(runtime, now) {
-            return Err(error);
-        }
         let reservation = route.reserve()?;
         let mut reservations = self.lock()?;
         if reservations.contains_key(&id) {
@@ -408,11 +424,9 @@ impl SharedAccountDispatch {
     }
 
     pub(crate) fn claim(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
-        if self.routes.contains_key(runtime) {
-            let now = crate::budget_ledger::unix_now().map_err(|_| PeerQuotaError::ClockSkew)?;
-            if let Some(error) = self.weekly_admission_error(runtime, now) {
-                return Err(error);
-            }
+        self.check_weekly_admission(runtime)?;
+        if self.routes.is_empty() {
+            return Ok(());
         }
         let reservation = {
             let mut held = self.lock()?;
@@ -435,6 +449,9 @@ impl SharedAccountDispatch {
     /// successful, and interrupted work keeps its durable hold for the trusted
     /// account observer; token usage is not allowance usage.
     pub(crate) fn finish(&self, id: u64) {
+        if self.routes.is_empty() {
+            return;
+        }
         let reservation = self.lock().ok().and_then(|mut held| held.remove(&id));
         drop(reservation);
     }

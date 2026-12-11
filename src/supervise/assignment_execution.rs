@@ -2803,6 +2803,7 @@ pub(super) struct ParentContinuationLaunch<'evidence> {
     run_id: String,
     assignment: OrchestratorAssignment,
     source_attempt: usize,
+    source_runtime: SupervisorRuntime,
     attempt: usize,
     worktree: PathBuf,
     candidate_snapshot: PrimaryWorktreeSnapshot,
@@ -2943,6 +2944,11 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
             run_id: run_id.to_string(),
             assignment: preflight.assignment.clone(),
             source_attempt,
+            source_runtime: assignment_launch_runtime(
+                &preflight.assignment,
+                context.options,
+                &context.budget_policy,
+            ),
             attempt,
             worktree: preflight.worktree.path.clone(),
             candidate_snapshot: primary_worktree_snapshot(
@@ -3245,13 +3251,13 @@ fn prepare_child_attempt_with_purpose<'a>(
         }
     }
     let mut continuation_policy = None;
-    if let (Some(checkpoint), Some(shared)) = (continuation, budget_ledger.shared_account.as_ref())
-    {
-        let source = assignment_launch_runtime(assignment, options, budget_policy);
+    let shared = &budget_ledger.shared_account;
+    if let Some(checkpoint) = continuation {
+        let source = checkpoint.source_runtime;
         let now = crate::budget_ledger::unix_now()?;
         if let Some(observed) = shared.weekly_exhaustion(runtime_name(source), now) {
             let mut proposed = budget_policy.clone();
-            let selection = proposed.reselect(
+            let selection = proposed.reselect_with_weekly_source(
                 options.runtime,
                 runtime_model_catalog,
                 SelectorReselectionRequest {
@@ -3263,6 +3269,7 @@ fn prepare_child_attempt_with_purpose<'a>(
                     budget_signal: crate::selection::BudgetSignal::Continue,
                     environment_rejections: &[],
                 },
+                Some(source),
             );
             let target = assignment_launch_runtime(assignment, options, &proposed);
             if let Ok(events) = selection {
@@ -3305,14 +3312,25 @@ fn prepare_child_attempt_with_purpose<'a>(
     }
     let budget_policy = continuation_policy.as_ref().unwrap_or(budget_policy);
     let weekly_continuation_fallback = continuation_policy.is_some();
+    let fallback_launch_error = |error: anyhow::Error| {
+        if weekly_continuation_fallback {
+            error.context(WeeklyContinuationBlocked)
+        } else {
+            error
+        }
+    };
     let launch_runtime = assignment_launch_runtime(assignment, options, budget_policy);
     if let Some(finding) = weekly_launch_refusal(budget_ledger, assignment.role, launch_runtime) {
         outcome.findings.push(finding);
         outcome.assignment_failed = true;
+        if continuation.is_some() {
+            return Err(WeeklyContinuationBlocked.into());
+        }
         return Ok(AssignmentExecutionDisposition::Complete);
     }
     let launch_catalog =
-        runtime_model_catalog_for_launch(runtime_model_catalog, options.runtime, launch_runtime)?;
+        runtime_model_catalog_for_launch(runtime_model_catalog, options.runtime, launch_runtime)
+            .map_err(fallback_launch_error)?;
     let mut runtime_assignment = assignment.clone();
     runtime_assignment.runtime = Some(launch_runtime);
     let assignment = &runtime_assignment;
@@ -3637,7 +3655,8 @@ fn prepare_child_attempt_with_purpose<'a>(
         &launch_catalog,
         mechanical_duty,
         &purpose,
-    )?;
+    )
+    .map_err(fallback_launch_error)?;
     command = bound_launch.command;
     let direct_report_schema_path = match continuation_schema.as_deref() {
         Some(path) => path.to_path_buf(),
@@ -3647,7 +3666,8 @@ fn prepare_child_attempt_with_purpose<'a>(
             worker_schema_path,
         )?,
     };
-    command = bind_runtime_output_schema(command, launch_runtime, &direct_report_schema_path)?;
+    command = bind_runtime_output_schema(command, launch_runtime, &direct_report_schema_path)
+        .map_err(fallback_launch_error)?;
     let mut read_only_schemas = if managed_parent {
         vec![direct_report_schema_path.as_path()]
     } else {
@@ -3715,7 +3735,8 @@ fn prepare_child_attempt_with_purpose<'a>(
         launch_runtime,
         &worktree.path,
         evidence_only_reaudit.is_none(),
-    )?;
+    )
+    .map_err(fallback_launch_error)?;
 
     let primary_before = primary_worktree_snapshot(repo, *execution_runtime)?;
     if let Some(error) = primary_before.inspection_problem() {
@@ -3816,7 +3837,11 @@ fn prepare_child_attempt_with_purpose<'a>(
             with_supervisor_artifacts(artifacts, |writer, _| {
                 discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
             })?;
-            if weekly_continuation_fallback {
+            if weekly_continuation_fallback
+                || (continuation.is_some()
+                    && error.downcast_ref::<crate::peer_quota::PeerQuotaError>()
+                        == Some(&crate::peer_quota::PeerQuotaError::LedgerStale))
+            {
                 return Err(error.context(WeeklyContinuationBlocked));
             }
             if refused_by_weekly_allowance(&error) {
@@ -3825,6 +3850,9 @@ fn prepare_child_attempt_with_purpose<'a>(
                 {
                     outcome.findings.push(finding);
                     outcome.assignment_failed = true;
+                    if continuation.is_some() {
+                        return Err(error.context(WeeklyContinuationBlocked));
+                    }
                     return Ok(AssignmentExecutionDisposition::Complete);
                 }
             }
@@ -3852,11 +3880,7 @@ fn prepare_child_attempt_with_purpose<'a>(
             return Ok(AssignmentExecutionDisposition::Complete);
         }
     };
-    if let Some(shared) = budget_ledger
-        .shared_account
-        .as_ref()
-        .filter(|_| continuation_policy.is_none())
-    {
+    if continuation_policy.is_none() {
         if let Some(event) = budget_policy
             .selector_decisions
             .iter()

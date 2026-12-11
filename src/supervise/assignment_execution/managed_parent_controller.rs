@@ -108,6 +108,7 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
         .requests()
         .map(|(_, worker_id)| worker_id.to_string())
         .collect::<Vec<_>>();
+    let source_runtime = parent.prepared.launch_runtime;
     require_exact_authored_workers(preflight, &requested)?;
     if bound.selects_isolated_route(context, preflight, source_attempt, &turn)? {
         // Persist the quiescent initial turn before any Worker can run or
@@ -120,6 +121,7 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
             preflight,
             journal_parent_id,
             source_attempt,
+            source_runtime,
             bound,
             &turn,
             budget_policy,
@@ -138,6 +140,7 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
         preflight,
         journal_parent_id,
         source_attempt,
+        source_runtime,
         bound,
         &turn,
         budget_policy,
@@ -209,6 +212,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
     preflight: &AssignmentExecutionPreflight<'_>,
     journal_parent_id: &str,
     source_attempt: usize,
+    source_runtime: super::SupervisorRuntime,
     bound: BoundParentTurnYield<'inbox, 'parent>,
     turn: &WorkerInboxTurn<'_>,
     budget_policy: &AssignmentBudgetPolicy,
@@ -231,6 +235,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
             context,
             preflight,
             source_attempt,
+            source_runtime,
             turn,
             &completed,
         )?;
@@ -322,6 +327,7 @@ fn collect_isolated_parent_cycle<'budget>(
     preflight: &AssignmentExecutionPreflight<'_>,
     journal_parent_id: &str,
     source_attempt: usize,
+    source_runtime: super::SupervisorRuntime,
     bound: BoundParentTurnYield<'_, '_>,
     turn: &WorkerInboxTurn<'_>,
     budget_policy: &AssignmentBudgetPolicy,
@@ -352,6 +358,7 @@ fn collect_isolated_parent_cycle<'budget>(
             context,
             preflight,
             source_attempt,
+            source_runtime,
             turn,
             completed,
         )?;
@@ -359,6 +366,10 @@ fn collect_isolated_parent_cycle<'budget>(
         if bound_source != source_attempt {
             bail!("isolated continuation left its source parent turn");
         }
+        #[cfg(all(test, target_os = "linux"))]
+        super::managed_parent_controller_tests::observe_weekly_preparation_fixture(
+            context.budget_ledger,
+        )?;
         let mut prepared = match super::prepare_child_attempt_with_purpose(
             context,
             outcome,

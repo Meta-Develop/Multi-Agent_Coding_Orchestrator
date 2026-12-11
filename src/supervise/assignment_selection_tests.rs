@@ -143,6 +143,7 @@ fn same_role_assignment_shapes_enforce_cheap_lane_ceilings() -> Result<()> {
                     budget_signal,
                     &[],
                     Some(&assignment.id),
+                    None,
                 )?;
                 let decision = &selected.decisions[0].1;
                 assert_eq!(

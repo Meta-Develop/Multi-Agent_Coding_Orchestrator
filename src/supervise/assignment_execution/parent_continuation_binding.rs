@@ -34,6 +34,7 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
         context: &AssignmentExecutionContext<'_, '_>,
         preflight: &AssignmentExecutionPreflight<'_>,
         source_attempt: usize,
+        source_runtime: SupervisorRuntime,
         current: &WorkerInboxTurn<'_>,
         completed: &'evidence bound_parent_turn::BoundIsolatedWorkers<'_, '_>,
     ) -> Result<Self> {
@@ -80,6 +81,7 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
             run_id: context.options.run_id.as_str().to_string(),
             assignment: preflight.assignment.clone(),
             source_attempt,
+            source_runtime,
             attempt,
             worktree: preflight.worktree.path.clone(),
             candidate_snapshot: completed.parent_candidate().clone(),
@@ -100,6 +102,7 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
         context: &AssignmentExecutionContext<'_, '_>,
         preflight: &AssignmentExecutionPreflight<'_>,
         source_attempt: usize,
+        source_runtime: SupervisorRuntime,
         current: &WorkerInboxTurn<'_>,
         completed: &'evidence BoundNestedWorkerEvidence<'_, '_>,
     ) -> Result<Self> {
@@ -206,6 +209,7 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
             run_id: run_id.to_string(),
             assignment: preflight.assignment.clone(),
             source_attempt,
+            source_runtime,
             attempt,
             worktree: preflight.worktree.path.clone(),
             candidate_snapshot: primary_worktree_snapshot(

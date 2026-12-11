@@ -636,7 +636,7 @@ pub(super) type Result<T> = std::result::Result<T, BudgetError>;
 
 #[derive(Debug, Clone)]
 pub(super) struct RunBudgetLedger {
-    pub(crate) shared_account: Option<crate::supervise::account_quota::SharedAccountDispatch>,
+    pub(crate) shared_account: crate::supervise::account_quota::SharedAccountDispatch,
     pub(super) operator_pricing: Option<crate::supervise::operator_pricing::RunPricing>,
     limits: RunBudgetLimits,
     max_duration_seconds: Option<u64>,
@@ -1180,7 +1180,8 @@ impl RunBudgetLedger {
             });
         let mut ledger = Self {
             shared_account: crate::supervise::account_quota::capture()
-                .map_err(BudgetError::SharedAccountUnavailable)?,
+                .map_err(BudgetError::SharedAccountUnavailable)?
+                .unwrap_or_default(),
             operator_pricing: None,
             limits,
             max_duration_seconds,

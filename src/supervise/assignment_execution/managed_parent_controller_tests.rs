@@ -7,6 +7,9 @@ use std::net::TcpStream;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WeeklyContinuationFixture {
+    Chained,
+    StalePreparation,
+    LaunchBinding,
     TransportRefused,
     AdmissionRefused,
     Returned,
@@ -17,6 +20,9 @@ enum WeeklyContinuationFixture {
 impl WeeklyContinuationFixture {
     fn for_case(case: &str) -> Option<Self> {
         match case {
+            "managed-cycle-isolated-weekly-chained" => Some(Self::Chained),
+            "managed-cycle-isolated-weekly-stale-preparation" => Some(Self::StalePreparation),
+            "managed-cycle-isolated-weekly-launch-binding" => Some(Self::LaunchBinding),
             "managed-cycle-isolated-weekly-transport" => Some(Self::TransportRefused),
             "managed-cycle-isolated-weekly-admission" => Some(Self::AdmissionRefused),
             "managed-cycle-isolated-weekly-returned" => Some(Self::Returned),
@@ -25,6 +31,43 @@ impl WeeklyContinuationFixture {
             _ => None,
         }
     }
+}
+
+pub(super) fn observe_weekly_preparation_fixture(ledger: &RunBudgetLedger) -> Result<()> {
+    use crate::account_admission::WeeklyAllowanceExhausted;
+
+    let fixture = WEEKLY_CONTINUATION_FIXTURE.get();
+    if !matches!(
+        fixture,
+        Some(
+            WeeklyContinuationFixture::Chained
+                | WeeklyContinuationFixture::StalePreparation
+                | WeeklyContinuationFixture::LaunchBinding
+        )
+    ) {
+        return Ok(());
+    }
+    let now = crate::budget_ledger::unix_now()?;
+    let observed = WeeklyAllowanceExhausted {
+        observed_at_secs: if fixture == Some(WeeklyContinuationFixture::StalePreparation) {
+            now - account_quota::WEEKLY_NOTICE_MAX_AGE_SECS - 1
+        } else {
+            now
+        },
+        reset_at_secs: Some(now + 3_600),
+    };
+    if fixture != Some(WeeklyContinuationFixture::StalePreparation) {
+        ledger
+            .shared_account
+            .record_weekly_exhaustion("cursor", observed, now);
+    }
+    let _finding = account_quota::observe_weekly_exhaustion(
+        ledger,
+        AgentRole::ChildOrchestrator,
+        SupervisorRuntime::Codex,
+        Some(observed),
+    );
+    Ok(())
 }
 
 thread_local! {
@@ -605,6 +648,80 @@ fn assert_weekly_continuation_checkpoint(
         "{error:#}"
     );
     let (parent_calls, error_fragment) = match fixture {
+        WeeklyContinuationFixture::Chained => {
+            assert!(
+                outcome.selection_decisions.is_empty(),
+                "C was authorized using A's policy"
+            );
+            let replay = |source| {
+                context.budget_policy.clone().reselect_with_weekly_source(
+                    context.options.runtime,
+                    context.runtime_model_catalog,
+                    SelectorReselectionRequest {
+                        roles: &[AgentRole::ChildOrchestrator],
+                        assignment_id: Some(&preflight.assignment.id),
+                        attempt: 2,
+                        primary_cause: SupervisorSelectionEventCause::Retry,
+                        retry_count: 0,
+                        budget_signal: crate::selection::BudgetSignal::Continue,
+                        environment_rejections: &[],
+                    },
+                    Some(source),
+                )
+            };
+            assert!(
+                replay(SupervisorRuntime::Codex).is_err(),
+                "B forbids fallback"
+            );
+            let events = replay(SupervisorRuntime::Cursor)?;
+            let decision = &events[0].provenance;
+            assert_eq!(
+                decision
+                    .choice
+                    .as_ref()
+                    .context("A authorizes C")?
+                    .candidate
+                    .runtime,
+                "grok"
+            );
+            let mut input = decision.normalized_input.clone();
+            context
+                .budget_ledger
+                .shared_account
+                .constrain_weekly_selection(&mut input, "codex", crate::budget_ledger::unix_now()?);
+            assert!(input.pools.iter().all(|pool| !pool.admission_open));
+            (1, "weekly allowance exhaustion stopped")
+        }
+        WeeklyContinuationFixture::StalePreparation => {
+            assert_eq!(
+                error.downcast_ref::<crate::peer_quota::PeerQuotaError>(),
+                Some(&crate::peer_quota::PeerQuotaError::LedgerStale)
+            );
+            (1, "account usage snapshot stale")
+        }
+        WeeklyContinuationFixture::LaunchBinding => {
+            let decision = &outcome.selection_decisions[0].provenance;
+            assert_eq!(
+                decision
+                    .choice
+                    .as_ref()
+                    .context("B authorizes C")?
+                    .candidate
+                    .runtime,
+                "grok"
+            );
+            assert_eq!(
+                decision
+                    .normalized_input
+                    .quota_source
+                    .as_ref()
+                    .context("fallback allowance")?
+                    .runtime
+                    .as_str(),
+                "codex"
+            );
+            (1, "Grok executable")
+        }
         WeeklyContinuationFixture::TransportRefused => (1, "no verified managed control transport"),
         WeeklyContinuationFixture::AdmissionRefused => (
             1,
@@ -666,6 +783,17 @@ fn assert_weekly_continuation_checkpoint(
         );
     }
     Ok(())
+}
+
+#[test]
+fn managed_cycle_chained_weekly_fallback_uses_the_interrupted_allowance() -> Result<()> {
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-chained")
+}
+
+#[test]
+fn managed_cycle_weekly_preparation_refusals_keep_verified_worker_candidate() -> Result<()> {
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-stale-preparation")?;
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-launch-binding")
 }
 
 #[test]
