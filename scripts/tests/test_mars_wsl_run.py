@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import posixpath
 import subprocess
 from types import SimpleNamespace
 import unittest
@@ -18,6 +19,7 @@ SPEC.loader.exec_module(RUN)
 
 FLAT_COMMANDS = ('run', 'plan', 'status', 'collect', 'resume', 'feedback', 're-audit', 'artifacts')
 GUEST_MARS = '/opt/mars tools/bin/mars'
+DEFAULT_GUEST_MARS = '/usr/local/bin/mars'
 MODERN_HELP = ('Usage: mars [OPTIONS] <COMMAND>\n\nCommands:\n'
                + ''.join(f'  {name:<10}  Command description\n' for name in FLAT_COMMANDS)
                + '\nOptions:\n  -h, --help  Print help\n')
@@ -259,7 +261,7 @@ class LauncherTests(unittest.TestCase):
                      '--machine-global-runtime-root-id', 'runtime']
         self.process_mock.side_effect = [
             SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
-            SimpleNamespace(returncode=0, stdout=GUEST_MARS + '\n'),
+            SimpleNamespace(returncode=0, stdout=DEFAULT_GUEST_MARS + '\n'),
             SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
             SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
             SimpleNamespace(returncode=0, stdout=MODERN_HELP),
@@ -274,15 +276,16 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(calls[0].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
             '--exec', '/usr/bin/wslpath', '-a', '-u', r'C:\example'])
         self.assertEqual(calls[1].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
-            '--cd', '/', '--exec', '/bin/sh', '-c', RUN.GUEST_MARS_LOOKUP])
+            '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', RUN.GUEST_MARS_LOOKUP,
+            '/mnt/q/custom repo'])
         self.assertEqual(calls[2].args[0], ['mars.exe', '--version'])
         self.assertEqual(calls[3].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
-            '--exec', GUEST_MARS, '--version'])
+            '--exec', DEFAULT_GUEST_MARS, '--version'])
         self.assertEqual(calls[4].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
-            '--exec', GUEST_MARS, '--help'])
+            '--exec', DEFAULT_GUEST_MARS, '--help'])
         self.assertEqual(calls[5].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
             '--cd', '/mnt/q/custom repo', '--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT,
-            'mars-wsl-run', '/mnt/q/custom repo', GUEST_MARS, '--state-dir', state] + arguments)
+            'mars-wsl-run', '/mnt/q/custom repo', DEFAULT_GUEST_MARS, '--state-dir', state] + arguments)
         for call in calls:
             self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
             self.assertEqual(call.kwargs['creationflags'], 0x08000000)
@@ -557,12 +560,12 @@ class LauncherTests(unittest.TestCase):
 
     def test_hidden_supervise_does_not_require_advertisement(self):
         arguments = ['supervise', 'run', 'plan.json', '--runtime', 'fake']
-        runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=GUEST_MARS + '\n'),
+        runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=DEFAULT_GUEST_MARS + '\n'),
                                    SimpleNamespace(returncode=0)])
         self.assertEqual(self.cli(arguments=arguments, run=runner, resolve_default=True)[0], 0)
-        self.parity.assert_called_once_with('ExampleLinux', 'mars.exe', GUEST_MARS, runner)
+        self.parity.assert_called_once_with('ExampleLinux', 'mars.exe', DEFAULT_GUEST_MARS, runner)
         self.assertEqual(runner.call_count, 2)
-        self.assertEqual(runner.call_args.args[0][11:], [GUEST_MARS] + arguments)
+        self.assertEqual(runner.call_args.args[0][11:], [DEFAULT_GUEST_MARS] + arguments)
 
     def test_failed_guest_help_probe_refuses_launch(self):
         runner = Mock(return_value=SimpleNamespace(returncode=1, stdout=MODERN_HELP))
@@ -580,6 +583,66 @@ class LauncherTests(unittest.TestCase):
                                           resolve_default=True)[0], 1)
                 runner.assert_called_once()
                 self.parity.assert_not_called()
+
+    def test_default_guest_lookup_skips_path_and_physical_checkout_targets(self):
+        home = '/home/operator'
+        checkout = home + '/.local'
+        checkout_mars = checkout + '/bin/mars'
+        outside_mars = '/srv/other/bin/mars'
+        targets = {'/mnt/c/checkout alias': checkout, DEFAULT_GUEST_MARS: checkout_mars,
+                   '/usr/bin/mars': outside_mars}
+        trusted = Mock(side_effect=lambda path, owners: path in {
+            checkout_mars, outside_mars, '/bin/mars'})
+        guest = {'__name__': 'guest_lookup'}
+        exec(RUN.GUEST_MARS_LOOKUP, guest)
+        paths = Mock(wraps=posixpath)
+        paths.realpath.side_effect = lambda path: targets.get(path, path)
+        paths.isdir.return_value = True
+        guest.update(os=SimpleNamespace(path=paths, environ={
+            'PATH': checkout + '/bin:/srv/other/bin', 'HOME': '/srv/other'}),
+            glob=Mock(return_value=[]), trusted_file=trusted)
+
+        self.assertEqual(guest['find_mars']('/mnt/c/checkout alias', home, 1000), '/bin/mars')
+        checked = [probe.args[0] for probe in trusted.call_args_list]
+        self.assertNotIn(checkout_mars, checked)
+        self.assertNotIn(outside_mars, checked)
+        trusted.assert_called_with('/bin/mars', {0})
+
+        trusted.side_effect = lambda path, owners: path in {checkout_mars, outside_mars}
+
+        def run_lookup(argv, **kwargs):
+            selected = guest['find_mars'](argv[-1], home, 1000)
+            return SimpleNamespace(returncode=0 if selected else 1, stdout=selected or '')
+
+        runner = Mock(side_effect=run_lookup)
+        code, _, errors = self.cli(repo='/mnt/c/checkout alias', run=runner,
+                                   arguments=['run', 'plan.json'], resolve_default=True)
+        self.assertEqual(code, 1)
+        self.assertIn('No trusted default WSL MARS', errors[-1]['error'])
+        runner.assert_called_once()
+        self.parity.assert_not_called()
+
+    def test_default_guest_lookup_keeps_standard_user_and_nix_installs(self):
+        home = '/home/operator'
+        store_mars = '/nix/store/' + 'a' * 32 + '-mars-0.3.0/bin/mars'
+        guest = {'__name__': 'guest_lookup'}
+        exec(RUN.GUEST_MARS_LOOKUP, guest)
+        paths = Mock(wraps=posixpath)
+        paths.isdir.return_value = True
+        guest.update(os=SimpleNamespace(path=paths), glob=Mock(return_value=[]))
+        for candidate, physical in (
+                (home + '/.local/bin/mars', home + '/.local/bin/mars'),
+                (home + '/.cargo/bin/mars', home + '/.cargo/bin/mars'),
+                (home + '/.nix-profile/bin/mars', store_mars),
+                (home + '/.local/state/nix/profiles/profile/bin/mars', store_mars),
+                ('/nix/var/nix/profiles/default/bin/mars', store_mars),
+                (store_mars, store_mars)):
+            with self.subTest(candidate=candidate):
+                paths.realpath.side_effect = lambda path: physical if path == candidate else path
+                guest['glob'].return_value = [store_mars] if candidate == store_mars else []
+                guest['trusted_file'] = Mock(side_effect=lambda path, owners: path == physical)
+                self.assertEqual(guest['find_mars']('/srv/checkout', home, 1000), physical)
+                guest['trusted_file'].assert_called_with(physical, {0, 1000})
 
     def test_bad_forwarded_repo_or_controls_refused_before_translation(self):
         for arguments in ([], ['doctor', '--repo', '/elsewhere'],
@@ -609,7 +672,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_default_probe_sequence_and_actual_distro_translation(self):
         runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
-                                   SimpleNamespace(returncode=0, stdout=GUEST_MARS + '\n'),
+                                   SimpleNamespace(returncode=0, stdout=DEFAULT_GUEST_MARS + '\n'),
                                    SimpleNamespace(returncode=0,
                                                    stdout=version_output('mars').replace('\n', '\r\n') + '\r\n'),
                                    SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
@@ -622,10 +685,11 @@ class LauncherTests(unittest.TestCase):
                                            '--exec', '/usr/bin/wslpath', '-a', '-u',
                                            r'C:\projects\example'])
         self.assertEqual(calls[1].args[0][4], '/')
+        self.assertEqual(calls[1].args[0][-1], '/mnt/q/custom repo')
         self.assertEqual(calls[2].args[0], ['mars.exe', '--version'])
         self.assertEqual(calls[3].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
-                                           '--exec', GUEST_MARS, '--version'])
-        self.assertEqual(calls[4].args[0][4:7], ['/mnt/q/custom repo', '--exec', GUEST_MARS])
+                                           '--exec', DEFAULT_GUEST_MARS, '--version'])
+        self.assertEqual(calls[4].args[0][4:7], ['/mnt/q/custom repo', '--exec', DEFAULT_GUEST_MARS])
 
     def test_probe_does_not_hide_extra_version_line_endings(self):
         runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=version_output() + '\n\n'),

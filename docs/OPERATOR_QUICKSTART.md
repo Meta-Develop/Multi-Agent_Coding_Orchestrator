@@ -115,18 +115,23 @@ python scripts/mars-wsl-run.py @route --plan -- doctor --repo . --json
 python scripts/mars-wsl-run.py @route --execute -- doctor --repo . --json
 ```
 
-Plans print the exact argument array as JSON without starting WSL or probing
-versions. A Windows path uses an explicitly **unverified** standard drive mapping
-in the plan; execution translates it again with the selected distro's `wslpath`.
-Use an absolute Linux `--repo` for custom mounts. Execution compares native
-`mars.exe --version` with guest `mars --version`. Both must emit exactly four
+Plans print a provisional argument array as JSON without starting WSL or probing
+versions. The plan uses an **unverified** standard drive mapping for Windows
+paths. Execution translates them with the selected distro's `wslpath`. Use an
+absolute Linux `--repo` for custom mounts. Without `--wsl-mars`, the plan shows
+`mars` as a placeholder. Execution searches standard Linux and Nix install
+locations independently of the guest's PATH. It checks ownership and permissions
+and rejects resolved paths inside the checkout. Version checks, command checks,
+and launch all use the selected executable.
+Both native and guest MARS version probes must emit exactly four
 lines: `<bin> <semver>`, `package_version=<semver>` matching the header,
 `source_revision=<40 lowercase hex digits>`, and `source_state=clean`.
-One-line output and missing, malformed, dirty, or unknown build identities are refused. Use
-`--windows-mars 'C:\Tools\MARS\mars.exe'` and `--wsl-mars /usr/local/bin/mars`
-before `--` when either binary is outside its context's PATH. Mismatches fail
-closed; `--allow-version-mismatch` is restricted to read-only `doctor` options,
-standalone `--version`, or standalone `--help`. It only overrides differences
+One-line output and missing, malformed, dirty, or unknown build identities are refused.
+Use `--windows-mars 'C:\Tools\MARS\mars.exe'` before `--` for a native binary
+outside the Windows PATH, or `--wsl-mars /opt/mars/bin/mars` for an explicit
+guest binary. Mismatches fail closed. `--allow-version-mismatch` is restricted
+to read-only `doctor` options, standalone `--version`, or standalone `--help`.
+It only overrides differences
 between valid clean structured identities, emits a warning, and still refuses
 missing, malformed, or unclean identities and missing/failed version probes.
 

@@ -116,26 +116,80 @@ def probe_parity(distro, windows_mars, wsl_mars, run):
                                wsl_mars, '--version']))
 
 
-GUEST_MARS_LOOKUP = '''set -f
-IFS=:
-for directory in $PATH; do
-    case "$directory" in
-        /*) path="$directory/mars" ;;
-        *) continue ;;
-    esac
-    if [ -f "$path" ] && [ -x "$path" ]; then
-        exec /usr/bin/readlink -f -- "$path"
-    fi
-done
-exit 1
+GUEST_MARS_LOOKUP = r'''
+from glob import glob
+import os
+import re
+import stat
+import sys
+
+
+def trusted_file(path, owners):
+    try:
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o6022
+                or info.st_uid not in owners or not os.access(path, os.X_OK)):
+            return False
+        while path != '/':
+            path = os.path.dirname(path)
+            info = os.lstat(path)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners:
+                return False
+            # Multi-user Nix may use a root-owned sticky store directory.
+            sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+            if info.st_mode & 0o022 and not sticky:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def find_mars(repo, home, uid):
+    repo = os.path.realpath(repo)
+    if not os.path.isdir(repo):
+        return None
+    home = os.path.realpath(home)
+    user_installs = [os.path.join(home, suffix) for suffix in ('.local/bin/mars', '.cargo/bin/mars')]
+    system_installs = ['/usr/local/bin/mars', '/usr/bin/mars', '/bin/mars']
+    profiles = [os.path.join(home, suffix) for suffix in (
+        '.nix-profile/bin/mars', '.local/state/nix/profiles/profile/bin/mars')]
+    default_profile = '/nix/var/nix/profiles/default/bin/mars'
+    store = sorted(glob('/nix/store/*-mars-*/bin/mars'), reverse=True)
+    for candidate in user_installs + profiles + system_installs + [default_profile] + store:
+        physical = os.path.realpath(candidate)
+        if os.path.commonpath((repo, physical)) == repo:
+            continue
+        if physical in system_installs:
+            owners = {0}
+        elif (physical in user_installs or re.fullmatch(
+                r'/nix/store/[0-9a-z]{32}-mars-[A-Za-z0-9+._?=-]+/bin/mars', physical)):
+            owners = {0, uid}
+        else:
+            continue
+        if trusted_file(physical, owners):
+            return physical
+    return None
+
+
+if __name__ == '__main__':
+    import pwd
+
+    uid = os.getuid()
+    selected = find_mars(sys.argv[1], pwd.getpwuid(uid).pw_dir, uid)
+    if selected is None:
+        sys.exit(1)
+    print(selected)
 '''
 
 
-def resolve_guest_mars(distro, run):
-    # Ignore relative PATH entries and resolve independently of the checkout.
-    output = probe_output(run, ['wsl.exe', '--distribution', distro, '--cd', '/',
-                                '--exec', '/bin/sh', '-c', GUEST_MARS_LOOKUP])
-    return executable(re.sub(r'\r?\n\Z', '', output))
+def resolve_guest_mars(distro, repo, run):
+    # Isolated Python ignores guest PYTHONPATH and resolves paths without running MARS.
+    result = run(['wsl.exe', '--distribution', distro, '--cd', '/', '--exec',
+                  '/usr/bin/python3', '-I', '-c', GUEST_MARS_LOOKUP, repo],
+                 capture=True, timeout=10)
+    require(result.returncode == 0 and isinstance(result.stdout, str),
+            'No trusted default WSL MARS found; install MARS or pass --wsl-mars')
+    return executable(re.sub(r'\r?\n\Z', '', result.stdout))
 
 
 def check_guest_command(distro, wsl_mars, name, run):
@@ -334,7 +388,7 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
                              sort_keys=True), file=stdout)
             return 0
         if args.wsl_mars is None:
-            wsl_mars = resolve_guest_mars(args.distro, run)
+            wsl_mars = resolve_guest_mars(args.distro, path, run)
         native, guest = parity_probe(args.distro, windows_mars, wsl_mars, run)
         native_identity, guest_identity = version_identity(native), version_identity(guest)
         matches = native_identity == guest_identity
