@@ -6,13 +6,15 @@ control/review with a `grok-4.7` Worker. Every role requests `xhigh` and
 `fail_closed`. Each cell starts from the same isolated source commit and task,
 with the same held-out ledger checks and three default review information
 scopes (full transcript, output only, diff only). Sessions are fresh; there is
-one Worker/provider in flight, no retries or gate corrections, a 1,200-second
-child timeout, a 3,600-second cell deadline, and a 160,000-token hard ledger
-limit including review overhead. Reservations are positive. The default is
-one repetition: three cells, at most 480,000 ledger tokens. A larger repetition
-count requires a separately approved manifest; budget exhaustion is a retained
-failure, with no automatic larger rerun. This fixture does not cover a separate
-design/review task stratum or qualify production/default selection.
+one Worker/provider in flight, zero retries or gate corrections, a 1,200-second
+child timeout, and a 3,600-second deadline per cell. Each cell admits up to
+eight dispatches, including held-out commands, and has a 160,000-token hard
+ledger limit including review overhead. The plan reserves 4,000 tokens per
+Child Orchestrator, Worker, Researcher and Auditor dispatch. One repetition
+allows three cells, up to 24 admissions, 10,800 seconds of cell time and
+480,000 ledger tokens in total. Budget exhaustion remains a recorded failure.
+A larger repetition count requires a separately approved manifest. This
+fixture covers the ordinary-task stratum.
 
 The substantive task repairs the committed ledger fixture's admission,
 monotonic observation and idempotent settlement behavior while preserving its
@@ -20,14 +22,18 @@ tests. The caller plan is
 [`model-mix-pilot-plan.json`](../../examples/supervise/model-mix-pilot-plan.json);
 the comparison declaration is
 [`model-mix-pilot-manifest.json`](../../examples/supervise/model-mix-pilot-manifest.json).
-The manifest's `worker_runtime` is an intervention on the single direct Worker,
-never a change to the parent runtime or a nested-worker grant. Omission preserves
-legacy model-only observation. Runtime-bound arms must explicitly declare
-model, effort and fail-closed selection for all six roles. Partial bindings,
-differing role sets, Fake,
-nested assignments and runtime bindings missing from the executable allowlist
-are rejected. All effective plans are checked before any artifact reservation
-or paid cell. Only role models and the explicit Worker runtime can differ.
+The manifest's `worker_runtime` sets the runtime of the single direct Worker.
+When every arm omits `worker_runtime`, the effective caller plan supplies the
+assignment runtime, with the parent runtime as the default. An inherited
+runtime that differs from the parent triggers the same paid pricing preflight
+and later-cell evidence requirements as an explicit override. Legacy
+single-provider observations with no override keep their existing admission path.
+Explicitly bound arms must declare model, effort and fail-closed selection for
+all six roles. The evaluator rejects partial bindings, differing role sets,
+Fake, nested assignments and runtime bindings missing from the executable
+allowlist for explicitly bound arms. It checks effective plans before artifact
+reservation or paid dispatch. Only role models and the explicit Worker runtime
+can differ between arms.
 
 With the accepted executable and this checkout, validate offline:
 
@@ -43,32 +49,49 @@ hash also binds the resolved source commit/tree and frozen runtime executable
 allowlist. Per-cell evidence retains the manifest/profile digest, original and
 effective plan, requested runtime/model/effort for every declared role and
 explicitly unknown provider observations when unavailable, plus typed
-`model_basis`/`effort_basis` provenance for every role. The owner policy dated
-2026-11-02 accepts exact launch-bound requested effort without a served-effort
-claim. Codex client settings use requested provenance; native provider response
-fields, when available, use provider_reported provenance. Grok and Claude still
-require matching served models. Cursor records requested model and effort.
-Missing expected models, reported contradictions, incomplete custody/usage and
-unknown retries continue to withhold later cells. Gemini remains model-only
-until an explicit thinking setting is supported and bound by its launch.
+`model_basis` and `effort_basis` provenance. The evaluator compares the
+authenticated launch receipts for the Worker, Auditor and any other role with
+witnessed identity or attributable usage. Roles that performed no provider work
+retain unknown identity. The deterministic supervisor has separate process-observed
+zero provider usage. The owner policy dated 2026-11-02 accepts exact launch-bound
+requested effort. The evaluator reads the requested effort only when its basis is
+`requested` and leaves the provider-observed effort unset. Codex client settings
+use the requested basis. Native provider response fields use `provider_reported`
+when available. Grok workers require matching served models.
 Selection priors must use public per-effort benchmark scores with source URL
 and benchmark/snapshot date; no xhigh-to-low substitution is permitted.
 
-Prepare live inputs under the [shared prerequisites](README.md). Copy the caller
-plan outside the evaluated repository. Complete the existing
+**Live pilot blocked.** The evaluator checks that the frozen operator contract
+is current and lists the exact runtime, model and configured pricing plan for
+the Worker and Auditor in every arm. The held-out supervisor report leaves
+Grok settlement cost unknown even when authenticated token usage is complete.
+The caller plan also cannot establish which account the supervisor will bind
+for a future cell. The evaluator refuses the comparison before reservation or
+dispatch, including the all-Sol baseline, when an arm lacks a matching scope
+or attributable pricing cannot be established.
+
+Before a live run can be approved, the evaluator needs evidence tying each
+paid launch to its actual account and applicable plan, and an attributable cost
+record for authenticated usage on that runtime. Prepare inputs under the
+[shared prerequisites](README.md). Verify the exact Linux managed writable lanes
+for the frozen executables, including standard Grok 4.6 and 4.7 at `xhigh` over
+`headless_streaming_json`, and verify account and capacity admission under the
+applicable provider contract. Copy the caller plan
+outside the evaluated repository. Complete the existing
 [`operator-pricing.template.json`](../../examples/supervise/operator-pricing.template.json)
-mechanism in that operator-owned plan's top-level pricing fields: exact account/model/plan
-scopes for both runtimes, contract id/revision/effective/expiry/source and a
-normalized price-map digest. The fixture contains no price or price contract.
-The applicable contract is an operator input; do not substitute public API
-list prices or serialized zero cost. Keep provider-reported USD, contract cost
+mechanism in that operator-owned plan. Supply `pricing_plan_id`, exact account,
+model and plan scopes for both runtimes, contract ID, revision, effective and
+expiry dates, source and the normalized price-map digest. Use contract rates
+applicable to the actual bound account and plan. Keep provider-reported USD, contract cost
 equivalents and Build allowance consumption distinct. Quota conversion and
-unavailable reasoning counts stay unknown; reasoning included in output must
-not be charged twice. Preserve the completed pricing contract unchanged across
+unavailable reasoning counts stay unknown. Count reasoning included in output
+toward output once. Preserve the completed pricing contract unchanged across
 arms. Freeze dated admissible priors/capability evidence for Sol, standard 4.6
 and standard 4.7 at xhigh in the source repository, and use its exact commit.
 
-After those gates and explicit paid-run approval, the exact live command is:
+The live command below is for use once attributable pricing evidence and the
+applicable contract are in place, the other gates pass, and the paid run is
+explicitly approved.
 
 ```bash
 env MARS_GROK_BIN="$grok" MARS_GROK_INTERACTION_PROTOCOL=headless_streaming_json \
@@ -88,13 +111,13 @@ executable identity separately from this source snapshot. No live call is
 authorized by offline validation. Runtime admission, selected account/capacity,
 confinement and served identity are separate gates.
 
-A failed or unmeasured cell withholds all later paid cells; withheld cells are
-retained as explicit failures so the report cannot claim a complete comparison.
-Unknown per-role identity currently triggers this stop even if execution
-succeeds. Do not launch the remaining arms separately to circumvent it.
-Preserve usage, failures/rework, churn, wall time, held-out results, all review
-lenses, pricing provenance and independent acceptance per cell. Compare complete
-accepted-task cost including review and failure overhead. The existing summary
-and Pareto remain observations only. `production_eligible`,
+A cell must retain authenticated launch identity, complete process-observed
+role usage, complete attributable charges under the operator contract,
+candidate churn, a captured native result, passed held-out validation and
+independent parent acceptance before the next cell may dispatch. Failed cells
+and withheld cells remain in the output. Preserve usage, failures and rework,
+churn, wall time, held-out results, all review lenses and pricing provenance.
+Compare cost per accepted task including review and failure overhead. The
+summary and Pareto describe the pilot. `production_eligible`,
 `eligible_for_production_economics` and `eligible_to_justify_named_default` stay
 false, including when every external measurement eventually becomes available.

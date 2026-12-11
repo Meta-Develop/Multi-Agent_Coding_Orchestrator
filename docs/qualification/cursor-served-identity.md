@@ -38,10 +38,13 @@ Missing selection, selection disagreement, any reported contradiction, and all
 existing handshake, usage, assigned-write, offline-check, containment, journal,
 independent acceptance and publication gates still refuse.
 
-A substantive Linux managed Worker qualification with authentic command/result
-journal, complete usage, confined edits, independent acceptance, negative cases
-and quiescent cleanup remains open in #693. No live qualification or promotion
-is established by this source policy.
+The production parent refuses `createSharedServices` before a provider RPC can
+be admitted. The bridge accepts only the test policy with network and auth
+disabled. A live route requires a source-bound constructor for the selected
+account with authenticated parent admission and no vendor-factory fallback.
+Once that gate is implemented, #693 still requires a substantive Linux managed
+Worker run with authentic command/result journal, complete usage, confined
+edits, independent acceptance, negative cases and quiescent cleanup.
 
 Deterministic coverage is in `managed_bridge.test.cjs`, the
 `runtime_adapter::cursor_managed_parent::tests` module, and

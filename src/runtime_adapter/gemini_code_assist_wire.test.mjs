@@ -107,6 +107,9 @@ test("malformed or trailing SSE and lost final frame preserve prior usage but fa
     await assert.rejects(collect(await h.call("stream")), /stream_failed/);
     assert.equal(h.unit.snapshot().attempts[0].usageLowerBound, 17);
     assert.equal(h.unit.snapshot().attempts[0].terminal, "stream_error");
+    const terminal = h.events.find((event) => event.kind === "terminal");
+    assert.equal(terminal.frames, 1, tail);
+    assert.equal(terminal.usageLowerBound, 17, tail);
     assert.equal(h.unit.snapshot().stopped, true);
     await assert.rejects(h.call("unary"), /cancelled/);
     assert.equal(h.sends(), 1);
@@ -131,6 +134,7 @@ test("duplicate JSON keys, invalid UTF-8, empty bodies and unary trailing bytes 
     await assert.rejects(h.call("unary"));
     assert.equal(h.unit.snapshot().attempts[0].usageLowerBound, null);
     assert.equal(h.unit.snapshot().attempts[0].terminal, "transport_error");
+    assert.equal(h.events.find((event) => event.kind === "terminal").frames, 0);
   }
 });
 
@@ -429,6 +433,10 @@ test("response, frame and attempt bounds fail closed without later sends", async
     const h = harness(async () => ({ status: 200, data: body(sse(envelope()), sse(envelope(23))) }), {}, limits);
     await assert.rejects(collect(await h.call("stream")));
     assert.equal(h.unit.snapshot().stopped, true);
+    const terminal = h.events.find((event) => event.kind === "terminal");
+    const lastObservation = h.events.findLast((event) => event.kind === "observation");
+    assert.equal(terminal.frames, lastObservation?.frames ?? 0);
+    if (limits.maxResponseBytes) assert.ok(terminal.wireBytes <= limits.maxResponseBytes);
   }
   const h = harness(async () => ({ status: 200, data: body(JSON.stringify(envelope())) }), {}, { maxAttempts: 1 });
   await h.call("unary");

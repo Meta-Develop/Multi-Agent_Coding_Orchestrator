@@ -238,13 +238,20 @@ export function createCodeAssistWireUnit({ parent, limits = {} }) {
     return envelope;
   }
   async function capture(attempt, text) {
-    if (++attempt.frames > bounds.maxFrames) throw fault("frame_limit");
+    if (attempt.frames >= bounds.maxFrames) throw fault("frame_limit");
     const envelope = readEnvelope(attempt, text);
+    // The terminal record must agree with the last validated observation.
+    attempt.frames += 1;
     await acknowledge(parent.record, {
       kind: "observation", ...observation(attempt), envelopeSha256: hash(text),
     });
     active(attempt.call);
     return envelope;
+  }
+  function countResponseBytes(attempt, bytes) {
+    const total = attempt.bytes + bytes;
+    if (total > bounds.maxResponseBytes) throw fault("response_limit");
+    attempt.bytes = total;
   }
   async function* decode(attempt, body) {
     if (!body || typeof body[Symbol.asyncIterator] !== "function") throw fault("body_shape");
@@ -265,8 +272,7 @@ export function createCodeAssistWireUnit({ parent, limits = {} }) {
     for await (const chunk of readable) {
       active(attempt.call);
       if (!(chunk instanceof Uint8Array)) throw fault("body_chunk_shape");
-      attempt.bytes += chunk.byteLength;
-      if (attempt.bytes > bounds.maxResponseBytes) throw fault("response_limit");
+      countResponseBytes(attempt, chunk.byteLength);
       buffer += decoder.decode(chunk, { stream: true });
       if (attempt.call.mode === "unary") continue;
       let newline;
@@ -405,8 +411,7 @@ export function createCodeAssistWireUnit({ parent, limits = {} }) {
       const step = await untilAbort(iterator.next(), attempt.call.controller.signal);
       if (step.done) break;
       if (!(step.value instanceof Uint8Array)) throw fault("json_body_shape");
-      attempt.bytes += step.value.byteLength;
-      if (attempt.bytes > bounds.maxResponseBytes) throw fault("response_limit");
+      countResponseBytes(attempt, step.value.byteLength);
       chunks.push(step.value);
     }
     const data = parseEnvelope(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));

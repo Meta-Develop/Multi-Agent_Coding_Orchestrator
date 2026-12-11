@@ -5850,19 +5850,20 @@ fn bounded_repository_status_paths_bound_for_checkout(
     ))
 }
 
-pub(crate) fn bounded_repository_status_paths_bound_with_process_wait_trusted(
+pub(crate) fn bounded_repository_map_status_paths_bound_with_process_wait(
     binding: &RepositoryBindingGuard,
     max_entries: usize,
     max_output_bytes: usize,
     timeout: Duration,
+    supervisor: bool,
 ) -> Result<(BoundedStatusPathRecords, Duration, Duration)> {
     binding.verify()?;
-    let records = bounded_worktree_records_trusted(
-        binding.worktree(),
-        max_entries,
-        max_output_bytes,
-        timeout,
-    )?;
+    let path = binding.worktree();
+    let records = if supervisor && bounded_status_external_context(path)?.is_some() {
+        bounded_worktree_records(path, max_entries, max_output_bytes, timeout, None)?
+    } else {
+        bounded_worktree_records_trusted(path, max_entries, max_output_bytes, timeout)?
+    };
     binding.verify()?;
     Ok((
         parse_porcelain_v1_z(&records.status, max_entries)?,
@@ -5906,12 +5907,12 @@ pub(crate) fn bounded_repository_visible_paths_bound_with_process_wait(
     timeout: Duration,
 ) -> Result<(Vec<PathBuf>, Duration, Duration)> {
     binding.verify()?;
-    let records = bounded_worktree_records_trusted(
-        binding.worktree(),
-        max_entries,
-        max_output_bytes,
-        timeout,
-    )?;
+    let path = binding.worktree();
+    let records = if bounded_status_external_context(path)?.is_some() {
+        bounded_worktree_records(path, max_entries, max_output_bytes, timeout, None)?
+    } else {
+        bounded_worktree_records_trusted(path, max_entries, max_output_bytes, timeout)?
+    };
     binding.verify()?;
     Ok((
         parse_nul_paths(&records.visible, max_entries)?,

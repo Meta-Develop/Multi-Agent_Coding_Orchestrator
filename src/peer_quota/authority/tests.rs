@@ -222,6 +222,99 @@ fn refresh_never_rewinds_usage_or_drops_claimed_work() {
 
 #[cfg(unix)]
 #[test]
+fn observed_overrun_is_latched_even_if_exact_receipt_cannot_be_represented() {
+    let (_directory, store) = fixture(100, 1, 1000);
+    let request = store.reserve(1, 11, 10, 1000).unwrap();
+    store.claim(request, 1000).unwrap();
+    let usage = PeerUsageSettlement {
+        account_id: 1,
+        host_id: 11,
+        reservation_id: request.reservation_id,
+        actual_units: u64::MAX,
+    };
+    assert_eq!(
+        store.settle_observed(usage, 1001),
+        Err(PeerQuotaError::ArithmeticOverflow)
+    );
+    let saved = snapshot(&store);
+    assert_eq!(
+        saved.observations.get(&request.reservation_id),
+        Some(&usage)
+    );
+    assert_eq!(
+        saved.ledger.account(1).unwrap().reserved_units().unwrap(),
+        10
+    );
+    assert_eq!(
+        store.record_observed_usage(
+            PeerUsageSettlement {
+                actual_units: 0,
+                ..usage
+            },
+            1002
+        ),
+        Err(PeerQuotaError::SettlementConflict)
+    );
+    assert_eq!(
+        store.reserve(1, 12, 1, 1002),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refresh_keeps_the_overrun_latch_when_the_account_still_has_margin() {
+    let (_directory, store) = fixture(100, 0, 1000);
+    let request = store.reserve(1, 11, 10, 1000).unwrap();
+    store.claim(request, 1000).unwrap();
+    let receipt = store
+        .settle_observed(
+            PeerUsageSettlement {
+                account_id: 1,
+                host_id: 11,
+                reservation_id: request.reservation_id,
+                actual_units: 11,
+            },
+            1001,
+        )
+        .unwrap();
+    store.reconcile_account(1, 100, 11, 1062).unwrap();
+    assert_eq!(store.reconcile_claim(request, 1062).unwrap(), Some(receipt));
+    assert_eq!(
+        store.reserve(1, 12, 1, 1062),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn authority_applies_verified_zero_after_claim_without_refreshing_admission() {
+    let (_directory, store) = fixture(10, 0, 1000);
+    let request = store.reserve(1, 11, 10, 1000).unwrap();
+    store.claim(request, 1000).unwrap();
+    let usage = PeerUsageSettlement {
+        account_id: 1,
+        host_id: 11,
+        reservation_id: request.reservation_id,
+        actual_units: 0,
+    };
+    assert_eq!(store.reconcile_claim(request, 1061).unwrap(), None);
+    assert_eq!(
+        store.cancel_unclaimed(request, 1061),
+        Err(PeerQuotaError::AlreadyClaimed)
+    );
+    store.record_observed_usage(usage, 1061).unwrap();
+    let receipt = store.reconcile_claim(request, 1061).unwrap().unwrap();
+    assert_eq!(receipt.settlement, usage);
+    assert_eq!(receipt.remaining_reserved_units, 0);
+    assert_eq!(
+        store.reserve(1, 12, 1, 1061),
+        Err(PeerQuotaError::LedgerStale)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn absent_corrupt_wrong_authority_and_nonprivate_state_never_bootstrap() {
     use std::os::unix::fs::PermissionsExt;
     let (directory, store) = fixture(100, 0, 1000);

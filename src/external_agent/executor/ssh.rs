@@ -47,6 +47,14 @@ pub trait SshTransport: Send + Sync {
             "transport does not support safe prelaunch stage cleanup".into(),
         ))
     }
+    fn discard_confirmed_stage(
+        &self,
+        _request: ConfirmedStageDiscardRequest,
+    ) -> TransportCall<DiscardStageReceipt> {
+        TransportCall::NotStarted(TransportNotStarted::new(
+            "transport does not support identity-bound stage cleanup".into(),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -363,22 +371,20 @@ impl<T: SshTransport> AgentExecutor for SshExecutor<T> {
                 })));
             }
         };
-        let receipt =
-            match validate_collection_envelope(&request.identity, &policy_digest, &key, receipt) {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    return Ok(Effect::Uncertain(Box::new(UncertainEffect {
-                        operation: Operation::Collect,
-                        key: key.clone(),
-                        reconciliation: ReconciliationTarget::Collection(CollectionLookup {
-                            identity: request.identity,
-                            policy_digest,
-                            collection_key: key,
-                        }),
-                        detail: error.to_string(),
-                    })));
-                }
-            };
+        if let Err(error) =
+            validate_collection_envelope(&request.identity, &policy_digest, &key, &receipt)
+        {
+            return Ok(Effect::Uncertain(Box::new(UncertainEffect {
+                operation: Operation::Collect,
+                key: key.clone(),
+                reconciliation: ReconciliationTarget::Collection(CollectionLookup {
+                    identity: request.identity,
+                    policy_digest,
+                    collection_key: key,
+                }),
+                detail: error.to_string(),
+            })));
+        }
         Ok(Effect::Confirmed(restore_collection_receipt(
             &request.identity,
             receipt,
@@ -778,14 +784,12 @@ pub(super) fn restore_collection_receipt(
     identity: &ExecutionIdentity,
     receipt: CollectionReceipt,
 ) -> ExecutorResult<CollectedResult> {
-    validate_execution_collection_authority(identity)?;
+    validate_receipt_for_identity(identity, &receipt)?;
     let authority = identity.collection_authority();
-    let receipt = validate_collection_envelope(
-        identity,
-        authority.policy_digest(),
-        authority.collection_key(),
-        receipt,
-    )?;
+    if receipt.rejection.is_some() {
+        validate_empty_rejection(&receipt)?;
+        return Err(ExecutorError::TerminalCollectionRejected(Box::new(receipt)));
+    }
     let manifest_digest = receipt.manifest_digest.clone();
     let validated = validate_collection_contents(authority.policy(), receipt).map_err(|error| {
         ExecutorError::CollectionRejected {
@@ -807,6 +811,54 @@ pub(super) fn restore_collection_receipt(
     })
 }
 
+pub(super) fn validate_terminal_collection_rejection(
+    identity: &ExecutionIdentity,
+    receipt: &CollectionReceipt,
+) -> ExecutorResult<()> {
+    validate_receipt_for_identity(identity, receipt)?;
+    validate_empty_rejection(receipt)
+}
+
+pub(super) fn validate_receipt_for_identity(
+    identity: &ExecutionIdentity,
+    receipt: &CollectionReceipt,
+) -> ExecutorResult<()> {
+    validate_execution_collection_authority(identity)?;
+    let authority = identity.collection_authority();
+    validate_collection_envelope(
+        identity,
+        authority.policy_digest(),
+        authority.collection_key(),
+        receipt,
+    )
+}
+
+fn validate_empty_rejection(receipt: &CollectionReceipt) -> ExecutorResult<()> {
+    if receipt.rejection.is_none()
+        || !receipt.changed_paths.is_empty()
+        || !receipt.outputs.is_empty()
+    {
+        return Err(ExecutorError::MalformedReceipt {
+            operation: Operation::Collect,
+            reason: "terminal rejection requires a reason and an empty payload".into(),
+        });
+    }
+    validate_blob("rejected patch", &receipt.patch, 0)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn collection_is_outside_scope(
+    identity: &ExecutionIdentity,
+    receipt: CollectionReceipt,
+) -> ExecutorResult<bool> {
+    validate_receipt_for_identity(identity, &receipt)?;
+    match validate_collection_contents(identity.collection_authority().policy(), receipt) {
+        Ok(_) => Ok(false),
+        Err(ExecutorError::ChangedPathOutsideScope(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 struct ValidatedCollection {
     patch: Vec<u8>,
     patch_digest: Digest,
@@ -818,8 +870,8 @@ fn validate_collection_envelope(
     expected_identity: &ExecutionIdentity,
     policy_digest: &Digest,
     expected_key: &IdempotencyKey,
-    receipt: CollectionReceipt,
-) -> ExecutorResult<CollectionReceipt> {
+    receipt: &CollectionReceipt,
+) -> ExecutorResult<()> {
     require_protocol(Operation::Collect, receipt.protocol_version)?;
     require_equal(
         Operation::Collect,
@@ -839,22 +891,14 @@ fn validate_collection_envelope(
         policy_digest,
         "output policy digest does not match the request",
     )?;
-    let expected_manifest_digest = CollectionReceipt::canonical_manifest_digest(
-        receipt.protocol_version,
-        &receipt.key,
-        &receipt.identity,
-        &receipt.policy_digest,
-        &receipt.patch,
-        &receipt.changed_paths,
-        &receipt.outputs,
-    );
+    let expected_manifest_digest = receipt.expected_manifest_digest();
     require_equal(
         Operation::Collect,
         &receipt.manifest_digest,
         &expected_manifest_digest,
         "collection manifest digest does not bind the complete receipt",
     )?;
-    Ok(receipt)
+    Ok(())
 }
 
 fn validate_collection_contents(
@@ -870,15 +914,7 @@ fn validate_collection_contents(
     }
     let mut changed_paths = Vec::with_capacity(receipt.changed_paths.len());
     for raw_path in receipt.changed_paths {
-        let path = LogicalPath::new(raw_path)?;
-        if !policy
-            .assignment_scopes
-            .iter()
-            .any(|scope| path.is_within(scope))
-        {
-            return Err(ExecutorError::ChangedPathOutsideScope(path.to_string()));
-        }
-        changed_paths.push(path);
+        changed_paths.push(LogicalPath::new(raw_path)?);
     }
     require_sorted_unique("changed path", &changed_paths)?;
     let patch_paths = parse_patch_paths(&receipt.patch.bytes)?;
@@ -933,6 +969,14 @@ fn validate_collection_contents(
         });
     }
     require_sorted_unique("collected output path", &output_paths)?;
+    if let Some(path) = changed_paths.iter().find(|path| {
+        !policy
+            .assignment_scopes
+            .iter()
+            .any(|scope| path.is_within(scope))
+    }) {
+        return Err(ExecutorError::ChangedPathOutsideScope(path.to_string()));
+    }
     Ok(ValidatedCollection {
         patch: receipt.patch.bytes,
         patch_digest: receipt.patch.digest,

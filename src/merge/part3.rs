@@ -482,6 +482,9 @@ fn run_isolated_git_process_os_with_profile_and_timeout(
     timeout: Duration,
     deadline_knobs: Option<(&str, &str)>,
 ) -> Result<GitCommandOutput> {
+    #[cfg(target_os = "macos")]
+    crate::process_runner::require_macos_containment(label, "git")?;
+
     run_required_local_git_direct(
         label,
         resolve_trusted_executable("git")?,
@@ -495,6 +498,28 @@ fn run_isolated_git_process_os_with_profile_and_timeout(
         profile,
         deadline_knobs,
     )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_isolated_git_refuses_before_executable_or_environment_setup() {
+    let temp = tempfile::tempdir().expect("private fixture");
+    let absent_worktree = temp.path().join("absent-worktree");
+    let error = run_isolated_git_process_os_with_profile_and_timeout(
+        &absent_worktree,
+        vec![OsString::from("--version")],
+        StdinMode::Null,
+        "Darwin isolated Git fixture",
+        StrictOfflineWorkspaceProfile::read_write(&absent_worktree),
+        Duration::from_secs(5),
+        None,
+    )
+    .err()
+    .expect("isolated Git must refuse before preparing the command environment");
+    assert!(error
+        .to_string()
+        .contains(crate::process_runner::MACOS_REQUIRED_CONTAINMENT_REFUSAL));
+    assert!(!absent_worktree.exists());
 }
 
 fn isolated_git_workspace_profile(

@@ -52,6 +52,8 @@ pub enum PeerQuotaError {
     AuthorityMismatch,
     #[error("reservation was already claimed; recover its dispatch instead of launching it again")]
     AlreadyClaimed,
+    #[error("final usage requires a durable dispatch claim")]
+    ReservationNotClaimed,
     #[error("shared quota storage is unsupported on this platform")]
     UnsupportedPlatform,
 }
@@ -289,17 +291,30 @@ impl SharedQuotaLedger {
         if state.settlements.contains_key(&request.reservation_id) {
             return Err(PeerQuotaError::AlreadySettled);
         }
-        if let Some(existing) = state.reservations.get(&request.reservation_id) {
-            return if *existing == request {
-                Ok(*existing)
-            } else {
-                Err(PeerQuotaError::ReservationConflict)
-            };
-        }
-        let total = state
+        let committed = state
             .used_units
             .checked_add(state.reserved_units()?)
-            .and_then(|total| total.checked_add(request.reserved_units))
+            .ok_or(PeerQuotaError::ArithmeticOverflow)?;
+        // An overrun disproves the configured dispatch bound for this account.
+        // Keep the latch for the window, including across snapshot refreshes.
+        if state
+            .settlements
+            .values()
+            .any(|receipt| receipt.settlement.actual_units > receipt.reserved_units)
+        {
+            return Err(PeerQuotaError::QuotaExhausted);
+        }
+        if let Some(existing) = state.reservations.get(&request.reservation_id) {
+            if *existing != request {
+                return Err(PeerQuotaError::ReservationConflict);
+            }
+            if committed > state.quota_limit {
+                return Err(PeerQuotaError::QuotaExhausted);
+            }
+            return Ok(*existing);
+        }
+        let total = committed
+            .checked_add(request.reserved_units)
             .ok_or(PeerQuotaError::ArithmeticOverflow)?;
         if total > state.quota_limit {
             return Err(PeerQuotaError::QuotaExhausted);

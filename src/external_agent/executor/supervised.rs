@@ -307,13 +307,31 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
         let State::Collected(result) = &self.state else {
             return Err(invalid("cleanup requires a collected attempt"));
         };
+        self.cleanup_execution(result.identity())
+    }
+
+    pub(crate) fn cleanup_rejected_collection(
+        &self,
+        receipt: &CollectionReceipt,
+    ) -> ExecutorResult<Effect<CleanupReceipt>> {
+        let State::Terminal(identity) = &self.state else {
+            return Err(invalid("rejection cleanup requires a terminal attempt"));
+        };
+        super::ssh::validate_terminal_collection_rejection(identity, receipt)?;
+        self.cleanup_execution(identity)
+    }
+
+    fn cleanup_execution(
+        &self,
+        identity: &ExecutionIdentity,
+    ) -> ExecutorResult<Effect<CleanupReceipt>> {
         revalidate_trust(
             &self.owner.trust,
             trust_deadline(self.owner.trust.limits().execution_timeout_millis),
         )?;
         self.owner
             .executor
-            .cleanup(CleanupRequest::new(result.identity().clone()))
+            .cleanup(CleanupRequest::new(identity.clone()))
     }
 
     pub(crate) fn cleanup_cancelled_stage(&self) -> ExecutorResult<Effect<DiscardStageReceipt>> {
@@ -324,33 +342,63 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
             &self.owner.trust,
             trust_deadline(self.owner.trust.limits().execution_timeout_millis),
         )?;
-        match self
+        let call = self
             .owner
             .executor
             .transport()
             .discard_stage(StageTransportRequest {
                 target: self.owner.executor.target().clone(),
                 stage: self.request.clone(),
-            }) {
-            TransportCall::Response(receipt) => {
-                if receipt.protocol_version != EXECUTOR_PROTOCOL_VERSION
-                    || receipt.stage_key != *self.request.key()
-                    || receipt.identity != *self.request.identity()
-                    || !receipt.workspace_removed
-                {
-                    return Err(invalid(
-                        "stage cleanup receipt differs from cancelled request",
-                    ));
-                }
-                Ok(Effect::Confirmed(receipt))
-            }
-            TransportCall::NotStarted(error) => Err(error.into()),
-            TransportCall::LostResponse { .. } => Err(invalid(
-                "cancelled stage cleanup uncertain; reconcile identical attempt",
-            )),
-        }
+            });
+        validate_stage_discard(self.request.key(), self.request.identity(), call)
+            .map(Effect::Confirmed)
     }
+}
 
+impl<T: SshTransport> SupervisedSshExecutor<T> {
+    pub(crate) fn discard_confirmed_stage(
+        &self,
+        checkpoint: &SupervisedCheckpoint,
+    ) -> ExecutorResult<DiscardStageReceipt> {
+        let request = checkpoint.confirmed_stage_discard(self.executor.target())?;
+        revalidate_trust(
+            &self.trust,
+            trust_deadline(self.trust.limits().execution_timeout_millis),
+        )?;
+        let call = self
+            .executor
+            .transport()
+            .discard_confirmed_stage(request.clone());
+        validate_stage_discard(&request.stage_key, &request.assignment, call)
+    }
+}
+
+fn validate_stage_discard(
+    key: &IdempotencyKey,
+    identity: &AssignmentIdentity,
+    call: TransportCall<DiscardStageReceipt>,
+) -> ExecutorResult<DiscardStageReceipt> {
+    match call {
+        TransportCall::Response(receipt) => {
+            if receipt.protocol_version != EXECUTOR_PROTOCOL_VERSION
+                || &receipt.stage_key != key
+                || &receipt.identity != identity
+                || !receipt.workspace_removed
+            {
+                return Err(invalid(
+                    "stage cleanup receipt differs from cancelled request",
+                ));
+            }
+            Ok(receipt)
+        }
+        TransportCall::NotStarted(error) => Err(error.into()),
+        TransportCall::LostResponse { .. } => Err(invalid(
+            "cancelled stage cleanup uncertain; reconcile identical attempt",
+        )),
+    }
+}
+
+impl<'a, T: SshTransport> SupervisedSshAttempt<'a, T> {
     pub fn binding(&self) -> &SupervisedAttemptId {
         &self.binding
     }
@@ -380,15 +428,17 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
     /// inherited cancellation is observed between bounded transport operations.
     /// Transport implementations must also bound their own connection/read time.
     pub fn advance(&mut self) -> ExecutorResult<SupervisedEvent> {
-        self.advance_with_deadline(|| false)
+        self.advance_with_deadline(|| false, || Ok(()))
     }
 
     /// Coordinator deadline, checked again after the potentially blocking
-    /// preflight and before a new stage/launch effect. Submitted custody still
-    /// follows its existing status/cancellation/collection reconciliation.
+    /// preflight and after final admission. Admission runs only for Staged,
+    /// after the coordinator has persisted the write-ahead launch checkpoint.
+    /// Submitted custody follows status/cancellation/collection reconciliation.
     pub(crate) fn advance_with_deadline(
         &mut self,
-        deadline_expired: impl FnOnce() -> bool,
+        mut deadline_expired: impl FnMut() -> bool,
+        before_launch: impl FnOnce() -> anyhow::Result<()>,
     ) -> ExecutorResult<SupervisedEvent> {
         self.observe_prelaunch_cancellation();
         if matches!(self.state, State::CancelledBeforeLaunch) {
@@ -433,6 +483,20 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
                 )))
             }
             State::Staged(staged) => {
+                if let Err(refusal) = before_launch() {
+                    self.cancellation.cancel();
+                    return Err(TransportNotStarted::new(format!("{refusal:#}")).into());
+                }
+                let expired = deadline_expired();
+                if expired || self.cancellation.is_cancelled() {
+                    self.cancellation.cancel();
+                    let reason = if expired {
+                        "SSH assignment deadline expired during final launch admission"
+                    } else {
+                        "SSH assignment cancelled during final launch admission"
+                    };
+                    return Err(TransportNotStarted::new(reason.into()).into());
+                }
                 // Retain the exact submitted identity before crossing the effect.
                 // After a possible effect, subsequent advances query instead of relaunching.
                 let submitted = SubmittedLaunchIdentity::for_launch(staged);

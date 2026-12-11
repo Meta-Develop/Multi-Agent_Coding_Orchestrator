@@ -128,14 +128,15 @@ missing, malformed, or unclean identities and missing/failed version probes.
 
 Complete the [runtime session and control-state setup](#runtime-session-and-control-state)
 below, including the persistent Linux state mount, established machine-global
-config, account/catalog and trusted executable checks. Then set `$goal` and
-`$config` to the prepared **absolute Linux** goal/config paths and launch:
+config, account/catalog and trusted executable checks. Set `$goal`, `$config`,
+`$state` and `$worktrees` to the prepared absolute Linux paths:
 
 ```powershell
-$launch = @('supervise', 'run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--json')
-python scripts/mars-wsl-run.py @route --plan -- @launch
-python scripts/mars-wsl-run.py @route --execute -- @launch
-python scripts/mars-wsl-run.py @route --execute -- supervise collect windows-wsl-example-1 --repo . --json
+$external = $route + @('--state-dir', $state)
+$launch = @('supervise', 'run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--worktree-root', $worktrees, '--json')
+python scripts/mars-wsl-run.py @external --plan -- @launch
+python scripts/mars-wsl-run.py @external --execute -- @launch
+python scripts/mars-wsl-run.py @external --execute -- supervise collect windows-wsl-example-1 --repo . --json
 ```
 
 The helper starts no visible console and closes child stdin. `supervise run`
@@ -145,13 +146,13 @@ Arguments after `--` retain their boundaries and use Linux paths, relative to
 the declared repository when applicable. A forwarded `--repo` must be `.` or
 that same Linux repository. Retain run/collect reports and complete the live
 acceptance checks below before declaring this Windows-to-WSL2 route qualified.
+Pass goals to the wrapper through `supervise run --from-goal` to enter this scope.
 
 A `/mnt/<drive>` repository emits a structured **DrvFs/9p Git overhead** warning.
 Follow the Option A layout in the [storage policy](#stateless-wsl2-storage-policy--5-gib):
-canonical repos/worktrees on Windows NVMe, persistent control state on a separate
-Linux filesystem. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
-adds disposable ext4 storage for Cargo targets only; it does not move source or
-Git metadata into the distro root or scratch disk. Review the performance warning
+canonical repositories and retained payloads on Windows NVMe, with private
+Linux control and managed worktree roots. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
+adds a separate disposable ext4 VHD for Cargo targets. Review the performance warning
 alongside `mars doctor` storage/permission results before a writable run.
 
 ### macOS host status
@@ -188,9 +189,11 @@ That exception still counts toward the root budget, needs the retention policy
 below, and must pass the same Linux filesystem/UID/mode checks; it is not a
 license for repository copies, build trees, or bulk logs. Prefer separately
 mounted persistent state so its growth cannot consume the OS budget.
-Keep canonical repositories, managed worktrees, bulk
-temporary files/logs, and payload artifacts on Windows NVMe through
-`/mnt/<drive>`. Place ordinary Cargo targets there too. Monitor both root usage
+Keep canonical repositories, bulk temporary files/logs, and retained payload
+artifacts on Windows NVMe through `/mnt/<drive>`. Writable supervision uses
+private Linux child checkouts. Put those checkouts on a separate Linux mount to
+keep them outside the distro root budget. Place ordinary Cargo targets on Windows
+NVMe for the Option A measurement. Monitor both root usage
 and the host VHD's allocated size: deleting guest files does not automatically
 shrink a previously grown host VHD. `mars doctor` only reports the guest used-byte
 budget; it never compacts, discards, or repairs storage.
@@ -244,7 +247,8 @@ For `supervise run`, pair it with `--machine-global-runtime-root-id <id>`.
 The same flags apply after the `mars-wsl-run.py` separator. With no explicit
 config, plan uses `MARS_MACHINE_GLOBAL_CONFIG` or the standard XDG config when
 present. The plan carries no host path. With no placement setting, new
-children go under `.mars/worktrees/<sanitized-repo-name>`. Existing managed
+children in legacy mode go under `.mars/worktrees/<sanitized-repo-name>`. Writable
+external-state runs require explicit Linux placement. Existing managed
 worktrees remain recoverable and removable through their recorded bindings.
 
 The configured directory holds child checkouts. The runtime root ID selects
@@ -263,15 +267,18 @@ selects authenticated repository/worktree control namespaces; a declared
 runtime `roots` entry selected by `--machine-global-runtime-root-id` remains
 inside `/run/user/<uid>`. Active runs, checkpoints, locks, claims, registration
 keys, migration records, finalization authority and effect WAL belong on
-persistent Linux storage. Transient IPC/sockets/staging belong under the trusted
-runtime directory. Do not substitute DrvFs, tmpfs, or disposable Cargo storage
+persistent Linux storage. Transient IPC, staging, and live worker execution
+journals belong under the trusted runtime directory. The coordinator copies
+validated evidence into the retained run payload and leaves a recovery marker
+if it cannot prove that invocation scratch was cleaned up. Do not substitute
+DrvFs, tmpfs, or disposable Cargo storage
 for either persistent state root.
 
 Both persistent directories must already exist with canonical, symlink-free
 paths, current-user ownership and mode `0700`. Keep config mode `0600` and its
 exact established bytes. Linux mount identity, `openat2`, ownership, mode and
-atomic state checks remain fail-closed. DrvFs source/worktrees still require
-`metadata,umask=077`; state relocation does not relax source admission. There
+atomic state checks remain fail-closed. A DrvFs canonical repository requires
+`metadata,umask=077`, writable mount settings, and safe UID and modes. There
 is no weaker-filesystem fallback, automatic migration, or fallback to
 `.git/maco/state` after external selection. Do not erase a binding to change roots.
 
@@ -285,6 +292,7 @@ an explicitly external domain can use this config (replace `UID` literally):
   "version": 1,
   "state_root": "/srv/mars-state/mars",
   "repository_state_root": "/srv/mars-state/repositories",
+  "supervisor_worktree_root": "/srv/mars-worktrees/example",
   "roots": [
     {
       "id": "runtime",
@@ -311,11 +319,20 @@ The wrapper's selector occurs once **before its `--` separator**. For
 `supervise run`, forward both machine-global flags after the separator. For
 `supervise plan`, forward `--machine-global-config` on its own.
 The plan creates nothing and proves neither mount presence nor authority.
-Execution rechecks version parity and Linux admission. The external-state
-private Git/writable-worker projection is still incomplete: external binding
-does **not** qualify writable provider execution. Only migrated control/artifact
-operations and permitted read-only supervisor paths may be used; unsupported
-paths remain refused. Keep the config and migration records for recovery.
+Execution rechecks version parity and Linux admission. Prepare the worktree
+directory as a canonical, symlink-free, owner-UID `0700` directory on a supported
+Linux filesystem such as ext4. It must be separate from the repository,
+configuration, control state and invocation runtime. `--worktree-root` can
+select that directory for an established config without rewriting it. A private
+tmpfs worktree root is suitable only when the mount will survive until the run
+and any recovery or cleanup are complete.
+
+Writable execution stays in managed worktrees. The coordinator validates the
+private Git object closure and imports candidate objects to the canonical
+repository. Its primary checkout and refs remain outside candidate import.
+The linked-worktree metadata is used from Linux; run its lifecycle operations
+in the same WSL guest. Keep the config and migration records for recovery.
+Complete the Windows-to-WSL qualification before relying on a DrvFs deployment.
 
 Retain resolved run evidence for **at least 30 days (2,592,000 seconds) after
 resolution**. Retain active or unresolved runs/claims, effect WAL, recovery and
@@ -588,7 +605,7 @@ install -d -m 0700 "$base" \
 }
 ```
 This legacy repository-state example leaves `repository_state_root` unset.
-The external variant and its current writable-execution limits are documented
+The external variant and its isolated writable execution requirements are documented
 above; adding that field to an established domain is not an implicit migration.
 For a new shared state domain, write this object once to `$base/machine-global.json`.
 Keep an exact persistent copy with the established Linux control state so it

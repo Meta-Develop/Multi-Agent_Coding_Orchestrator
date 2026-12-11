@@ -17,6 +17,17 @@ class Refusal(ValueError):
     """An unsafe input or an unverified launch prerequisite."""
 
 
+# Unknown first words go to MARS's literal goal router. The wrapper requires
+# an explicit supervisor command so that route cannot bypass scope admission.
+EXPLICIT_COMMANDS = frozenset((
+    'agent', 'agents', 'artifacts', 'autopilot', 'consult', 'coord', 'doctor',
+    'eval-harness', 'evaluation', 'help', 'inbox', 'init', 'issue', 'live', 'llm',
+    'machine-global', 'merge', 'optimizer', 'orchestrate', 'peer', 'pr',
+    'refresh-codex-models', 'repo', 'review', 'scope', 'state', 'steer',
+    'supervise', 'sync', 'worktree', '--help', '--version',
+))
+
+
 def require(condition, message):
     if not condition:
         raise Refusal(message)
@@ -74,11 +85,10 @@ def linux_private_path(value, label, persistent=False):
     return value
 
 
-def check_state_separation(state_dir, repo):
-    if state_dir is not None:
-        require(not (state_dir == repo or state_dir.startswith(repo.rstrip('/') + '/')
-                     or repo.startswith(state_dir + '/')),
-                '--state-dir must be separate from the repository and worktree')
+def check_separation(left, right, message):
+    if left is not None and right is not None:
+        require(not (left == right or left.startswith(right.rstrip('/') + '/')
+                     or right.startswith(left.rstrip('/') + '/')), message)
 
 
 def command(argv, capture=False, timeout=None):
@@ -139,6 +149,7 @@ def version_identity(value):
 
 
 SCOPE_SCRIPT = '''set -eu
+umask 077
 uid=$(/usr/bin/id -u)
 if [ "$uid" -eq 0 ]; then
     printf '%s\\n' 'supervise requires an ordinary non-root WSL user' >&2
@@ -163,14 +174,17 @@ def launch_command(distro, repo, mars, arguments, state_dir=None):
     return prefix + [mars] + global_arguments + arguments
 
 
-def check_arguments(arguments, repo):
-    require(bool(arguments) and (arguments[0] in ('--version', '--help') or
-                                bool(re.fullmatch(r'[a-z][a-z0-9-]*', arguments[0]))),
-            'Pass a MARS command after -- (for example supervise run or doctor)')
+def check_arguments(arguments, repo, state_dir, windows_drive):
+    require(bool(arguments) and arguments[0] in EXPLICIT_COMMANDS,
+            'Pass an explicit MARS command after --. For a goal, use supervise run --from-goal FILE')
     require(all(clean_text(value, empty=True) for value in arguments),
             'Forwarded arguments contain controls or are too long')
     authority = {}
+    worktree_option = '--worktree-root'
     options = ('--repo', '--machine-global-config', '--machine-global-runtime-root-id')
+    scoped_supervision = arguments[:2] in (['supervise', 'run'], ['supervise', 'plan'])
+    if scoped_supervision and (state_dir is not None or windows_drive):
+        options += (worktree_option,)
     index = 0
     while index < len(arguments):
         value = arguments[index]
@@ -191,8 +205,8 @@ def check_arguments(arguments, repo):
             if name == '--repo':
                 require(operand in ('.', repo),
                         'Forwarded --repo must be . or the declared Linux repository')
-            elif name == '--machine-global-config':
-                linux_private_path(operand, 'Forwarded --machine-global-config')
+            elif name in ('--machine-global-config', worktree_option):
+                linux_private_path(operand, 'Forwarded ' + name)
             else:
                 require(bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', operand))
                         and operand not in ('.', '..'),
@@ -205,6 +219,13 @@ def check_arguments(arguments, repo):
         require(('--machine-global-config' in authority) ==
                 ('--machine-global-runtime-root-id' in authority),
                 'Forward --machine-global-config and --machine-global-runtime-root-id together')
+    if windows_drive and arguments[:2] == ['supervise', 'run']:
+        require(state_dir is not None and '--machine-global-config' in authority,
+                'Windows-drive supervision requires --state-dir and the guest machine-global config and runtime root ID')
+    worktree = authority.get(worktree_option)
+    check_separation(state_dir, repo, '--state-dir must be separate from the repository')
+    check_separation(worktree, repo, '--worktree-root must be separate from the repository')
+    check_separation(worktree, state_dir, '--worktree-root must be separate from --state-dir')
 
 
 def diagnostic_command(arguments):
@@ -267,19 +288,20 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
         # Validate all arguments before permitting even a translation probe.
         provisional = ('/mnt/' + path[0].lower() + '/' + path[3:].replace('\\', '/')) if kind == 'windows' else path
         provisional = provisional.rstrip('/') or '/'
-        check_arguments(arguments, provisional)
-        check_state_separation(state_dir, provisional)
+        def is_windows_drive(path):
+            return kind == 'windows' or bool(re.match(r'^/mnt/[a-zA-Z](?:/|$)', path))
+
         require(not args.allow_version_mismatch or diagnostic_command(arguments),
                 '--allow-version-mismatch is restricted to read-only diagnostics '
                 '(doctor, --version, --help)')
+        check_arguments(arguments, provisional, state_dir, is_windows_drive(provisional))
         if kind == 'windows' and args.execute:
             path = translator(path, args.distro, run)
             translated_kind, path = repo_path(path)
             require(translated_kind == 'linux', 'Translator must return an absolute Linux path')
         else:
             path = provisional
-        check_arguments(arguments, path)
-        check_state_separation(state_dir, path)
+        check_arguments(arguments, path, state_dir, is_windows_drive(path))
         if re.match(r'^/mnt/[a-zA-Z](?:/|$)', path):
             emit_warning(stderr, 'drvfs_9p_repository',
                          "DrvFs/9p Git operations can be slow. Follow Option A's Windows NVMe "
