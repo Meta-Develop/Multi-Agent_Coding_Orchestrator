@@ -5,19 +5,22 @@
 //! staged home is deleted, which would leave the source with a stale refresh
 //! token. The write-back here copies rotated tokens back to the source once
 //! the last invocation using that source in this process has finished.
+//! ChatGPT launches also hold a cross-process lease. A due launch holds it
+//! exclusively until its staged rotation can be settled.
 
 use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{anyhow, Context, Result};
 
-use super::MAX_PROMPT_BYTES;
+use super::{ensure_trusted_codex_auth_file_metadata, ValidatedCodexAuth, MAX_PROMPT_BYTES};
+use crate::process_runner::ProcessCancellation;
 
 /// Outcome of copying rotated staged Codex auth bytes back to the source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +65,7 @@ fn read_bounded_no_follow(path: &Path) -> Result<Vec<u8>> {
     }
     let mut options = fs::OpenOptions::new();
     options.read(true);
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let mut file = options.open(path).context("codex auth file open failed")?;
     if !file
         .metadata()
@@ -100,6 +103,28 @@ fn chatgpt_account(bytes: &[u8]) -> Option<String> {
 /// launch while no other launch of its source runs (#1039).
 pub(super) const CODEX_AUTH_PROACTIVE_REFRESH_MARGIN: Duration =
     Duration::from_secs(3 * 24 * 60 * 60);
+const CODEX_AUTH_LEASE_FILE: &str = ".auth.json.mars-lease";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(super) enum CodexAuthAdmissionInterruption {
+    #[error("cancelled while waiting for codex auth launch admission")]
+    Cancelled,
+    #[error("timed out waiting for codex auth launch admission")]
+    TimedOut,
+}
+
+fn check_auth_admission(
+    deadline: Instant,
+    cancellation: &ProcessCancellation,
+) -> Result<(), CodexAuthAdmissionInterruption> {
+    if cancellation.is_cancelled() {
+        return Err(CodexAuthAdmissionInterruption::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(CodexAuthAdmissionInterruption::TimedOut);
+    }
+    Ok(())
+}
 
 /// Decodes unpadded base64url (RFC 4648 section 5); `None` on any other byte.
 fn decode_base64url(text: &str) -> Option<Vec<u8>> {
@@ -244,16 +269,11 @@ struct CodexAuthLeaseEntry {
     active: usize,
     /// Pending `(launch bytes, staged bytes)` pair of a finished lease.
     pending: Option<(Vec<u8>, Vec<u8>)>,
-    /// Whether a proactive refresh of that source is in progress (#1039).
-    refreshing: bool,
 }
 
 /// Process-global registry of active Codex auth leases per source path.
 static CODEX_AUTH_LEASES: Mutex<BTreeMap<PathBuf, CodexAuthLeaseEntry>> =
     Mutex::new(BTreeMap::new());
-
-/// Signalled when a proactive refresh of a source ends (#1039).
-static CODEX_AUTH_LEASES_CHANGED: Condvar = Condvar::new();
 
 /// Locks the lease registry, recovering a poisoned lock.
 fn lock_codex_auth_leases() -> MutexGuard<'static, BTreeMap<PathBuf, CodexAuthLeaseEntry>> {
@@ -292,90 +312,89 @@ pub(super) struct CodexAuthLease {
     launch: Vec<u8>,
     staged_home: Option<PathBuf>,
     finished: bool,
+    /// Admission stays locked through teardown and the final write-back.
+    _source_lock: Option<fs::File>,
 }
 
 impl CodexAuthLease {
     /// Enters a lease for `source`, which was staged from `launch` bytes.
     #[cfg(test)]
     pub(super) fn enter(source: &Path, launch: &[u8], staged_home: Option<&Path>) -> Self {
-        let mut leases = lock_codex_auth_leases();
-        Self::enter_locked(&mut leases, source, launch, staged_home)
+        Self::register(source, launch.to_vec(), staged_home, None)
     }
 
-    /// Enters a lease for `source` and reports whether this launch claims the
-    /// proactive refresh of its ChatGPT token (#1039): the launch bytes are due
-    /// within the margin, the launch has a staged Codex home to refresh in, and no
-    /// other lease, refresh or pending write-back of that source exists. The
-    /// claiming launch refreshes in its staged home; overlapping launches keep
-    /// their still-valid access tokens, and the last lease writes the rotated
-    /// bytes back as usual.
+    /// Admits one launch and reports whether it owns the proactive refresh.
+    /// Revalidates an updated source before the caller stages it, retaining the
+    /// launch's existing CAM authority and its account and auth mode.
     pub(super) fn enter_claiming_refresh(
-        source: &Path,
-        launch: &[u8],
-        staged_home: Option<&Path>,
-        now: SystemTime,
-    ) -> (Self, bool) {
-        let mut leases = lock_codex_auth_leases();
-        let busy = leases
-            .get(source)
-            .is_some_and(|entry| entry.active > 0 || entry.refreshing || entry.pending.is_some());
-        let claim = staged_home.is_some()
-            && !busy
-            && codex_auth_refresh_due(launch, now, CODEX_AUTH_PROACTIVE_REFRESH_MARGIN);
-        (
-            Self::enter_locked(&mut leases, source, launch, staged_home),
-            claim,
-        )
-    }
-
-    /// Enters a lease for `source` unless a proactive refresh of that source is
-    /// in progress (#1039). While one is, waits until it ends and returns
-    /// `Ok(None)`, so the caller reloads the source bytes and enters again; fails
-    /// when `deadline` passes first.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn enter_unless_refreshing(
-        source: &Path,
-        launch: &[u8],
+        auth: &mut ValidatedCodexAuth,
         staged_home: Option<&Path>,
         deadline: Instant,
-    ) -> Result<Option<Self>> {
-        let mut leases = lock_codex_auth_leases();
-        if !leases.get(source).is_some_and(|entry| entry.refreshing) {
-            return Ok(Some(Self::enter_locked(
-                &mut leases,
-                source,
-                launch,
-                staged_home,
-            )));
-        }
-        while leases.get(source).is_some_and(|entry| entry.refreshing) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(anyhow!(
-                    "timed out waiting for a proactive codex auth refresh of the same source"
-                ));
+        cancellation: &ProcessCancellation,
+    ) -> Result<(Self, bool)> {
+        check_auth_admission(deadline, cancellation)?;
+        let (mut lease, refresh) = Self::admit(
+            &auth.path,
+            &auth.bytes,
+            staged_home.is_some(),
+            deadline,
+            cancellation,
+        )?;
+        if lease.launch != auth.bytes {
+            let parent = auth
+                .path
+                .parent()
+                .context("codex auth source has no parent directory")?;
+            let mut current = ValidatedCodexAuth::load_from_home(parent)?
+                .context("codex auth source disappeared after admission")?;
+            if current.path != auth.path || current.bytes != lease.launch {
+                return Err(anyhow!("codex auth source changed during admission"));
             }
-            leases = CODEX_AUTH_LEASES_CHANGED
-                .wait_timeout(leases, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .0;
+            current.managed_authority = auth.managed_authority.take();
+            *auth = current;
         }
-        Ok(None)
+        auth.verify_source_unchanged()?;
+        check_auth_admission(deadline, cancellation)?;
+        lease.staged_home = staged_home.map(Path::to_path_buf);
+        Ok((lease, refresh))
     }
 
-    fn enter_locked(
-        leases: &mut BTreeMap<PathBuf, CodexAuthLeaseEntry>,
+    fn admit(
         source: &Path,
         launch: &[u8],
+        staged: bool,
+        deadline: Instant,
+        cancellation: &ProcessCancellation,
+    ) -> Result<(Self, bool)> {
+        let Some(account) = chatgpt_account(launch) else {
+            return Ok((Self::register(source, launch.to_vec(), None, None), false));
+        };
+        let (lock, current, refresh) = lock_chatgpt_source(source, staged, deadline, cancellation)?;
+        if chatgpt_account(&current).as_deref() != Some(account.as_str())
+            || auth_mode(&current) != auth_mode(launch)
+        {
+            return Err(anyhow!(
+                "codex auth source account or mode changed during admission"
+            ));
+        }
+        Ok((Self::register(source, current, None, Some(lock)), refresh))
+    }
+
+    fn register(
+        source: &Path,
+        launch: Vec<u8>,
         staged_home: Option<&Path>,
+        source_lock: Option<fs::File>,
     ) -> Self {
+        let mut leases = lock_codex_auth_leases();
         let entry = leases.entry(source.to_path_buf()).or_default();
         entry.active = entry.active.saturating_add(1);
         Self {
             source: source.to_path_buf(),
-            launch: launch.to_vec(),
+            launch,
             staged_home: staged_home.map(Path::to_path_buf),
             finished: false,
+            _source_lock: source_lock,
         }
     }
 
@@ -431,39 +450,78 @@ impl Drop for CodexAuthLease {
     }
 }
 
-/// Exclusive right to refresh the auth of one source while no lease of that
-/// source is active (#1039). Dropping it ends the refresh and wakes the launches
-/// that wait for it.
-pub(super) struct CodexAuthRefreshGuard {
-    source: PathBuf,
-}
+/// A stable file coordinates launch leases across processes. The source inode
+/// changes on rotation, and the directory uses a separate lock for write-back.
+fn lock_chatgpt_source(
+    source: &Path,
+    staged: bool,
+    deadline: Instant,
+    cancellation: &ProcessCancellation,
+) -> Result<(fs::File, Vec<u8>, bool)> {
+    use std::os::unix::fs::OpenOptionsExt;
 
-/// Begins a proactive refresh of `source` when no lease of that source is active
-/// and no other refresh of it is in progress (#1039).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn begin_codex_auth_refresh(source: &Path) -> Option<CodexAuthRefreshGuard> {
-    let mut leases = lock_codex_auth_leases();
-    let entry = leases.entry(source.to_path_buf()).or_default();
-    if entry.active > 0 || entry.refreshing {
-        return None;
-    }
-    entry.refreshing = true;
-    Some(CodexAuthRefreshGuard {
-        source: source.to_path_buf(),
-    })
-}
-
-impl Drop for CodexAuthRefreshGuard {
-    fn drop(&mut self) {
-        let mut leases = lock_codex_auth_leases();
-        if let Some(entry) = leases.get_mut(&self.source) {
-            entry.refreshing = false;
-            if entry.active == 0 && entry.pending.is_none() {
-                leases.remove(&self.source);
+    let parent = source
+        .parent()
+        .context("codex auth source has no parent directory")?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(parent.join(CODEX_AUTH_LEASE_FILE))
+        .context("codex auth launch lock open failed")?;
+    // SAFETY: geteuid has no preconditions and does not access Rust memory.
+    let uid = unsafe { libc::geteuid() };
+    ensure_trusted_codex_auth_file_metadata(&lock.metadata()?, uid)
+        .context("codex auth launch lock metadata check failed")?;
+    let due = |bytes: &[u8]| {
+        staged
+            && codex_auth_refresh_due(
+                bytes,
+                SystemTime::now(),
+                CODEX_AUTH_PROACTIVE_REFRESH_MARGIN,
+            )
+    };
+    loop {
+        check_auth_admission(deadline, cancellation)?;
+        if set_launch_lock(&lock, libc::LOCK_SH | libc::LOCK_NB)? {
+            let bytes = read_bounded_no_follow(source)?;
+            if !due(&bytes) {
+                return Ok((lock, bytes, false));
+            }
+            // Never upgrade a held shared lock. Drop it and, if exclusive
+            // admission succeeds, reread after any intervening rotation.
+            set_launch_lock(&lock, libc::LOCK_UN)?;
+            if set_launch_lock(&lock, libc::LOCK_EX | libc::LOCK_NB)? {
+                let bytes = read_bounded_no_follow(source)?;
+                if due(&bytes) {
+                    return Ok((lock, bytes, true));
+                }
+                set_launch_lock(&lock, libc::LOCK_UN)?;
+                continue;
             }
         }
-        drop(leases);
-        CODEX_AUTH_LEASES_CHANGED.notify_all();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
+fn set_launch_lock(lock: &fs::File, operation: libc::c_int) -> Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    loop {
+        // SAFETY: flock operates on a live descriptor owned by this handle.
+        if unsafe { libc::flock(lock.as_raw_fd(), operation) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(error).context("codex auth launch lock failed"),
+        }
     }
 }
 
@@ -472,6 +530,15 @@ mod tests {
     use super::*;
 
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    use super::super::codex_app_server::{
+        run_app_server_turn, AppServerApprovalPolicy, AppServerLimits, AppServerTurn,
+        ContainedJsonLineTransport, TurnTerminalStatus,
+    };
+    use crate::process_runner::{
+        run_process, run_process_interactive, ContainmentBackend, ContainmentPolicy,
+        EnvironmentMode, ProcessOutput, ProcessSpec, ProcessTreeEvidence, StdinMode,
+    };
 
     fn auth_bytes(account: &str, refresh: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
@@ -491,15 +558,18 @@ mod tests {
     fn source_with_auth(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.json");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
-        file.write_all(bytes).unwrap();
+        write_fixture_auth(&path, bytes).unwrap();
         (dir, path)
+    }
+
+    fn write_fixture_auth(path: &Path, bytes: &[u8]) -> Result<()> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(bytes)?;
+        Ok(())
     }
 
     fn read_source(path: &Path) -> Vec<u8> {
@@ -655,74 +725,281 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_begins_only_without_active_leases_or_refreshes() {
-        let launch = auth_bytes("acct-1", "old");
+    fn a_due_refresh_waits_for_existing_source_users() {
+        let launch = jwt_auth_bytes("acct-1", "eyJleHAiOjF9"); // {"exp":1}
         let (_dir, source) = source_with_auth(&launch);
-        let lease = CodexAuthLease::enter(&source, &launch, None);
-        assert!(begin_codex_auth_refresh(&source).is_none());
-        lease.finish(Ok(None));
-        let guard = begin_codex_auth_refresh(&source).expect("no active lease");
-        assert!(begin_codex_auth_refresh(&source).is_none());
-        drop(guard);
-        assert!(begin_codex_auth_refresh(&source).is_some());
+        let cancellation = ProcessCancellation::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (existing, claim) =
+            CodexAuthLease::admit(&source, &launch, false, deadline, &cancellation).unwrap();
+        assert!(!claim);
+        let error = CodexAuthLease::admit(
+            &source,
+            &launch,
+            true,
+            Instant::now() + Duration::from_millis(50),
+            &cancellation,
+        )
+        .err()
+        .expect("active source user excludes refresh");
+        assert!(error.to_string().contains("timed out"));
+        assert_eq!(
+            error.downcast_ref::<CodexAuthAdmissionInterruption>(),
+            Some(&CodexAuthAdmissionInterruption::TimedOut)
+        );
+        let cancelled = ProcessCancellation::new();
+        cancelled.cancel();
+        let error = CodexAuthLease::admit(&source, &launch, true, deadline, &cancelled)
+            .err()
+            .expect("cancelled source user must not enter");
+        assert_eq!(
+            error.downcast_ref::<CodexAuthAdmissionInterruption>(),
+            Some(&CodexAuthAdmissionInterruption::Cancelled)
+        );
+        existing.finish(Ok(None));
+        let (refresh, claim) =
+            CodexAuthLease::admit(&source, &launch, true, deadline, &cancellation).unwrap();
+        assert!(claim);
+        refresh.finish(Ok(None));
     }
 
     #[test]
-    fn a_launch_waits_for_a_refresh_and_then_reloads() {
+    fn a_symlink_cannot_supply_the_cross_process_lease() {
         let launch = auth_bytes("acct-1", "old");
-        let (_dir, source) = source_with_auth(&launch);
-        let guard = begin_codex_auth_refresh(&source).expect("no active lease");
-        let expired = Instant::now() + Duration::from_millis(50);
-        assert!(CodexAuthLease::enter_unless_refreshing(&source, &launch, None, expired).is_err());
-        let waiter = {
-            let source = source.clone();
-            let launch = launch.clone();
-            std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                CodexAuthLease::enter_unless_refreshing(&source, &launch, None, deadline)
-                    .map(|lease| lease.is_none())
-            })
+        let (dir, source) = source_with_auth(&launch);
+        std::os::unix::fs::symlink(&source, dir.path().join(CODEX_AUTH_LEASE_FILE)).unwrap();
+        assert!(CodexAuthLease::admit(
+            &source,
+            &launch,
+            true,
+            Instant::now() + Duration::from_secs(5),
+            &ProcessCancellation::new(),
+        )
+        .is_err());
+        assert_eq!(read_source(&source), launch);
+    }
+
+    #[test]
+    fn a_changed_source_cannot_substitute_a_different_chatgpt_account() {
+        let launch = auth_bytes("acct-1", "old");
+        let changed = auth_bytes("acct-2", "new");
+        let (_dir, source) = source_with_auth(&changed);
+        assert!(CodexAuthLease::admit(
+            &source,
+            &launch,
+            true,
+            Instant::now() + Duration::from_secs(5),
+            &ProcessCancellation::new(),
+        )
+        .is_err());
+        assert_eq!(read_source(&source), changed);
+    }
+
+    const REFRESH_CALLERS: usize = 4;
+    const REFRESH_ROOT_ENV: &str = "MARS_TEST_CODEX_REFRESH_ROOT";
+    const REFRESH_CALLER_ENV: &str = "MARS_TEST_CODEX_REFRESH_CALLER";
+    const REFRESH_CHILD_TEST: &str =
+        "external_agent::codex_auth_writeback::tests::refresh_process_worker";
+    const REFRESH_TEST_TIMEOUT: Duration = Duration::from_secs(40);
+
+    // The executable uses only local synthetic auth files and shell builtins.
+    const MOCK_CODEX: &str = r#"#!/bin/sh
+set -eu
+[ "$#" = 1 ] && [ "$1" = app-server ] || exit 10
+request() {
+    IFS= read -r message || exit 11
+    case "$message" in *\"method\":\""$1"\"*) ;; *) exit 12 ;; esac
+}
+request initialize
+printf '%s\n' '{"id":1,"result":{}}'
+request initialized
+IFS= read -r message || exit 13
+id=2
+case "$message" in
+    *'"method":"account/read"'*)
+        case "$message" in *'"refreshToken":true'*) ;; *) exit 14 ;; esac
+        IFS= read -r auth < "$CODEX_HOME/auth.json" || [ -n "$auth" ]
+        case "$auth" in *'"refresh_token":"old"'*) ;; *) exit 15 ;; esac
+        if (set -C; : > "$MOCK_ROOT/rotation") 2>/dev/null; then
+            IFS= read -r rotated < "$MOCK_ROOT/rotated.json"
+            printf '%s\n' "$rotated" > "$CODEX_HOME/auth.json"
+            printf '%s\n' '{"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}'
+        else
+            : > "$MOCK_ROOT/reuse"
+            printf '%s\n' '{"id":2,"error":{"code":-32603,"message":"refresh_token_reused"}}'
+        fi
+        id=3
+        IFS= read -r message || exit 16
+        ;;
+esac
+case "$message" in *'"method":"thread/start"'*) ;; *) exit 17 ;; esac
+IFS= read -r auth < "$CODEX_HOME/auth.json" || [ -n "$auth" ]
+case "$auth" in *'"refresh_token":"rotated"'*) ;; *) exit 18 ;; esac
+printf '{"id":%s,"result":{"thread":{"id":"thread-1"},"model":"mock","approvalPolicy":"never","approvalsReviewer":"user","activePermissionProfile":{"id":"mars_external_codex"},"cwd":"/workspace"}}\n' "$id"
+request turn/start
+printf '{"id":%s,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}\n' "$((id + 1))"
+printf '%s\n' '{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"inProgress"}}}'
+printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}'
+if IFS= read -r message; then exit 19; fi
+"#;
+
+    fn assert_contained_fixture_success(output: &ProcessOutput) {
+        assert!(
+            output.status.is_some_and(|status| status.success())
+                && !output.timed_out
+                && output.process_error.is_none()
+                && output.stdin_error.is_none(),
+            "fixture failed: status={:?}, stdout={}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(output.stdout.as_bytes()),
+            String::from_utf8_lossy(output.stderr.as_bytes()),
+        );
+        assert!(matches!(
+            output.process_tree,
+            ProcessTreeEvidence::TrustedBestEffort(ContainmentBackend::UnixProcessGroup)
+        ));
+    }
+
+    #[test]
+    fn four_processes_share_one_forced_codex_auth_rotation() -> Result<()> {
+        let expired = jwt_auth_bytes("acct-1", "eyJleHAiOjF9"); // {"exp":1}
+        let (root, source) = source_with_auth(&expired);
+        let root = root.path();
+        let mut rotated: serde_json::Value = serde_json::from_slice(&jwt_auth_bytes(
+            "acct-1",
+            "eyJleHAiOjQxMDI0NDQ4MDB9", // {"exp":4102444800}
+        ))?;
+        rotated["tokens"]["refresh_token"] = serde_json::json!("rotated");
+        let mut rotated = serde_json::to_vec(&rotated)?;
+        rotated.push(b'\n');
+        write_fixture_auth(&root.join("rotated.json"), &rotated)?;
+        let mock = root.join("codex");
+        fs::write(&mock, MOCK_CODEX)?;
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700))?;
+
+        let test_binary = std::env::current_exe()?;
+        std::thread::scope(|scope| -> Result<()> {
+            let callers = (0..REFRESH_CALLERS)
+                .map(|index| {
+                    let test_binary = &test_binary;
+                    scope.spawn(move || {
+                        run_process(
+                            ProcessSpec::direct(
+                                "Codex refresh fixture caller",
+                                test_binary,
+                                [
+                                    "--exact",
+                                    REFRESH_CHILD_TEST,
+                                    "--nocapture",
+                                    "--test-threads=1",
+                                ],
+                                root,
+                                8192,
+                            )
+                            .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::from([
+                                (
+                                    REFRESH_ROOT_ENV.to_string(),
+                                    root.to_string_lossy().into_owned(),
+                                ),
+                                (REFRESH_CALLER_ENV.to_string(), index.to_string()),
+                            ])))
+                            .with_containment(ContainmentPolicy::TrustedBestEffort)
+                            .with_stdin(StdinMode::Null)
+                            .with_timeout(Some(REFRESH_TEST_TIMEOUT)),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            for caller in callers {
+                assert_contained_fixture_success(&caller.join().expect("caller thread")?);
+            }
+            Ok(())
+        })?;
+
+        let mut pids = std::collections::BTreeSet::new();
+        for index in 0..REFRESH_CALLERS {
+            let pid = fs::read_to_string(root.join(format!("ready-{index}")))?.parse::<u32>()?;
+            assert!(pids.insert(pid));
+            assert!(root.join(format!("completed-{index}")).is_file());
+        }
+        assert!(root.join("rotation").is_file());
+        assert!(!root.join("reuse").exists());
+        assert_eq!(read_source(&source), rotated);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_process_worker() -> Result<()> {
+        let Some(root) = std::env::var_os(REFRESH_ROOT_ENV).map(PathBuf::from) else {
+            return Ok(());
         };
-        std::thread::sleep(Duration::from_millis(200));
-        drop(guard);
-        assert!(waiter.join().unwrap().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let lease = CodexAuthLease::enter_unless_refreshing(&source, &launch, None, deadline)
-            .unwrap()
-            .expect("no refresh in progress");
-        assert!(begin_codex_auth_refresh(&source).is_none());
-        lease.finish(Ok(None));
-    }
+        let index = std::env::var(REFRESH_CALLER_ENV)?.parse::<usize>()?;
+        assert!(index < REFRESH_CALLERS);
+        let source = root.join("auth.json");
+        let launch = read_bounded_no_follow(&source)?;
+        assert_eq!(launch, jwt_auth_bytes("acct-1", "eyJleHAiOjF9"));
+        fs::write(
+            root.join(format!("ready-{index}")),
+            std::process::id().to_string(),
+        )?;
+        let deadline = Instant::now() + REFRESH_TEST_TIMEOUT;
+        while !(0..REFRESH_CALLERS).all(|index| root.join(format!("ready-{index}")).is_file()) {
+            assert!(
+                Instant::now() < deadline,
+                "fixture callers did not reach the barrier"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
-    #[test]
-    fn a_lone_due_launch_claims_the_refresh() {
-        let day = 24 * 60 * 60;
-        let due = jwt_auth_bytes("acct-1", "eyJleHAiOjE3MDAwMDAwMDB9");
-        let (dir, source) = source_with_auth(&due);
-        let home = Some(dir.path());
-        let now = epoch_plus(1_700_000_000 - day);
-        let (first, claimed) = CodexAuthLease::enter_claiming_refresh(&source, &due, home, now);
-        assert!(claimed);
-        let (second, overlapping) =
-            CodexAuthLease::enter_claiming_refresh(&source, &due, home, now);
-        assert!(!overlapping);
-        second.finish(Ok(None));
-        first.finish(Ok(None));
-        let early = epoch_plus(1_700_000_000 - 4 * day);
-        let (lease, not_due) = CodexAuthLease::enter_claiming_refresh(&source, &due, home, early);
-        assert!(!not_due);
-        lease.finish(Ok(None));
-        let (lease, unstaged) = CodexAuthLease::enter_claiming_refresh(&source, &due, None, now);
-        assert!(!unstaged);
-        lease.finish(Ok(None));
-        let guard = begin_codex_auth_refresh(&source).expect("no active lease");
-        let (lease, refreshing) = CodexAuthLease::enter_claiming_refresh(&source, &due, home, now);
-        assert!(!refreshing);
-        lease.finish(Ok(None));
-        drop(guard);
-        let (lease, again) = CodexAuthLease::enter_claiming_refresh(&source, &due, home, now);
-        assert!(again);
-        lease.finish(Ok(None));
+        let staged_home = tempfile::tempdir_in(&root)?;
+        let cancellation = ProcessCancellation::new();
+        let (lease, refresh_account) =
+            CodexAuthLease::admit(&source, &launch, true, deadline, &cancellation)?;
+        write_fixture_auth(&staged_home.path().join("auth.json"), &lease.launch)?;
+        let turn = AppServerTurn {
+            cwd: "/workspace".to_string(),
+            permission_profile: "mars_external_codex".to_string(),
+            approval_policy: AppServerApprovalPolicy::Never,
+            prompt: "synthetic refresh fixture".to_string(),
+            model: None,
+            minimum_effort: None,
+            output_schema: None,
+            refresh_account,
+        };
+        let spec = ProcessSpec::direct(
+            "mock Codex app-server",
+            root.join("codex"),
+            ["app-server"],
+            &root,
+            8192,
+        )
+        .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::from([
+            (
+                "CODEX_HOME".to_string(),
+                staged_home.path().to_string_lossy().into_owned(),
+            ),
+            ("MOCK_ROOT".to_string(), root.to_string_lossy().into_owned()),
+        ])))
+        .with_containment(ContainmentPolicy::TrustedBestEffort)
+        .with_timeout(Some(deadline.saturating_duration_since(Instant::now())));
+        let result = run_process_interactive(spec, &cancellation, |session| {
+            run_app_server_turn(
+                &mut ContainedJsonLineTransport::new(session),
+                &turn,
+                AppServerLimits::default(),
+                &mut |_| panic!("synthetic Codex requested approval"),
+                || cancellation.is_cancelled(),
+            )
+            .map_err(|error| error.to_string())
+        })?;
+        assert_eq!(
+            result.interaction.expect("mock protocol result").status,
+            TurnTerminalStatus::Completed
+        );
+        assert_contained_fixture_success(&result.process);
+        lease.finish(capture_staged_codex_auth(staged_home.path()));
+        fs::write(root.join(format!("completed-{index}")), b"completed")?;
+        Ok(())
     }
 
     #[test]

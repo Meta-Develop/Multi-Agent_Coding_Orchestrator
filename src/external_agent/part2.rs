@@ -8015,7 +8015,7 @@ impl ValidatedCodexAuth {
                 .context(CodexAuthValidationFailureCause::AuthFileMissing)
         })?;
         auth.managed_authority = Some(authority);
-        auth.verify_source_unchanged()?;
+        // The launch lease revalidates the source after any concurrent rotation.
         Ok(auth)
     }
 
@@ -8561,9 +8561,9 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
                 &spec.prompt,
                 &[deepseek_writable::journal_directory(spec)?],
             )?
-                .into_iter()
-                .map(OsString::from)
-                .collect(),
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
         );
     }
     if spec.invocation == ExternalAgentInvocation::Grok {

@@ -2412,7 +2412,9 @@ mod worker_journal_append_binding_tests {
         }
         assert_eq!(
             mounted,
-            Some(SideEffectConfinementProfile::ExternalCodex(expected_profile))
+            Some(SideEffectConfinementProfile::ExternalCodex(
+                expected_profile
+            ))
         );
         let before_permissions = OsString::from(codex_filesystem_permissions(&spec, &controls));
         let mut expected_controls = controls.clone();
@@ -2451,7 +2453,11 @@ mod worker_journal_append_binding_tests {
         assert!(!after_permissions.contains("\"/nix\"="));
         assert_eq!(
             after_permissions.matches("=\"write\"").count(),
-            before_permissions.to_str().unwrap().matches("=\"write\"").count()
+            before_permissions
+                .to_str()
+                .unwrap()
+                .matches("=\"write\"")
+                .count()
         );
         assert!(after_permissions.contains(&format!(
             "{}=\"read\"",
@@ -8699,12 +8705,13 @@ fn run_external_agent_runtime_inner(
         );
         return report;
     }
+    let codex_launch_deadline = started.checked_add(spec.timeout).unwrap_or(started);
     let codex_auth = if runtime == ExternalExecutionRuntime::Verified
         && program_trust == ExternalProgramTrust::TrustedSystemCodex
     {
         match ValidatedCodexAuth::load_for_command_with_admission(
             spec,
-            started.checked_add(spec.timeout).unwrap_or(started),
+            codex_launch_deadline,
             #[cfg(target_os = "linux")]
             &mut report.stdout.run_metadata.launch_lifecycle_handle,
         ) {
@@ -8750,17 +8757,45 @@ fn run_external_agent_runtime_inner(
         report.stdout.run_metadata.managed_codex_selection = Some(authority.selection_evidence());
     }
 
-    // A lone launch whose ChatGPT token is due claims the proactive refresh (#1039).
+    // Acquire the source lease and adopt any completed rotation before staging auth.
     #[cfg(target_os = "linux")]
-    let (codex_auth_lease, codex_auth_refresh) = match codex_auth.as_ref() {
+    let mut codex_auth = codex_auth;
+    #[cfg(target_os = "linux")]
+    let (codex_auth_lease, codex_auth_refresh) = match codex_auth.as_mut() {
         Some(auth) => {
-            let (lease, refresh) = codex_auth_writeback::CodexAuthLease::enter_claiming_refresh(
-                &auth.path,
-                &auth.bytes,
+            match codex_auth_writeback::CodexAuthLease::enter_claiming_refresh(
+                auth,
                 staged_codex_home.as_deref(),
-                std::time::SystemTime::now(),
-            );
-            (Some(lease), refresh)
+                codex_launch_deadline,
+                cancellation,
+            ) {
+                Ok((lease, refresh)) => (Some(lease), refresh),
+                Err(error) => {
+                    use codex_auth_writeback::CodexAuthAdmissionInterruption;
+
+                    report.duration_ms = duration_millis(started.elapsed());
+                    if let Some(interruption) =
+                        error.downcast_ref::<CodexAuthAdmissionInterruption>()
+                    {
+                        report.timed_out =
+                            *interruption == CodexAuthAdmissionInterruption::TimedOut;
+                        record_external_error(&mut report, interruption.to_string());
+                    } else {
+                        record_environment_failure(
+                            &mut report,
+                            EnvironmentFailureCategory::ProbeFailed,
+                            Some(EnvironmentRequirement::configuration(
+                                EnvironmentConfiguration::CodexAuthFile,
+                            )),
+                            format!(
+                                "Codex auth launch admission failed: {}",
+                                sanitized_codex_auth_validation_summary(&error)
+                            ),
+                        );
+                    }
+                    return report;
+                }
+            }
         }
         None => (None, false),
     };
