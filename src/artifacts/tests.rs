@@ -3545,6 +3545,64 @@ fn external_retention_recovers_base_intent_from_retained_payload_root() -> Resul
 
 #[cfg(target_os = "linux")]
 #[test]
+fn external_retention_replay_preserves_private_invocation_reservations() -> Result<()> {
+    with_external_artifact_test_repository(|repo| {
+        let family = RunArtifactFamily::Supervise;
+        let run_id = RunId::new("retention-pending-invocation")?;
+        let mut writer =
+            ArtifactRunWriter::reserve(repo, family, run_id.clone(), "mars-supervise")?;
+        let runtime = SafeRoot::open_or_create(repo.with_file_name("invocations"))?;
+        writer.bind_supervisor_invocation_runtime(runtime)?;
+        let scratch = writer.create_supervisor_invocation_scratch_dir("incoming")?;
+        let repository = discover_artifact_repository(repo)?;
+        let control = open_artifact_control(&repository, family, run_id.as_str(), false)?
+            .context("private artifact control")?;
+        let payload_root = open_existing_run_root(&repository, family)?;
+        let payload = payload_root.bind_existing_direct_child_directory(run_id.as_str())?;
+        let intent = ArtifactRetentionIntent {
+            run_id: run_id.as_str().to_string(),
+            payload_root: payload_root.identity().clone(),
+            payload: payload.identity().clone(),
+            control_runs: control.runs.identity().clone(),
+            control_run: control.run.identity().clone(),
+            quarantine: retention_item_quarantine_name(run_id.as_str(), payload.identity())?
+                .into_string()
+                .expect("UTF-8 retention quarantine name"),
+        };
+        drop(writer);
+        AtomicStateWriter::write_direct(
+            &control.root,
+            RETENTION_INTENT,
+            &serde_json::to_vec(&intent)?,
+        )?;
+        let cleanup = crate::safe_state::quarantined_direct_child_cleanup_name(
+            run_id.as_str(),
+            &intent.control_run,
+        )?;
+        let recovering = control.runs.path().join(cleanup);
+        for control_path in [control.run.path(), recovering.as_path()] {
+            if control_path == recovering.as_path() {
+                fs::rename(control.run.path(), &recovering)?;
+            }
+            let error = prune_runs(repo, family, 0, false)
+                .err()
+                .context("prune replay must refuse an unresolved invocation")?;
+            assert!(format!("{error:#}").contains(
+                "retention recovery refuses unresolved private supervisor invocation scratch"
+            ));
+            assert!(payload.path().is_dir());
+            assert!(control_path
+                .join(invocation_recovery_name(Path::new("incoming")))
+                .is_dir());
+            assert!(scratch.path().is_dir());
+            assert!(read_retention_intent(&control.root)?.is_some());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn retention_intent_recovers_orphan_proofs_in_payload_and_control_roots() -> Result<()> {
     for control_crash in [false, true] {
         let temp = TempDir::new()?;

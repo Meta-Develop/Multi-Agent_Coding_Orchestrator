@@ -246,7 +246,9 @@ fn retention_finalization_evidence(
     let external = external_artifact_selection(repository)?;
     let private_invocation_pending = if external && family == RunArtifactFamily::Supervise {
         private_invocation_reservations_present(
-            open_artifact_control(repository, family, run_id, false)?.as_ref(),
+            open_artifact_control(repository, family, run_id, false)?
+                .as_ref()
+                .map(|control| &control.run),
         )?
     } else {
         false
@@ -392,10 +394,32 @@ fn recover_external_artifact_retention(
     let payload_root = bound_retention_payload_root(&intent, &roots, Some(&runs))?;
     // A source that still exists may have a live holder. Never infer quiescence
     // from the Windows payload's absence alone.
-    let held = if runs.direct_child_exists(&intent.run_id)? {
-        let binding = runs.bind_existing_direct_child_directory(&intent.run_id)?;
-        let run = SafeRoot::open_existing(binding.path())?;
-        binding.verify(&runs)?;
+    let cleanup_name = crate::safe_state::quarantined_direct_child_cleanup_name(
+        &intent.run_id,
+        &intent.control_run,
+    )?;
+    let held_run = match (
+        runs.direct_child_exists(&intent.run_id)?,
+        runs.direct_child_exists(&cleanup_name)?,
+    ) {
+        (true, true) => bail!("retention control run exists at both recovery coordinates"),
+        (true, false) => {
+            let binding = runs.bind_existing_direct_child_directory(&intent.run_id)?;
+            let run = SafeRoot::open_existing(binding.path())?;
+            binding.verify(&runs)?;
+            Some(run)
+        }
+        (false, true) => {
+            #[cfg(target_os = "linux")]
+            {
+                crate::safe_state::inspect_quarantine_payload_root(&runs, &cleanup_name)?
+            }
+            #[cfg(not(target_os = "linux"))]
+            bail!("external retention cleanup requires Linux quarantine verification");
+        }
+        (false, false) => None,
+    };
+    let held = if let Some(run) = held_run {
         if run.identity() != &intent.control_run {
             bail!("retention control run identity changed");
         }
@@ -405,6 +429,12 @@ fn recover_external_artifact_retention(
             RETENTION_LOCK_FILE
         };
         let lock = BoundArtifactLock::acquire(&run, name)?;
+        lock.verify(&run)?;
+        if family.authenticated() == Some(RunArtifactFamily::Supervise)
+            && private_invocation_reservations_present(Some(&run))?
+        {
+            bail!("retention recovery refuses unresolved private supervisor invocation scratch");
+        }
         lock.verify(&run)?;
         Some((run, lock))
     } else {

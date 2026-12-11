@@ -1008,6 +1008,7 @@ pub(crate) fn require_supervisor_runtime_binding(
     };
     let roots = validate_external_supervisor_runtime(&root.selection, binding, worktree_root)?;
     context.revalidate()?;
+    roots.revalidate()?;
     #[cfg(target_os = "linux")]
     {
         Ok(Some(roots.runtime))

@@ -568,19 +568,17 @@ fn invocation_recovery_name(name: &Path) -> String {
 }
 
 fn ensure_no_private_invocation_reservations(control: Option<&ArtifactControl>) -> Result<()> {
-    if private_invocation_reservations_present(control)? {
+    if private_invocation_reservations_present(control.map(|control| &control.run))? {
         bail!("unresolved private supervisor invocation scratch requires recovery");
     }
     Ok(())
 }
 
-fn private_invocation_reservations_present(control: Option<&ArtifactControl>) -> Result<bool> {
-    let Some(control) = control else {
+fn private_invocation_reservations_present(run: Option<&SafeRoot>) -> Result<bool> {
+    let Some(run) = run else {
         return Ok(false);
     };
-    let names = control
-        .run
-        .direct_child_names_bounded(MAX_ARTIFACT_SCRATCH_DIRECTORIES + 16)?;
+    let names = run.direct_child_names_bounded(MAX_ARTIFACT_SCRATCH_DIRECTORIES + 16)?;
     Ok(names.iter().any(|name| {
         name.to_string_lossy()
             .starts_with(INVOCATION_RECOVERY_PREFIX)
