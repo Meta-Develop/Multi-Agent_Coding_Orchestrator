@@ -98,7 +98,9 @@ index and worktree changes. Symlinks, gitlinks, reserved metadata and credential
 paths, and ambiguous cross-platform paths refuse before launch.
 Fresh snapshots allow 2 MiB per file, 2,048 regular files and 48 MiB of decoded
 source, with an 8 MiB packed bundle cap and a 64 MiB protocol frame cap. Reviewed
-SSH transport limits can tighten those bounds. Recovery uses predecessor
+SSH transport limits can tighten those bounds. The helper enforces the packed
+limit before indexing and checks decoded size on the selected tree. A decoded
+resource bound during pack indexing remains open. Recovery uses predecessor
 staging only when it reproduces the authenticated checkpoint request.
 An updated helper can discard a confirmed predecessor stage by its exact
 identity without receiving the old input bytes. A launch intent prevents

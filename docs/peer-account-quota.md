@@ -62,10 +62,12 @@ SSH authentication remains host-local; the ledger stores numeric references,
 allowance units and timestamps only.
 
 Admission reserves under one stable kernel lock and publishes an fsynced atomic
-snapshot before returning. Immediately before provider invocation the supervisor
-durably claims that reservation. For explicit SSH placement, the claim also
-binds the reservation to the supervisor's SSH attempt digest on the authority.
-A claim is one-shot across process restart.
+snapshot before returning. Explicit SSH placement reserves and claims shared
+allowance immediately before a fresh launch, after staging and preflight.
+The authority binds the claim to the supervisor's SSH attempt digest.
+Authenticated recovery of a submitted or launched attempt reuses its original
+custody without reserving fresh shared allowance. A claim is one-shot across
+process restart.
 Lost replies, interrupted dispatch, stale observations, revoked pairing and
 unreachable authority fail closed. A reservation is not an expiring lease: its
 timeout cannot create capacity while work might still run. Changing the runtime
@@ -73,7 +75,9 @@ after reserving cannot bypass the original account guard.
 
 Dropped, never-claimed reservations attempt an idempotent zero-use cancellation.
 Once claim I/O is attempted, automated cancellation is disabled even if its reply
-is lost or no provider starts. Claimed work retains its hold until a trusted local
+is lost or cancellation prevents submission after the claim. In that window the
+authority retains the hold because it lacks trusted proof of whether submission
+occurred. Claimed work retains its hold until a trusted local
 account observer records final allowance consumption using
 `PeerQuotaStore::record_observed_usage` or settles directly with
 `PeerQuotaStore::settle_observed`. The coordinator's settlement request applies

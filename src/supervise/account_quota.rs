@@ -111,10 +111,6 @@ pub(crate) fn capture() -> Result<Option<SharedAccountDispatch>, PeerQuotaError>
 }
 
 impl SharedAccountDispatch {
-    pub(crate) fn has_route(&self, runtime: &str) -> bool {
-        self.routes.contains_key(runtime)
-    }
-
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, DispatchReservations>, PeerQuotaError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         loop {
@@ -144,6 +140,19 @@ impl SharedAccountDispatch {
             (runtime.to_owned(), DispatchClaim::Pending(reservation)),
         );
         Ok(())
+    }
+
+    pub(crate) fn reserve_and_claim_for_ssh(
+        &self,
+        id: u64,
+        runtime: &str,
+        attempt: QuotaAttempt,
+    ) -> Result<(), PeerQuotaError> {
+        if !self.routes.contains_key(runtime) {
+            return Err(PeerQuotaError::LedgerUnavailable);
+        }
+        self.reserve(id, runtime)?;
+        self.claim(id, runtime, Some(attempt))
     }
 
     pub(crate) fn claim(
@@ -195,6 +204,9 @@ impl SharedAccountDispatch {
             }
         };
         let route = &self.routes[&runtime];
+        // Even a locally journaled SSH rollback cannot refund a committed
+        // claim. The authority can correlate its attempt hash, but has no
+        // independent proof that the coordinator never submitted the launch.
         let receipt = match route.settle_claim(request) {
             Ok(None) => return Ok(None),
             Ok(Some(receipt)) => Some(receipt),

@@ -3709,6 +3709,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         budget_ledger,
         (assignment.role, launch_runtime),
         &command,
+        assignment_metadata.placed_ssh_runtime(&assignment.id, None),
         &context.cancellation,
     )? {
         DispatchBudgetAdmission::Admitted(reservation) => reservation,
@@ -4591,7 +4592,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             return Err(error);
         }
     };
-    if let Err(error) = budget_reservation.mark_invoked_for_placement(
+    if let Err(error) = budget_reservation.mark_invoked_for_executor(
         launch_runtime,
         assignment_metadata,
         &assignment.id,
@@ -4618,6 +4619,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         launch_runtime,
     ) {
         (true, _) => {
+            let placed_runtime = assignment_metadata.placed_ssh_runtime(&assignment.id, None);
             if let Some(state) = release_state {
                 state.store(2, Ordering::Release);
             }
@@ -4637,7 +4639,9 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                     cancellation,
                     None,
                     *external_runner,
-                    &|identity| budget_reservation.claim_before_ssh_launch(identity),
+                    &|identity| {
+                        budget_reservation.claim_before_ssh_launch(identity, placed_runtime)
+                    },
                 )
             }));
             match result {
@@ -7883,6 +7887,7 @@ fn prepare_parent_auditor<'a>(
         budget_ledger,
         (AgentRole::Auditor, launch_runtime),
         &auditor_command,
+        None,
         &context.cancellation,
     )? {
         DispatchBudgetAdmission::Admitted(reservation) => reservation,

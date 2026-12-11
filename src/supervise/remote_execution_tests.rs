@@ -1078,6 +1078,77 @@ fn confirmed_predecessor_discards_after_crash_before_launch_intent() -> Result<(
 
 #[cfg(target_os = "linux")]
 #[test]
+fn cancelled_predecessor_recovers_lost_discard_by_confirmed_stage_identity() -> Result<()> {
+    let (fixture, current, predecessor) = predecessor_candidate_fixture()?;
+    // The predecessor staged the worktree, while the updated route pins HEAD.
+    fs::write(
+        fixture.command.cwd.join("src/lib.rs"),
+        b"predecessor worktree edit\n",
+    )?;
+    let scopes = [PathBuf::from("src")];
+    let dispatch = |host: &SupervisedSshHost, admit: &dyn Fn() -> Result<()>| {
+        let custody = std::cell::Cell::new(LaunchCustody::Submitted);
+        let error = host
+            .dispatch
+            .dispatch(
+                &fixture.repo,
+                fixture.identity(),
+                &scopes,
+                &fixture.command,
+                &ProcessCancellation::new(),
+                admit,
+                &|| panic!("a cancelled stage must not reach launch admission"),
+                &custody,
+            )
+            .unwrap_err();
+        assert_eq!(custody.get(), LaunchCustody::NotStarted);
+        error
+    };
+
+    let session = SessionId::new("predecessor-session")?;
+    let workspace = WorkspaceId::new("predecessor-workspace")?;
+    {
+        let mut observed = fixture.transport.0.lock().unwrap();
+        observed.lost_discard = true;
+        observed.stage_identity = Some((session.clone(), workspace.clone()));
+    }
+    let error = dispatch(&predecessor, &|| {
+        if !fixture.transport.0.lock().unwrap().stages.is_empty() {
+            bail!("peer capacity refused after staging");
+        }
+        Ok(())
+    });
+    assert!(format!("{error:#}").contains("cleanup requires identical-attempt reconciliation"));
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.checkpoint.unwrap().is_cancelled_before_launch());
+    assert!(replay.cancelled && replay.discard_required && !replay.stage_discarded);
+
+    for _ in 0..2 {
+        let error = dispatch(&current, &|| panic!("discard must not readmit the attempt"));
+        assert!(format!("{error:#}").contains("predecessor stage discarded"));
+    }
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.checkpoint.unwrap().is_cancelled_before_launch());
+    assert!(replay.stage_discarded);
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert_eq!(observed.discards, observed.stages);
+    let [discard] = observed.confirmed_discards.as_slice() else {
+        panic!("expected one identity-only discard");
+    };
+    assert_eq!(discard.stage_key, *observed.stages[0].stage.key());
+    assert_eq!(
+        discard.staged.assignment(),
+        observed.stages[0].stage.identity()
+    );
+    assert_eq!(discard.staged.session_id(), &session);
+    assert_eq!(discard.staged.workspace_id(), &workspace);
+    assert!(observed.launches.is_empty() && observed.statuses.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn fresh_candidate_sync_rollback_preserves_collection_until_retry() -> Result<()> {
     let (fixture, host) = candidate_fixture()?;
     let candidate_dir = Repository::open(&fixture.repo)?

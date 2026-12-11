@@ -851,6 +851,7 @@ fn validate_migration_history(instance: &str, records: &[MigratedJournalRecord])
 #[derive(Default)]
 struct SshJournalReplay {
     checkpoint: Option<SupervisedCheckpoint>,
+    confirmed_stage: Option<SupervisedCheckpoint>,
     collection: Option<DurableCollection>,
     terminal_rejection: Option<CollectionReceipt>,
     pending_collection: Option<(Vec<u8>, usize)>,
@@ -882,6 +883,17 @@ impl SshJournalReplay {
         }
         let checkpoint = self.checkpoint.as_ref().unwrap_or(&intent.checkpoint);
         LaunchCustody::from_checkpoint(checkpoint.may_have_launched())
+    }
+
+    fn predecessor_stage_for_discard(&self) -> Option<&SupervisedCheckpoint> {
+        let checkpoint = self.checkpoint.as_ref().or(self.confirmed_stage.as_ref())?;
+        if checkpoint.has_confirmed_unlaunched_stage() {
+            return Some(checkpoint);
+        }
+        if self.cancelled && self.discard_required && checkpoint.is_cancelled_before_launch() {
+            return self.confirmed_stage.as_ref();
+        }
+        None
     }
 }
 
@@ -923,7 +935,13 @@ fn replay_ssh_history<'a>(
     let mut collection_workspace = None;
     let mut collection_cleanup_key_stage_verified = false;
     let mut committed_checkpoint = None;
-    let mut replay = SshJournalReplay::default();
+    let mut replay = SshJournalReplay {
+        confirmed_stage: intent
+            .checkpoint
+            .has_confirmed_unlaunched_stage()
+            .then(|| intent.checkpoint.clone()),
+        ..SshJournalReplay::default()
+    };
     let mut lineage = intent.checkpoint.clone();
     let mut observed_checkpoint_cleanup_key = intent.checkpoint.cleanup_key().cloned();
     for (phase, subject, payload) in records {
@@ -1196,6 +1214,9 @@ fn replay_ssh_history<'a>(
             // Checkpoints without identities cannot erase prior observations.
             if checkpoint.execution_lineage_depth() > lineage.execution_lineage_depth() {
                 lineage = checkpoint.clone();
+            }
+            if checkpoint.has_confirmed_unlaunched_stage() {
+                replay.confirmed_stage = Some(checkpoint.clone());
             }
             if let Some(key) = checkpoint.cleanup_key() {
                 observed_checkpoint_cleanup_key = Some(key.clone());
@@ -1585,7 +1606,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             Ok((attempt, frozen_manifest))
         };
         let mut used_legacy_recovery = false;
-        let mut discard_predecessor_stage = false;
+        let mut discard_predecessor_stage = None;
         let mut prepared = self
             .coordinator
             .prepare_for_scopes(command, scopes)
@@ -1598,15 +1619,11 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 .as_ref()
                 .is_ok_and(|(attempt, _)| attempt.matches_checkpoint_request(&intent.checkpoint));
             if !matches_current {
-                let confirmed_stage = replay
-                    .checkpoint
-                    .as_ref()
-                    .unwrap_or(&intent.checkpoint)
-                    .has_confirmed_unlaunched_stage();
+                let confirmed_stage = replay.predecessor_stage_for_discard();
                 let recovery = if noncanonical {
                     self.coordinator
                         .prepare_legacy_head_recovery_for_scopes(command, scopes)?
-                } else if !confirmed_stage
+                } else if confirmed_stage.is_none()
                     && replay.launch_custody(intent) == LaunchCustody::NotStarted
                 {
                     // A prepared or uncertain predecessor has no confirmed stage to discard.
@@ -1620,7 +1637,9 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     if recovered.0.matches_checkpoint_request(&intent.checkpoint) {
                         prepared = Ok(recovered);
                         used_legacy_recovery = noncanonical;
-                        discard_predecessor_stage = !noncanonical && confirmed_stage;
+                        if !noncanonical {
+                            discard_predecessor_stage = confirmed_stage.cloned();
+                        }
                     }
                 }
             }
@@ -1666,6 +1685,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             && (used_legacy_recovery || replay.collection.is_some());
         let SshJournalReplay {
             checkpoint,
+            confirmed_stage: _,
             collection,
             terminal_rejection,
             pending_collection,
@@ -1696,10 +1716,11 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 .map(|bytes| (bytes, collection_binding.as_ref())),
             used_legacy_recovery,
         )?;
-        if discard_predecessor_stage {
+        if let Some(stage) = discard_predecessor_stage {
             if !stage_discarded {
-                // Keep the authenticated Staged identity across lost replies. The
-                // helper checks its own launch intent before removing anything.
+                // Restore the stage in memory for identity-only discard. Journal
+                // progress keeps the last disposition, including cancellation.
+                attempt.restore_checkpoint(&stage, None, false)?;
                 let mut progress = Progress {
                     checkpoint,
                     receipt: "cancelled stage cleanup intent".into(),

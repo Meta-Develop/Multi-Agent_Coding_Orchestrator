@@ -11,6 +11,37 @@ impl AssignmentMetadata {
             .cloned()
             .unwrap_or_default()
     }
+
+    fn ssh_host(
+        &self,
+        selection: &ExecutorSelection,
+        assignment_id: &str,
+        worker_id: Option<&str>,
+    ) -> Option<&remote_execution::SupervisedSshHost> {
+        self.ssh_hosts
+            .iter()
+            .filter(|host| host.peer_assignment().is_some())
+            .chain(
+                self.ssh_hosts
+                    .iter()
+                    .filter(|host| host.peer_assignment().is_none()),
+            )
+            .find(|host| {
+                host.selection() == selection && host.matches_assignment(assignment_id, worker_id)
+            })
+    }
+
+    pub(super) fn placed_ssh_runtime(
+        &self,
+        assignment_id: &str,
+        worker_id: Option<&str>,
+    ) -> Option<&str> {
+        let selection = self.executor(assignment_id, worker_id);
+        selection.ssh_target()?;
+        self.ssh_host(&selection, assignment_id, worker_id)
+            .and_then(|host| host.peer_assignment())
+            .map(|request| request.runtime.as_str())
+    }
 }
 
 pub(super) fn parse_assignment_executor(
@@ -130,21 +161,7 @@ pub(super) fn validate_assignment_executors_pre_dispatch(
 ) -> Result<()> {
     for ((assignment_id, worker_id), selection) in &metadata.executors {
         if let Some(target) = selection.ssh_target() {
-            if let Some(host) = metadata
-                .ssh_hosts
-                .iter()
-                .filter(|host| host.peer_assignment().is_some())
-                .chain(
-                    metadata
-                        .ssh_hosts
-                        .iter()
-                        .filter(|host| host.peer_assignment().is_none()),
-                )
-                .find(|host| {
-                    host.selection() == selection
-                        && host.matches_assignment(assignment_id, worker_id.as_deref())
-                })
-            {
+            if let Some(host) = metadata.ssh_host(selection, assignment_id, worker_id.as_deref()) {
                 host.validate_trust()?;
                 continue;
             }
@@ -182,18 +199,7 @@ pub(super) fn dispatch_assignment_external(
         return Ok(local(command, cancellation, review));
     }
     let host = metadata
-        .ssh_hosts
-        .iter()
-        .filter(|host| host.peer_assignment().is_some())
-        .chain(
-            metadata
-                .ssh_hosts
-                .iter()
-                .filter(|host| host.peer_assignment().is_none()),
-        )
-        .find(|host| {
-            host.selection() == &selection && host.matches_assignment(assignment_id, worker_id)
-        })
+        .ssh_host(&selection, assignment_id, worker_id)
         .context("selected SSH target has no trusted supervised dispatch configuration")?;
     if review.is_some() {
         bail!("SSH dispatch cannot substitute for hosted pre-action review authority");

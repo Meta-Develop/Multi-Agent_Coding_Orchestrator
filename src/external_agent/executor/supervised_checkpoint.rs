@@ -199,6 +199,10 @@ impl SupervisedCheckpoint {
         matches!(self.state, ResumeState::Staged(_))
     }
 
+    pub(crate) fn is_cancelled_before_launch(&self) -> bool {
+        matches!(self.state, ResumeState::Cancelled)
+    }
+
     pub(crate) fn may_start_collection(&self) -> bool {
         matches!(
             self.state,
