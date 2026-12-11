@@ -589,38 +589,48 @@ class LauncherTests(unittest.TestCase):
         checkout = home + '/.local'
         checkout_mars = checkout + '/bin/mars'
         outside_mars = '/srv/other/bin/mars'
-        targets = {'/mnt/c/checkout alias': checkout, DEFAULT_GUEST_MARS: checkout_mars,
+        alias = '/mnt/c/checkout alias/nested'
+        nested = checkout + '/projects/example'
+        marker = checkout + '/.git'
+        targets = {alias: nested, DEFAULT_GUEST_MARS: checkout_mars,
                    '/usr/bin/mars': outside_mars}
-        trusted = Mock(side_effect=lambda path, owners: path in {
-            checkout_mars, outside_mars, '/bin/mars'})
         guest = {'__name__': 'guest_lookup'}
         exec(RUN.GUEST_MARS_LOOKUP, guest)
         paths = Mock(wraps=posixpath)
         paths.realpath.side_effect = lambda path: targets.get(path, path)
-        paths.isdir.return_value = True
+        trusted = Mock()
         guest.update(os=SimpleNamespace(path=paths, environ={
             'PATH': checkout + '/bin:/srv/other/bin', 'HOME': '/srv/other'}),
             glob=Mock(return_value=[]), trusted_file=trusted)
-
-        self.assertEqual(guest['find_mars']('/mnt/c/checkout alias', home, 1000), '/bin/mars')
-        checked = [probe.args[0] for probe in trusted.call_args_list]
-        self.assertNotIn(checkout_mars, checked)
-        self.assertNotIn(outside_mars, checked)
-        trusted.assert_called_with('/bin/mars', {0})
-
-        trusted.side_effect = lambda path, owners: path in {checkout_mars, outside_mars}
 
         def run_lookup(argv, **kwargs):
             selected = guest['find_mars'](argv[-1], home, 1000)
             return SimpleNamespace(returncode=0 if selected else 1, stdout=selected or '')
 
-        runner = Mock(side_effect=run_lookup)
-        code, _, errors = self.cli(repo='/mnt/c/checkout alias', run=runner,
-                                   arguments=['run', 'plan.json'], resolve_default=True)
-        self.assertEqual(code, 1)
-        self.assertIn('No trusted default WSL MARS', errors[-1]['error'])
-        runner.assert_called_once()
-        self.parity.assert_not_called()
+        for linked_worktree in (False, True):
+            with self.subTest(linked_worktree=linked_worktree):
+                directories = {nested} if linked_worktree else {nested, marker}
+                files = {marker} if linked_worktree else set()
+                paths.isdir.side_effect = directories.__contains__
+                paths.isfile.side_effect = files.__contains__
+                trusted.reset_mock()
+                trusted.side_effect = lambda path, owners: path in {
+                    checkout_mars, outside_mars, '/bin/mars'}
+
+                self.assertEqual(guest['find_mars'](alias, home, 1000), '/bin/mars')
+                checked = [probe.args[0] for probe in trusted.call_args_list]
+                self.assertNotIn(checkout_mars, checked)
+                self.assertNotIn(outside_mars, checked)
+                trusted.assert_called_with('/bin/mars', {0})
+
+                trusted.side_effect = lambda path, owners: path in {checkout_mars, outside_mars}
+                runner = Mock(side_effect=run_lookup)
+                code, _, errors = self.cli(repo=alias, run=runner,
+                                           arguments=['run', 'plan.json'], resolve_default=True)
+                self.assertEqual(code, 1)
+                self.assertIn('No trusted default WSL MARS', errors[-1]['error'])
+                runner.assert_called_once()
+                self.parity.assert_not_called()
 
     def test_default_guest_lookup_keeps_standard_user_and_nix_installs(self):
         home = '/home/operator'
@@ -628,7 +638,8 @@ class LauncherTests(unittest.TestCase):
         guest = {'__name__': 'guest_lookup'}
         exec(RUN.GUEST_MARS_LOOKUP, guest)
         paths = Mock(wraps=posixpath)
-        paths.isdir.return_value = True
+        paths.isdir.side_effect = lambda path: path == '/srv/checkout'
+        paths.isfile.return_value = False
         guest.update(os=SimpleNamespace(path=paths), glob=Mock(return_value=[]))
         for candidate, physical in (
                 (home + '/.local/bin/mars', home + '/.local/bin/mars'),

@@ -148,6 +148,18 @@ def find_mars(repo, home, uid):
     repo = os.path.realpath(repo)
     if not os.path.isdir(repo):
         return None
+    # A nested --repo still selects its enclosing checkout. A linked worktree
+    # has a .git file, and the exclusion belongs here, where that file lives.
+    directory = repo
+    while True:
+        marker = os.path.join(directory, '.git')
+        if os.path.isdir(marker) or os.path.isfile(marker):
+            repo = directory
+            break
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            break
+        directory = parent
     home = os.path.realpath(home)
     user_installs = [os.path.join(home, suffix) for suffix in ('.local/bin/mars', '.cargo/bin/mars')]
     system_installs = ['/usr/local/bin/mars', '/usr/bin/mars', '/bin/mars']

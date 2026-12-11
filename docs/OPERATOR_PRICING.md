@@ -38,8 +38,10 @@ Do not replace its placeholders with guessed rates or catalog zeroes.
    and sorts model keys, rejects duplicate keys, normalizes negative zero and
    serializes finite f64 rates in field order as UTF-8 JSON without a trailing
    newline. Hashing arbitrary pretty JSON can produce the wrong digest.
-5. Validate the completed authored plan with `mars plan plan.json
-   --json` before running it with the intended USD limits. The schema checks
+5. Run `mars --help` with the selected binary. Continue only if its `Commands`
+   section lists `plan` as a top-level command. Use the same binary to validate
+   the completed authored plan with `mars plan plan.json --json` before running
+   it with the intended USD limits. The schema checks
    structure; Rust validation additionally checks calendar dates, scope/rate
    coverage, duplicate fields, supported billing and the digest. Runtime
    admission checks the current UTC date and selected account scope.
