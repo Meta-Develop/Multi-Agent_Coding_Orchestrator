@@ -238,6 +238,8 @@ impl PeerQuotaStore {
         units: u64,
         now: u64,
     ) -> Result<PeerAdmissionRequest, PeerQuotaError> {
+        #[cfg(all(test, target_os = "linux"))]
+        let now = NEXT_RESERVE_TIME_FOR_TEST.take().unwrap_or(now);
         self.access(true, |snapshot| {
             let id = snapshot
                 .next_reservation_id
@@ -336,6 +338,16 @@ impl PeerQuotaStore {
                 .reconcile_account(account, ceiling, used, observed_at)
         })
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static NEXT_RESERVE_TIME_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_next_reserve_time_for_test(now: u64) {
+    assert!(NEXT_RESERVE_TIME_FOR_TEST.replace(Some(now)).is_none());
 }
 
 #[cfg(all(test, unix))]

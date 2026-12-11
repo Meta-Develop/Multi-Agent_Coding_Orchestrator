@@ -194,6 +194,158 @@ fn runtime_binding_refuses_partial_role_mismatch_fake_and_nonterminal_arms() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn paid_comparison_refuses_insufficient_pricing_before_reservation() {
+    use crate::llm::{pricing_contract::price_map_sha256, provider::ModelPricing};
+
+    let manifest = pilot_manifest();
+    let mut baseline_only = manifest.clone();
+    baseline_only.profiles.truncate(1);
+    let mut inherited_grok = manifest.clone();
+    inherited_grok.profiles.remove(0);
+    for profile in &mut inherited_grok.profiles {
+        profile.worker_runtime = None;
+    }
+    let (_source, source_repo, base_commit) = init_committed_source_repo("baseline");
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = direct_plan(dir.path());
+    let mut plan: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let (_artifact, artifact_repo) = artifact_owner();
+    let mut request = real_provider_request(
+        HeldOutExplicitSourceBaseline {
+            source_repo,
+            base_commit,
+        },
+        path,
+    );
+    request.runtime = SupervisorRuntime::Codex;
+    let grok = fixture_runtime_executable(dir.path(), "grok-bin");
+    request
+        .additional_runtime_executables
+        .push(HeldOutAdditionalRuntimeBinding {
+            runtime: SupervisorRuntime::Grok,
+            executable: grok.clone(),
+        });
+    let _runtime_bindings = crate::supervise::bind_explicit_runtime_executables(
+        &request.source.source_repo,
+        &crate::orchestrator::RunId::new("held-out-runtime-binding-preflight").unwrap(),
+        request.runtime,
+        &request.runtime_executable,
+        &[(SupervisorRuntime::Grok, grok)],
+    )
+    .unwrap();
+
+    let error =
+        super::super::executed_experiment::run_held_out_real_provider_experiment_with_admission(
+            &inherited_grok,
+            request.clone(),
+            &artifact_repo,
+            || panic!("inherited Grok must refuse before reservation or paid dispatch"),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires an operator pricing contract"),
+        "{error:#}"
+    );
+    no_reserved_runs(&artifact_repo);
+
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fixtures/schemas/operator-pricing-plan-v1.valid.json"
+    ))
+    .unwrap();
+    let rate: ModelPricing =
+        serde_json::from_value(fixture["model_pricing"]["synthetic-fixture-model"].clone())
+            .unwrap();
+    let plan_id = fixture["pricing_plan_id"].as_str().unwrap();
+    let codex_scope = ("codex", "gpt-6.1-sol", plan_id);
+    let exact_grok = [("grok", "grok-4.6", plan_id), ("grok", "grok-4.7", plan_id)];
+    for (comparison, grok_scopes, expected) in [
+        (
+            &manifest,
+            &[][..],
+            "sol-grok-4.6' worker has no operator pricing scope",
+        ),
+        (
+            &manifest,
+            &[("codex", "grok-4.6", plan_id), exact_grok[1]][..],
+            "sol-grok-4.6' worker has no operator pricing scope",
+        ),
+        (
+            &manifest,
+            &[exact_grok[0], ("grok", "grok-4.7", "other-plan")][..],
+            "sol-grok-4.7' worker has no operator pricing scope",
+        ),
+        (
+            &manifest,
+            &exact_grok[..],
+            "pricing is unsupported for runtime 'grok', model 'grok-4.6'",
+        ),
+        (
+            &inherited_grok,
+            &exact_grok[..],
+            "pricing is unsupported for runtime 'grok', model 'grok-4.6'",
+        ),
+        (
+            &baseline_only,
+            &[][..],
+            "cannot verify exact operator pricing coverage for the bound account",
+        ),
+    ] {
+        let mut prices = BTreeMap::new();
+        let mut scopes = Vec::new();
+        for (runtime, model, scope_plan) in
+            std::iter::once(codex_scope).chain(grok_scopes.iter().copied())
+        {
+            prices.insert(model.to_string(), rate);
+            scopes.push(json!({
+                "runtime": runtime,
+                "model": model,
+                "account_id": "synthetic-fixture-account",
+                "plan_id": scope_plan,
+            }));
+        }
+        let mut contract = fixture["pricing_contract"].clone();
+        contract["scopes"] = json!(scopes);
+        contract["price_map_sha256"] = json!(price_map_sha256(&prices).unwrap());
+        plan["pricing_contract"] = contract;
+        plan["model_pricing"] = json!(prices);
+        plan["pricing_plan_id"] = json!(plan_id);
+        fs::write(&request.provider_plan, serde_json::to_vec(&plan).unwrap()).unwrap();
+
+        let error =
+            super::super::executed_experiment::run_held_out_real_provider_experiment_with_admission(
+                comparison,
+                request.clone(),
+                &artifact_repo,
+                || panic!("pricing must refuse before the reservation hook or any paid dispatch"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+        no_reserved_runs(&artifact_repo);
+    }
+
+    // Omitted runtime overrides still admit a legacy single-provider run to the reservation hook.
+    baseline_only.profiles[0].worker_runtime = None;
+    plan["assignments"][0]["runtime"] = json!("codex");
+    for key in ["pricing_contract", "model_pricing", "pricing_plan_id"] {
+        plan.as_object_mut().unwrap().remove(key);
+    }
+    fs::write(&request.provider_plan, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let error =
+        super::super::executed_experiment::run_held_out_real_provider_experiment_with_admission(
+            &baseline_only,
+            request,
+            &artifact_repo,
+            || anyhow::bail!("legacy run reached the reservation hook"),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "legacy run reached the reservation hook");
+    no_reserved_runs(&artifact_repo);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn cross_runtime_unknown_identity_withholds_later_paid_cells_and_rejects_tampering() {
     let manifest = pilot_manifest();
     let (_source, source_repo, base_commit) = init_committed_source_repo("baseline");
@@ -236,6 +388,18 @@ fn cross_runtime_unknown_identity_withholds_later_paid_cells_and_rejects_tamperi
         &[(SupervisorRuntime::Grok, grok)],
     )
     .unwrap();
+    let missing_pricing =
+        super::super::executed_experiment::run_held_out_real_provider_experiment_with_admission(
+            &manifest,
+            request.clone(),
+            &artifact_repo,
+            || anyhow::bail!("test barrier before reservation or provider dispatch"),
+        )
+        .unwrap_err();
+    assert!(missing_pricing
+        .to_string()
+        .contains("requires an operator pricing contract"));
+    no_reserved_runs(&artifact_repo);
     let results =
         super::super::executed_experiment::run_held_out_real_provider_experiment_with_dispatch(
             &manifest,
@@ -246,7 +410,7 @@ fn cross_runtime_unknown_identity_withholds_later_paid_cells_and_rejects_tamperi
                 let plan: serde_json::Value =
                     serde_json::from_slice(&fs::read(options.plan_file).unwrap()).unwrap();
                 assert_eq!(plan["assignments"][0]["runtime"], "codex");
-                anyhow::bail!("no provider invocation in offline test")
+                anyhow::bail!("synthetic predispatch refusal: provider credentials revoked")
             },
         )
         .unwrap();
@@ -272,6 +436,12 @@ fn cross_runtime_unknown_identity_withholds_later_paid_cells_and_rejects_tamperi
         .as_ref()
         .unwrap()
         .contains("paid cell withheld"));
+    assert!(results.runs[0]
+        .failure
+        .as_deref()
+        .unwrap()
+        .contains("credentials revoked"));
+    assert!(results.observation_pareto_frontier.is_empty());
     let mut runs = results.runs.clone();
     runs[1].profile_binding.as_mut().unwrap().comparison_sha256 = "0".repeat(64);
     assert!(
@@ -381,6 +551,7 @@ enum IdentityReceiptCase {
     WrongRun,
     WrongReportRun,
     Grok,
+    GrokModelOnly,
     LegacyGrok,
     LabelsOnly,
 }
@@ -402,7 +573,9 @@ fn identity_receipt_experiment(case: IdentityReceiptCase) -> (ExecutedExperiment
         profile.worker_runtime = template.worker_runtime;
         if matches!(
             case,
-            IdentityReceiptCase::Grok | IdentityReceiptCase::LegacyGrok
+            IdentityReceiptCase::Grok
+                | IdentityReceiptCase::GrokModelOnly
+                | IdentityReceiptCase::LegacyGrok
         ) {
             profile.worker_runtime = Some(SupervisorRuntime::Grok);
             profile
@@ -426,7 +599,9 @@ fn identity_receipt_experiment(case: IdentityReceiptCase) -> (ExecutedExperiment
     let grok = fixture_runtime_executable(plans.path(), "grok-bin");
     if matches!(
         case,
-        IdentityReceiptCase::Grok | IdentityReceiptCase::LegacyGrok
+        IdentityReceiptCase::Grok
+            | IdentityReceiptCase::GrokModelOnly
+            | IdentityReceiptCase::LegacyGrok
     ) {
         request
             .additional_runtime_executables
@@ -437,7 +612,9 @@ fn identity_receipt_experiment(case: IdentityReceiptCase) -> (ExecutedExperiment
     }
     let _runtime_bindings = (matches!(
         case,
-        IdentityReceiptCase::Grok | IdentityReceiptCase::LegacyGrok
+        IdentityReceiptCase::Grok
+            | IdentityReceiptCase::GrokModelOnly
+            | IdentityReceiptCase::LegacyGrok
     ))
     .then(|| {
         crate::supervise::bind_explicit_runtime_executables(
@@ -457,6 +634,9 @@ fn identity_receipt_experiment(case: IdentityReceiptCase) -> (ExecutedExperiment
             let mut writer = ArtifactRunWriter::reserve(&options.repo, RunArtifactFamily::Supervise, options.run_id.clone(), "synthetic-identity-test")?;
             let mut tamper_path = None;
             for (role, selection) in &plan.role_models {
+                if !matches!(role, AgentRole::Worker | AgentRole::Auditor) {
+                    continue; // The direct Worker pilot does not invoke every declared role.
+                }
                 let worker = *role == AgentRole::Worker;
                 let runtime = if worker { plan.assignments[0].runtime.unwrap() } else { options.runtime };
                 let attempts = if worker && case == IdentityReceiptCase::UnknownRetry { 2 } else { 1 };
@@ -495,7 +675,7 @@ fn identity_receipt_experiment(case: IdentityReceiptCase) -> (ExecutedExperiment
                             summary["runtime_identity"]["effort_basis"] = json!(basis);
                         }
                     }
-                    if worker && matches!(case, IdentityReceiptCase::Grok | IdentityReceiptCase::LegacyGrok) {
+                    if worker && matches!(case, IdentityReceiptCase::Grok | IdentityReceiptCase::GrokModelOnly | IdentityReceiptCase::LegacyGrok) {
                         summary = json!({"runtime_identity":{
                             "requested_model":selection.model,"requested_effort":selection.reasoning_effort,
                             "model":"grok-4.6-build","effort":null,
@@ -504,6 +684,9 @@ fn identity_receipt_experiment(case: IdentityReceiptCase) -> (ExecutedExperiment
                         if case == IdentityReceiptCase::LegacyGrok {
                             summary["runtime_identity"].as_object_mut().unwrap().remove("model_basis");
                             summary["runtime_identity"].as_object_mut().unwrap().remove("effort_basis");
+                        }
+                        if case == IdentityReceiptCase::GrokModelOnly {
+                            summary["runtime_identity"]["effort_basis"] = serde_json::Value::Null;
                         }
                     }
                     if (worker && case == IdentityReceiptCase::LabelsOnly) || attempt == 2 {
@@ -574,28 +757,46 @@ fn authenticated_codex_role_receipts_distinguish_legacy_settings_and_provider_re
         IdentityReceiptCase::ProviderReported,
     ] {
         let (results, calls) = identity_receipt_experiment(case);
+        assert_eq!(calls, 1, "matching identity cannot replace missing usage");
+        let run = &results.runs[0];
+        let binding = run.profile_binding.as_ref().unwrap();
+        let roles = binding
+            .applied_role_selections(run.measurements.as_ref().unwrap())
+            .unwrap();
         assert_eq!(
-            calls, 3,
-            "complete matching identity should not withhold the next cell"
+            roles.keys().copied().collect::<Vec<_>>(),
+            vec![AgentRole::Worker, AgentRole::Auditor]
         );
-        for run in &results.runs {
-            for role in run.profile_binding.as_ref().unwrap().roles.values() {
-                let reported = case == IdentityReceiptCase::ProviderReported;
-                assert_eq!(
-                    role.observed_model.as_deref(),
-                    reported.then_some("gpt-6.1-sol")
-                );
-                assert_eq!(role.observed_effort.as_deref(), reported.then_some("xhigh"));
-                let expected = if reported {
-                    crate::runtime_adapter::IdentityBasis::ProviderReported
-                } else {
-                    crate::runtime_adapter::IdentityBasis::Requested
-                };
-                assert_eq!(role.model_basis, Some(expected));
-                assert_eq!(role.effort_basis, Some(expected));
-                assert!(role.unavailable_reason.is_none());
-            }
+        for role in [AgentRole::Worker, AgentRole::Auditor] {
+            assert_eq!(
+                roles[&role],
+                (SupervisorRuntime::Codex, "gpt-6.1-sol", Some("xhigh"))
+            );
+            let role = &binding.roles[&role];
+            let reported = case == IdentityReceiptCase::ProviderReported;
+            assert_eq!(
+                role.observed_model.as_deref(),
+                reported.then_some("gpt-6.1-sol")
+            );
+            assert_eq!(role.observed_effort.as_deref(), reported.then_some("xhigh"));
+            let expected = if reported {
+                crate::runtime_adapter::IdentityBasis::ProviderReported
+            } else {
+                crate::runtime_adapter::IdentityBasis::Requested
+            };
+            assert_eq!(role.model_basis, Some(expected));
+            assert_eq!(role.effort_basis, Some(expected));
+            assert!(role.unavailable_reason.is_none());
         }
+        assert!(binding.roles[&AgentRole::Supervisor]
+            .unavailable_reason
+            .is_some());
+        assert!(results.runs[1]
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("complete process-observed usage is unavailable"));
+        assert!(results.observation_pareto_frontier.is_empty());
     }
 }
 
@@ -653,13 +854,38 @@ fn authenticated_role_receipts_missing_tampered_or_unknown_retry_stay_unknown() 
 fn authenticated_grok_role_receipt_uses_requested_effort_without_claiming_observation() {
     for case in [IdentityReceiptCase::Grok, IdentityReceiptCase::LegacyGrok] {
         let (results, calls) = identity_receipt_experiment(case);
-        assert_eq!(calls, 3);
-        let role = &results.runs[0].profile_binding.as_ref().unwrap().roles[&AgentRole::Worker];
+        assert_eq!(calls, 1);
+        let run = &results.runs[0];
+        let binding = run.profile_binding.as_ref().unwrap();
+        let role = &binding.roles[&AgentRole::Worker];
         assert_eq!(role.observed_model.as_deref(), Some("grok-4.6-build"));
         assert!(role.observed_effort.is_none() && role.unavailable_reason.is_none());
         assert_eq!(
             role.effort_basis,
             Some(crate::runtime_adapter::IdentityBasis::Requested)
         );
+        assert_eq!(
+            binding
+                .applied_role_selections(run.measurements.as_ref().unwrap())
+                .unwrap()[&AgentRole::Worker],
+            (SupervisorRuntime::Grok, "grok-4.6-build", Some("xhigh"))
+        );
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn witnessed_grok_model_does_not_fill_unknown_effort_from_the_manifest() {
+    let (results, calls) = identity_receipt_experiment(IdentityReceiptCase::GrokModelOnly);
+    assert_eq!(calls, 1);
+    let binding = results.runs[0].profile_binding.as_ref().unwrap();
+    let role = &binding.roles[&AgentRole::Worker];
+    assert_eq!(role.observed_model.as_deref(), Some("grok-4.6-build"));
+    assert!(role.observed_effort.is_none() && role.effort_basis.is_none());
+    assert!(results.runs[1]
+        .failure
+        .as_deref()
+        .unwrap()
+        .contains("incomplete launch-bound role identity for worker"));
+    assert!(results.observation_pareto_frontier.is_empty());
 }

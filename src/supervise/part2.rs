@@ -255,15 +255,10 @@ impl DispatchBudgetReservation<'_> {
             );
         }
         let runtime = runtime_name(launch_runtime);
-        let shared = &self.ledger.shared_account;
-        shared
-            .claim(self.reservation.id.get(), runtime)
-            .context("shared account dispatch claim refused before provider invocation")?;
-        // The coordinator may have been blocked while a sibling observed exhaustion.
         // A completed claim stays charged, but a refused launch never enters Invoked.
-        shared
-            .check_weekly_admission(runtime)
-            .context("weekly allowance fence closed before provider invocation")?;
+        self.ledger
+            .shared_account
+            .claim_for_provider_release(self.reservation.id.get(), runtime)?;
         self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
         Ok(())
     }

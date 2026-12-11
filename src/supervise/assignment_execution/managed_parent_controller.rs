@@ -21,7 +21,7 @@ use super::{
 };
 use crate::artifacts::repository_authenticator_key_only;
 use crate::process_runner::ProcessCancellation;
-use crate::supervise::account_quota::WEEKLY_WARNING_PREFIX;
+use crate::supervise::account_quota::{WeeklyReleaseRefused, WEEKLY_WARNING_PREFIX};
 use crate::supervise::messaging_bridge::with_supervisor_messaging_session;
 use crate::supervise::messaging_bridge::worker_requests::frozen::{
     WorkerInboxEndpoint, WorkerInboxResources, WorkerInboxTurn,
@@ -390,7 +390,10 @@ fn collect_isolated_parent_cycle<'budget>(
             }
         };
         #[cfg(all(test, target_os = "linux"))]
-        super::managed_parent_controller_tests::configure_weekly_pre_entry_fixture(&mut prepared);
+        super::managed_parent_controller_tests::configure_weekly_pre_entry_fixture(
+            context.budget_ledger,
+            &mut prepared,
+        );
         let weekly_fallback = prepared.weekly_continuation_fallback;
         let admission = require_read_only_native_off(&prepared, "isolated parent continuation")
             .and_then(|()| admit_read_only(context, preflight, next_attempt, &prepared.command));
@@ -419,7 +422,9 @@ fn collect_isolated_parent_cycle<'budget>(
             Some(&release_state),
         )
         .map_err(|error| {
-            if weekly_fallback && release_state.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            if release_state.load(std::sync::atomic::Ordering::Acquire) == 0
+                && (weekly_fallback || error.downcast_ref::<WeeklyReleaseRefused>().is_some())
+            {
                 error.context(super::WeeklyContinuationBlocked)
             } else {
                 error

@@ -429,6 +429,11 @@ fn execute_nested_worker_dispatch(
         context.options,
         runtime,
         &catalog,
+        context.assignment_metadata.effort_was_requested(
+            context.requested_plan,
+            subject.role,
+            &preflight.assignment.id,
+        ),
         metadata.mechanical_duty,
         &ChildAttemptPurpose::Ordinary,
     )?;

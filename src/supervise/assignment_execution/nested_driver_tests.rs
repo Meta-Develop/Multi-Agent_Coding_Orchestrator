@@ -536,15 +536,21 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             ..Default::default()
         },
     )?;
-    let _weekly_routes = if weekly_selector {
+    let weekly_claim = case == super::managed_parent_controller_tests::WEEKLY_RELEASE_CASE;
+    let stale_coordinator =
+        case == super::managed_parent_controller_tests::STALE_COORDINATOR_RESERVE_CASE;
+    let _account_routes = if weekly_selector || weekly_claim || stale_coordinator {
         use crate::account_admission::CoordinatorAccountAdmission;
         use crate::peer_quota::authority::PeerQuotaClient;
         use crate::supervise::account_quota::{
             bind_shared_account_routes, tests::fixture, SharedAccountRoute,
         };
 
-        let (directory, store, mut current) = fixture(100);
-        current.runtime = "codex".into();
+        let (directory, store, source) = fixture(100);
+        let current = SharedAccountRoute {
+            runtime: "codex".into(),
+            admission: source.admission.clone(),
+        };
         let route = |runtime: &str, account_id| -> Result<_> {
             Ok(SharedAccountRoute {
                 runtime: runtime.into(),
@@ -556,8 +562,14 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                 )?,
             })
         };
-        let guard =
-            bind_shared_account_routes(vec![current, route("cursor", 2)?, route("grok", 3)?])?;
+        let routes = if stale_coordinator {
+            vec![current]
+        } else if weekly_claim {
+            vec![current, source]
+        } else {
+            vec![current, route("cursor", 2)?, route("grok", 3)?]
+        };
+        let guard = bind_shared_account_routes(routes)?;
         Some((directory, guard))
     } else {
         None

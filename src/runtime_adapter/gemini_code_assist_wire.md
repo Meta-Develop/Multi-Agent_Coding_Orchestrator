@@ -40,7 +40,10 @@ response projection; `actualEffort` remains null.
 
 Retained snapshots are monotonic lower bounds and are not added within one
 attempt. Stream loss, failure, cancellation or early return preserves available
-facts but cannot prove complete usage. Standalone records retain
+facts but cannot prove complete usage. Failed frame validation leaves the last
+valid frame count intact, so the terminal failure can match the parent-held
+observation. The byte count includes only chunks within the response bound.
+Standalone records retain
 `usageCoverage=observed_lower_bound_only`, `qualified=false`, unknown cost and
 unproven quiescence. Only the separate authenticated parent bridge can establish
 the whole-invocation contract described in `gemini_managed_bootstrap.md`.

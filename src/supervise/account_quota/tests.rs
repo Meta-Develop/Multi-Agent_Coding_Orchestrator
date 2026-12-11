@@ -124,14 +124,16 @@ fn production_dispatch_reserves_claims_and_exhausts_same_account_after_run_resta
     .unwrap();
     let _guard = bind_shared_account_routes(vec![route]).unwrap();
     let restarted = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
-    assert!(reserve_dispatch_budget(
+    let result = reserve_dispatch_budget(
         &plan(),
         &budget(),
         &restarted,
         (AgentRole::Auditor, SupervisorRuntime::Fake),
-        &command(directory.path())
-    )
-    .is_err());
+        &command(directory.path()),
+    );
+    assert!(matches!(result, Err(error)
+        if error.downcast_ref::<PeerQuotaError>() == Some(&PeerQuotaError::QuotaExhausted)
+            && error.downcast_ref::<WeeklyReservationRefused>().is_none()));
     assert_eq!(restarted.report().unwrap().active_reservations, 0);
     assert_eq!(
         store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
@@ -304,6 +306,39 @@ fn unconfigured_dispatch_keeps_existing_local_admission() {
     };
     held.mark_invoked_for_runtime(SupervisorRuntime::Fake)
         .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_weekly_observation_after_precheck_marks_the_reservation_refusal() {
+    let (directory, _store, source) = fixture(100);
+    let alias = SharedAccountRoute {
+        runtime: "codex".into(),
+        admission: source.admission.clone(),
+    };
+    let _guard = bind_shared_account_routes(vec![source, alias]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    assert!(weekly_launch_refusal(&ledger, AgentRole::Worker, SupervisorRuntime::Codex).is_none());
+    let now = crate::budget_ledger::unix_now().unwrap();
+    ledger.shared_account.record_weekly_exhaustion(
+        "fake",
+        WeeklyAllowanceExhausted {
+            observed_at_secs: now,
+            reset_at_secs: Some(now + 3_600),
+        },
+        now,
+    );
+    let result = reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Codex),
+        &command(directory.path()),
+    );
+    assert!(matches!(result, Err(error)
+        if error.downcast_ref::<PeerQuotaError>() == Some(&PeerQuotaError::QuotaExhausted)
+            && error.downcast_ref::<WeeklyReservationRefused>().is_some()));
+    assert_eq!(ledger.report().unwrap().active_reservations, 0);
 }
 
 #[cfg(unix)]

@@ -1203,17 +1203,7 @@ fn initialize_supervisor_selection_with_task_binding(
     };
     for role in roles.iter().copied() {
         let result = (|| -> Result<_> {
-            let debug_override = plan
-                .role_models
-                .get(&role)
-                .map(|selection| {
-                    debug_override_for_role(
-                        role,
-                        authored_override_runtime(plan, role, runtime)?,
-                        selection,
-                    )
-                })
-                .transpose()?;
+            let (debug_override, _) = authored_role_selection(plan, role, runtime)?;
             let mut input = selection_input_for_role_with_assessment_and_accounts(
                 SelectionInputForRoleArgs {
                     role,
@@ -2435,6 +2425,34 @@ fn debug_override_for_role(
             role.as_str()
         ),
     })
+}
+
+fn authored_role_selection(
+    plan: &SupervisorPlan,
+    role: AgentRole,
+    primary: SupervisorRuntime,
+) -> Result<(Option<DebugOverride>, Option<&str>)> {
+    let Some(configured) = plan.role_models.get(&role) else {
+        return Ok((None, None));
+    };
+    let runtime = authored_override_runtime(plan, role, primary)?;
+    if runtime == SupervisorRuntime::GeminiCli
+        && matches!(role, AgentRole::Worker | AgentRole::Auditor)
+        && configured.reasoning_effort.is_some()
+    {
+        bail!(crate::external_agent::gemini_bridge::UNSUPPORTED_EFFORT);
+    }
+    if role == AgentRole::Worker && runtime == SupervisorRuntime::GeminiCli {
+        let model = configured
+            .model
+            .as_deref()
+            .context("Gemini requested model missing")?;
+        return Ok((None, Some(model)));
+    }
+    Ok((
+        Some(debug_override_for_role(role, runtime, configured)?),
+        None,
+    ))
 }
 
 #[derive(Clone)]
@@ -4421,7 +4439,7 @@ pub(super) fn bind_selected_assignment_runtimes(
     Ok(())
 }
 
-fn role_selection_from_choice(choice: &selection::SelectedChoice) -> RoleModelSelection {
+pub(super) fn role_selection_from_choice(choice: &selection::SelectedChoice) -> RoleModelSelection {
     RoleModelSelection {
         model: Some(choice.candidate.model.clone()),
         reasoning_effort: Some(selector_effort_as_str(choice.candidate.effort).to_string()),
@@ -5870,11 +5888,8 @@ pub(super) mod tests {
                     quota_ledger: None,
                     account_observation: None,
                     history: None,
-                    debug_override: plan
-                        .role_models
-                        .get(&role)
-                        .map(|value| debug_override_for_role(role, SupervisorRuntime::Codex, value))
-                        .transpose()?,
+                    debug_override: authored_role_selection(plan, role, SupervisorRuntime::Codex)?
+                        .0,
                     signals: DynamicSignals {
                         retry_count: 0,
                         budget_signal: BudgetSignal::Continue,

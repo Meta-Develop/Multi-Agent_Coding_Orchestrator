@@ -2184,6 +2184,19 @@ impl AssignmentMetadata {
         self.reasoning_efforts.get(assignment_id).copied()
     }
 
+    fn effort_was_requested(
+        &self,
+        requested_plan: &SupervisorPlan,
+        role: AgentRole,
+        assignment_id: &str,
+    ) -> bool {
+        requested_plan
+            .role_models
+            .get(&role)
+            .is_some_and(|selection| selection.reasoning_effort.is_some())
+            || self.reasoning_effort(assignment_id).is_some()
+    }
+
     fn insert_direct_mechanical_duty(
         &mut self,
         assignment_id: String,

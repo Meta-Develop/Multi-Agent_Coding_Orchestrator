@@ -2,7 +2,8 @@
 use super::{
     executed_measurements::{
         observed_run_measurements_from_captured_supervisor_final_report,
-        observed_run_measurements_unavailable, ObservedRunMeasurements,
+        observed_run_measurements_unavailable, parent_review_capture_proven,
+        ObservedRunMeasurements,
     },
     executed_summary::{summarize_executed_observation_runs, ExecutedExperimentSummary},
     experiment::{
@@ -20,7 +21,7 @@ use crate::{
     supervise::{
         self,
         held_out::{HeldOutCandidateEvidence, HeldOutRunBinding, ParentValidationAuthority},
-        SupervisorRuntime,
+        ChargePricingBasis, RoleUsageObservation, SupervisorOwnUsage, SupervisorRuntime,
     },
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -32,6 +33,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+mod pricing;
 
 /// v1/v2 experiment scores remain unchanged. This schema supplies observations,
 /// not an evaluation certificate, an economic score, or a production selection.
@@ -99,6 +102,90 @@ pub enum RealProviderExecutionObservation {
     RequestedUnknown,
     LaunchAttempted,
     NativeRuntimeResultCaptured,
+}
+
+impl ObservedExperimentRun {
+    pub(super) fn runtime_bound_measurements(&self) -> Result<&ObservedRunMeasurements> {
+        let measurements = self
+            .measurements
+            .as_ref()
+            .filter(|measurements| measurements.retained_supervisor_report_sha256.is_some())
+            .context("authenticated supervisor measurements are unavailable")?;
+        let binding = self
+            .profile_binding
+            .as_ref()
+            .context("cross-runtime role binding is unavailable")?;
+        let roles = binding.applied_role_selections(measurements)?;
+        if measurements.usage_complete != Some(true)
+            || measurements.total_usage.is_none()
+            || measurements.supervisor_own_usage.as_ref()
+                != Some(&SupervisorOwnUsage::process_observed_no_provider_client())
+            || roles.keys().any(|role| {
+                !measurements.role_usage.get(role).is_some_and(|usage| {
+                    usage.observation == RoleUsageObservation::ProcessObserved
+                        && usage.usage.is_some()
+                })
+            })
+        {
+            bail!("complete process-observed usage is unavailable");
+        }
+        let pricing = measurements
+            .pricing
+            .as_ref()
+            .filter(|pricing| pricing.cost_complete)
+            .context("complete operator-contract pricing is unavailable")?;
+        let contract = pricing
+            .contract
+            .as_ref()
+            .context("operator pricing contract is unavailable")?;
+        let valid_cost =
+            |cost: Option<f64>| cost.is_some_and(|cost| cost.is_finite() && cost >= 0.0);
+        if !valid_cost(measurements.total_cost_usd)
+            || pricing.charges.iter().any(|charge| {
+                !charge.usage_complete
+                    || !valid_cost(charge.cost_usd)
+                    || charge.pricing.basis != ChargePricingBasis::OperatorContractEstimate
+                    || charge.pricing.contract.as_ref() != Some(contract)
+            })
+            || roles
+                .keys()
+                .any(|role| !pricing.charges.iter().any(|charge| charge.role == *role))
+        {
+            bail!("one or more dispatches lack complete operator-contract usage and cost");
+        }
+        if !measurements.captured_role_identity_matches(binding)
+            || !parent_review_capture_proven(measurements, &self.held_out)
+        {
+            bail!("role identity and measurements must match their in-process parent capture");
+        }
+        Ok(measurements)
+    }
+
+    pub(super) fn require_paid_cell_evidence(&self) -> Result<()> {
+        if let Some(failure) = &self.failure {
+            bail!("{failure}");
+        }
+        if !self.supervisor_succeeded {
+            bail!("supervisor execution failed");
+        }
+        let measurements = self.runtime_bound_measurements()?;
+        if self.real_provider_execution
+            != RealProviderExecutionObservation::NativeRuntimeResultCaptured
+            || measurements.supervisor_final_accepted != Some(true)
+            || measurements.supervisor_final_rejected != Some(false)
+            || !parent_review_capture_proven(measurements, &self.held_out)
+        {
+            bail!("native execution, held-out validation or independent acceptance was not established");
+        }
+        if measurements
+            .candidate_footprint
+            .unavailable_reason
+            .is_some()
+        {
+            bail!("candidate churn measurements are unavailable");
+        }
+        Ok(())
+    }
 }
 
 /// Calling this function is the operator's explicit local-command opt-in.
@@ -347,7 +434,11 @@ where
         request,
         artifact_repo,
         supervise::run_held_out_production_experiment,
-        before_reservation,
+        |frozen, request| {
+            let paid_comparison = pricing::admit_paid_comparison(manifest, request, frozen)?;
+            before_reservation()?;
+            Ok(paid_comparison)
+        },
     )
 }
 
@@ -368,7 +459,13 @@ pub(super) fn run_held_out_real_provider_experiment_with_dispatch(
         request,
         artifact_repo,
         dispatch,
-        || Ok(()),
+        // Synthetic dispatch fixtures exercise explicit pilot withholding without live pricing.
+        |_, _| {
+            Ok(manifest
+                .profiles
+                .iter()
+                .any(|profile| profile.worker_runtime.is_some()))
+        },
     )
 }
 
@@ -384,7 +481,10 @@ fn run_held_out_real_provider_experiment_with_dispatch_and_admission<F>(
     before_reservation: F,
 ) -> Result<ExecutedExperimentResults>
 where
-    F: FnOnce() -> Result<()>,
+    F: FnOnce(
+        &supervise::FrozenHeldOutProductionCallerPlan,
+        &HeldOutRealProviderExperimentRequest,
+    ) -> Result<bool>,
 {
     manifest.validate_for_observation()?;
     refuse_incomplete_real_provider_request(&request)?;
@@ -454,7 +554,7 @@ where
         &source_tree,
         &runtime_allowlist.artifact_value(),
     )?;
-    before_reservation()?;
+    let paid_comparison = before_reservation(&frozen, &request)?;
     crate::git_repository::configure_libgit2_repository_extensions()?;
     let repo = artifacts::discover_repo_root(artifact_repo)?;
     let family = RunArtifactFamily::Supervise;
@@ -653,8 +753,10 @@ where
                         measurements,
                     };
                     retain_completed_run(&writer, &run)?;
-                    if profile.worker_runtime.is_some() {
-                        stop_reason.get_or_insert_with(|| "previous cell did not produce complete measurements and provider-resolved role identities".into());
+                    if paid_comparison {
+                        stop_reason.get_or_insert_with(|| {
+                            "previous cell could not dispatch successfully".into()
+                        });
                     }
                     runs.push(run);
                     continue;
@@ -689,7 +791,7 @@ where
                     let reader = ArtifactRunReader::open(&isolated.repo, family, &isolated.run_id)?;
                     let report_relative = family.final_report_relative_path();
                     let report_bytes = reader.read(&report_relative)?;
-                    let measurements =
+                    let mut measurements =
                         observed_run_measurements_from_captured_supervisor_final_report(
                             &held_out,
                             &report,
@@ -713,6 +815,7 @@ where
                         ArtifactFileDisposition::PrivateEvidence,
                     )?;
                     profile_binding.observe(&reader);
+                    measurements.bind_captured_role_identity(&profile_binding, paid_comparison)?;
                     Ok((
                         report.success,
                         Some(prefix.join(report_relative)),
@@ -742,7 +845,7 @@ where
                     )
                 }
             };
-            let run = ObservedExperimentRun {
+            let mut run = ObservedExperimentRun {
                 profile_binding: Some(profile_binding),
                 required_validation_passed: held_out.passed(),
                 held_out,
@@ -754,15 +857,13 @@ where
                 real_provider_execution: run_observation,
                 measurements,
             };
-            retain_completed_run(&writer, &run)?;
-            if profile.worker_runtime.is_some()
-                && run
-                    .profile_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.roles.values().any(|role| !role.complete()))
-            {
-                stop_reason.get_or_insert_with(|| "previous cell has incomplete launch-bound role identity; additional paid cells require complete measurement and independent acceptance".into());
+            if paid_comparison {
+                if let Err(error) = run.require_paid_cell_evidence() {
+                    stop_reason.get_or_insert_with(|| format!("previous cell: {error}"));
+                    run.failure.get_or_insert_with(|| error.to_string());
+                }
             }
+            retain_completed_run(&writer, &run)?;
             runs.push(run);
         }
     }

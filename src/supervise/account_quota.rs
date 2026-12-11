@@ -15,6 +15,7 @@ use crate::{
     },
     peer_quota::PeerQuotaError,
 };
+use anyhow::Context;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -102,6 +103,14 @@ enum WeeklyAllowance {
     SharedAccount(u64),
     Runtime(String),
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct WeeklyReleaseRefused(&'static str);
+
+#[derive(Debug, thiserror::Error)]
+#[error("run-local weekly allowance notice closed the reservation fence")]
+pub(super) struct WeeklyReservationRefused;
 
 // Freshness bounds warnings and fallback authorization. A stale notice still
 // closes admission until the known reset. Configured routes still require coordinator admission.
@@ -403,28 +412,56 @@ impl SharedAccountDispatch {
         }
     }
 
-    pub(super) fn check_weekly_admission(&self, runtime: &str) -> Result<(), PeerQuotaError> {
+    fn check_weekly_admission(&self, runtime: &str) -> Result<(), PeerQuotaError> {
         let now = crate::budget_ledger::unix_now().map_err(|_| PeerQuotaError::ClockSkew)?;
         self.weekly_admission_error(runtime, now)
             .map_or(Ok(()), Err)
     }
 
-    pub(crate) fn reserve(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
-        self.check_weekly_admission(runtime)?;
+    pub(crate) fn reserve(&self, id: u64, runtime: &str) -> anyhow::Result<()> {
+        self.check_weekly_admission(runtime)
+            .map_err(|error| match error {
+                PeerQuotaError::QuotaExhausted | PeerQuotaError::LedgerStale => {
+                    anyhow::Error::new(error).context(WeeklyReservationRefused)
+                }
+                _ => error.into(),
+            })?;
         let Some(route) = self.routes.get(runtime) else {
             return Ok(());
         };
         let reservation = route.reserve()?;
         let mut reservations = self.lock()?;
         if reservations.contains_key(&id) {
-            return Err(PeerQuotaError::ReservationConflict);
+            return Err(PeerQuotaError::ReservationConflict.into());
         }
         reservations.insert(id, (runtime.to_owned(), Some(reservation)));
         Ok(())
     }
 
-    pub(crate) fn claim(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
+    pub(super) fn claim_for_provider_release(&self, id: u64, runtime: &str) -> anyhow::Result<()> {
+        let check_weekly = |message: &'static str| {
+            self.check_weekly_admission(runtime)
+                .map_err(|error| match error {
+                    PeerQuotaError::QuotaExhausted | PeerQuotaError::LedgerStale => {
+                        anyhow::Error::new(error).context(WeeklyReleaseRefused(message))
+                    }
+                    _ => anyhow::Error::new(error).context(message),
+                })
+        };
+        let claim_context = "shared account dispatch claim refused before provider invocation";
+        check_weekly(claim_context)?;
+        self.claim_reserved(id, runtime).context(claim_context)?;
+        // A sibling can observe exhaustion while the coordinator claim is in flight.
+        check_weekly("weekly allowance fence closed before provider invocation")
+    }
+
+    #[cfg(all(test, unix))]
+    fn claim(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
         self.check_weekly_admission(runtime)?;
+        self.claim_reserved(id, runtime)
+    }
+
+    fn claim_reserved(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
         if self.routes.is_empty() {
             return Ok(());
         }

@@ -24,6 +24,12 @@ changing paths, process intent or other launch inputs cannot reuse it. Neither
 selection nor the worktree alone is OS containment. Parent merge/publication,
 independent review and acceptance remain separate gates.
 
+The 2026-11-02 owner decision in #829 applies after #693 comment 2. An exact
+effort bound to the rendered launch is sufficient for requested-basis identity.
+Check served model wherever the protocol exposes it and retain unknown served
+observations as null. Gemini must render a thinking setting before an effort
+request can be bound to its launch.
+
 Cursor's common capability boundary now checks the selection snapshot even when
 the caller does not supply an expected assignment ID. It also reuses
 `render_managed_cursor_argv` and checks executable/config agreement. This
@@ -51,11 +57,12 @@ known floors and explicitly observed zeros remain distinguishable.
   ACP session configuration; neither is a vendor argv flag in this lane.
   Operator argv, environment passthrough, cwd flag, capture and stdin changes
   are refused. The package root must match the one bound before launch.
-- Authority: selected managed account, authenticated parent socket/ACKs,
-  session resources, shared services, held workspace identity and assigned
-  resource operations. A writable completion must show an assigned write and
-  a parent-owned offline check. Rejected requests latch refusal; retrying a
-  rejected operation cannot clear it.
+- Authority: the production parent starts in `SharedServicesAuthority::Refuse`,
+  and the bridge can only construct the network-disabled, deny-auth shared
+  services used by providerless qualification. The live route needs a reviewed
+  account-bound shared-services constructor with separate provider authority
+  and peer/release verification. A writable completion must show an assigned
+  write and a parent-owned offline check. Rejected requests latch refusal.
 - Usage: the parent observes lower RPC `TurnEndedUpdate` before ACP projection.
   Input, output, cache-read and cache-write counters are optional. Complete
   counter capture requires all four for every admitted, exhausted attempt,
@@ -154,7 +161,11 @@ not establish the actual provider bill.
   response model. No fixed model list is inferred from version; catalog and
   account admission remain required. Served effort is unknown. Explicit effort
   selection is unsupported because this model-only bootstrap does not render
-  a thinking configuration. Mismatched/multiple/fallback models refuse completion.
+  a thinking configuration. Preflight refuses explicit effort and missing or
+  malformed model IDs before acquiring account launch authority. The supervisor
+  uses the selected effort for routing and binds the Gemini Worker command to
+  the selected model alone. Mismatched, multiple or fallback models fail
+  completion identity checks.
 
 The [official headless reference](https://geminicli.com/docs/cli/headless/)
 distinguishes terminal `json` (one response/stats document) from `stream-json`
@@ -196,11 +207,10 @@ selection methods without spawning vendor programs. Runtime-specific suites
 exercise the existing private receivers and supervisor consumers. Synthetic
 fixtures are not provider receipts.
 
-The manager must run coordinated compilation and applicable offline suites,
-including Linux-only receivers/containment cases. This integration worker did
-not run Cargo or tests. For this task, the manager's Windows build uses
-`--target-dir .agents/temp/runtime-confinement/windows-target`
-with two jobs; Windows results cannot substitute for Linux checks.
+Run coordinated compilation and the applicable offline suites, including the
+Linux-only receiver and containment cases, before live qualification. Windows
+checks cover the portable source and fixtures. Linux checks cover the actual
+containment backend and its private receivers.
 
 Production acceptance still needs an actual admitted selected-account run on
 the exact Linux host/pins, substantive confined work, authentic usage and
