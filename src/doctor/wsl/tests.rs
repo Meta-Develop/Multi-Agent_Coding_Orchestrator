@@ -110,15 +110,20 @@ fn same_package_version_cannot_hide_a_different_or_unstructured_build() {
         assert_eq!(route.version_parity.status, Status::Fail);
         assert!(route.version_parity.reason.contains(message));
     }
+}
+
+#[test]
+fn native_build_parity_requires_a_known_clean_identity() {
     let snapshot = collect(&probe(ready_json()), None);
-    let native =
-        crate::build_identity::resolve_recorded_identity(VERSION, FIXTURE_REVISION, "dirty");
-    let route = evaluate_windows_wsl_route(&snapshot, &native);
-    assert_eq!(route.version_parity.status, Status::Warn);
-    assert!(route
-        .version_parity
-        .reason
-        .contains("launcher requires one"));
+    for (state, revision) in [("dirty", FIXTURE_REVISION), ("unknown", "")] {
+        let native = crate::build_identity::resolve_recorded_identity(VERSION, revision, state);
+        let route = evaluate_windows_wsl_route(&snapshot, &native);
+        assert_eq!(route.version_parity.status, Status::Fail, "{state}");
+        assert!(route
+            .version_parity
+            .reason
+            .contains("launcher requires one"));
+    }
 }
 
 #[test]

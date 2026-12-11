@@ -11,8 +11,10 @@ and [operator quickstart](../OPERATOR_QUICKSTART.md) for the execution route.
 Run the same offline selectors on Windows, Linux and macOS runners. The Rust
 integration target covers Windows+WSL2, Linux and interim macOS checkpoint data
 on every runner. It also invokes the runner's native `mars repo map` binary to
-verify rejection of a missing repository and read-only access to an existing
-repository whose path contains spaces.
+verify rejection of a missing repository and preservation of an existing
+repository whose path contains spaces. On Linux it verifies successful read-only
+mapping. On Windows and macOS it expects the diagnostic
+`bounded worktree status requires the verified Linux containment boundary`.
 
 ```text
 cargo test --locked --lib first_run::tests

@@ -522,7 +522,13 @@ fn evaluate_windows_wsl_route(
     });
     let native_version = &native_build.package_version;
     let id = "wsl_mars_version";
+    let build_remedy = "install matching clean Windows and Linux mars builds using scripts/mars-wsl-setup.ps1 for the guest; rerun doctor and qualify the guest launch";
     checks.push(match guest.map(|g| &g.mars) {
+        _ if native_build.source_state != SourceState::Clean || native_build.source_revision.is_none() => check(
+            id, Status::Fail,
+            &format!("native version={native_version}; native mars does not have a known clean build identity; the launcher requires one"),
+            build_remedy,
+        ),
         Err(error) => check(id, Status::Warn, error, SETUP),
         Ok(None) => check(id, Status::Fail,
             &format!("Linux-side mars binary missing or fails system-file policy; native version={native_version}"), SETUP),
@@ -535,8 +541,6 @@ fn evaluate_windows_wsl_route(
                 (Status::Fail, "package versions differ or guest version is unknown")
             } else if guest_revision.is_none() {
                 (Status::Fail, "Linux mars did not report a valid clean structured build identity")
-            } else if native_build.source_state != SourceState::Clean || native_build.source_revision.is_none() {
-                (Status::Warn, "native mars does not have a known clean build identity; the launcher requires one")
             } else if guest_revision != native_build.source_revision.as_deref() {
                 (Status::Fail, "clean source revisions differ")
             } else {
@@ -544,7 +548,7 @@ fn evaluate_windows_wsl_route(
             };
             check(id, status,
                 &format!("{}: Linux mars version={version}; native version={native_version}; {detail}", binary.path),
-                "install matching Linux mars using scripts/mars-wsl-setup.ps1; rerun doctor and qualify the guest launch")
+                build_remedy)
         }
     });
     checks.push(match guest {
@@ -609,7 +613,7 @@ fn evaluate_windows_wsl_route(
 /// check with no content reads.
 /// Temp inventory reads directory entries/metadata only, through no-follow fds.
 const GUEST_READ_ONLY: &str = r#"
-import json, os, pathlib, stat, subprocess, time
+import json, os, pathlib, re, stat, subprocess, time
 
 def trusted(name, executable=True, owners=(0,)):
     try:
@@ -676,20 +680,26 @@ def binary(name):
     for prefix in prefixes:
         path = trusted(prefix / name, owners=(0, uid))
         if path:
-            lines = query([path, '--version'], trim=False).removesuffix('\n').split('\n')
-            tokens = lines[0].split()
+            output = query([path, '--version'], trim=False)
+            tokens = output.partition('\n')[0].split()
             version = tokens[1] if len(tokens) == 2 and tokens[0] in ('mars', 'multi-agent-runtime-system') else None
-            revision = clean_revision(lines, version)
+            revision = clean_revision(output, version)
             return {'path': path, 'version': version, 'source_revision': revision}
     return None
 
-def clean_revision(lines, version):
-    if (version and len(lines) == 4 and lines[0] == 'mars ' + version
-            and lines[1] == 'package_version=' + version
-            and lines[2].startswith('source_revision=') and lines[3] == 'source_state=clean'):
-        revision = lines[2][len('source_revision='):]
-        if len(revision) == 40 and all(c in '0123456789abcdef' for c in revision):
-            return revision
+def clean_revision(output, version):
+    # Match the launcher's structured version grammar and line-ending policy.
+    semver = (r'[0-9]+\.[0-9]+\.[0-9]+'
+              r'(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+              r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+    if not 0 < len(output) <= 4096 or not version or not re.fullmatch(semver, version):
+        return None
+    lines = output.replace('\r\n', '\n').removesuffix('\n').split('\n')
+    if (len(lines) == 4 and lines[0] == 'mars ' + version
+            and lines[1] == 'package_version=' + version and lines[3] == 'source_state=clean'):
+        revision = re.fullmatch(r'source_revision=([0-9a-f]{40})', lines[2])
+        if revision:
+            return revision[1]
     return None
 
 def helper(name):
@@ -1443,7 +1453,7 @@ mod storage_tests {
     }
 
     const PYTHON_STORAGE_FIXTURE: &str = r#"
-import io, pathlib, stat, sys, types
+import io, pathlib, re, stat, sys, types
 source = sys.argv[1].split('# Storage observations:', 1)[1].split('# End storage observations.', 1)[0]
 source = source[source.index('\ndef drvfs_mounts('):]
 namespace = {'stat': stat}
@@ -1554,15 +1564,24 @@ fs.add('/home/fixture/link', stat.S_IFLNK)
 assert login(linux_mounts) == 'unverified'
 assert not fs.fds
 
-identity = {}
+parser = {'re': re}
 code = sys.argv[1].split('\ndef clean_revision(', 1)[1].split('\ndef helper(', 1)[0]
-exec('def clean_revision(' + code, identity)
+exec('def clean_revision(' + code, parser)
+clean_revision = parser['clean_revision']
+version = '0.3.0-rc.1+build.2'
 revision = '0123456789abcdef0123456789abcdef01234567'
-lines = ['mars 0.3.0', 'package_version=0.3.0', 'source_revision=' + revision, 'source_state=clean']
-assert identity['clean_revision'](lines, '0.3.0') == revision
-for variant in (lines[:1], lines + [''], lines[:1] + ['package_version=0.3.1'] + lines[2:],
-                lines[:3] + ['source_state=dirty'], lines[:2] + ['source_revision=' + revision.upper()] + lines[3:]):
-    assert identity['clean_revision'](variant, '0.3.0') is None
+lines = [f'mars {version}', f'package_version={version}', f'source_revision={revision}', 'source_state=clean']
+for ending in ('\n', '\r\n'):
+    output = ending.join(lines)
+    assert clean_revision(output, version) == revision
+    assert clean_revision(output + ending, version) == revision
+    assert clean_revision(output + ending * 2, version) is None
+assert clean_revision('\r'.join(lines), version) is None
+for variant in (lines[:1], lines[:1] + ['package_version=0.3.1'] + lines[2:],
+                lines[:3] + ['source_state=dirty'], lines[:3] + ['source_state=unknown'],
+                lines[:2] + ['source_revision=' + revision.upper()] + lines[3:]):
+    assert clean_revision('\n'.join(variant), version) is None
+assert clean_revision('\n'.join(lines).replace(version, 'invalid'), 'invalid') is None
 
 fs = Filesystem()
 fs.add('/tmp/file', size=9)

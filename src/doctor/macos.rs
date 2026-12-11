@@ -7,7 +7,7 @@ use crate::process_runner::MACOS_REQUIRED_CONTAINMENT_REFUSAL;
 
 const TOOL_REMEDY: &str = "check the root-owned executable and safe ancestors at a fixed system entry under /opt/homebrew/bin, /usr/local/bin, /usr/bin, or /bin; group/world-writable paths are refused; PATH is not used";
 const CONTAINMENT_REMEDY: &str =
-    "use a qualified Linux route until a reviewed Darwin containment backend lands";
+    "run the entire workflow on a qualified Linux coordinator until a reviewed Darwin containment backend lands";
 const MAX_OBSERVATION_CHARS: usize = 1024;
 
 /// Injectable observations keep evaluation independent of the host and ambient PATH.
@@ -62,8 +62,8 @@ fn evaluate(observations: &MacOsObservations) -> MacOsRoute {
             check(
                 "remote_linux_ssh_trust",
                 Status::Warn,
-                "remote Linux executor with explicit --ssh-trust; candidate-only route, not qualified",
-                "review docs/qualification/supervised-ssh.md and explicitly supply operator trust; remote Linux containment and route qualification remain required",
+                "--ssh-trust requires a qualified Linux coordinator. The remote Linux executor is a candidate route and still needs qualification",
+                "run --ssh-trust from a qualified Linux coordinator and explicitly supply operator trust. Qualify remote Linux containment using docs/qualification/supervised-ssh.md",
             ),
         ],
     }
@@ -227,14 +227,20 @@ mod tests {
             "systemd",
             "cgroup v2",
             "--ssh-trust",
-            "not qualified",
+            "still needs qualification",
         ] {
             assert!(report.checks[0].reason.contains(expected));
         }
+        let ssh_route = &route.interim_routes[1];
+        assert!(ssh_route.reason.contains("qualified Linux coordinator"));
+        assert!(ssh_route.remedy.contains("qualified Linux coordinator"));
+        assert!(report.checks[0]
+            .remedy
+            .contains("entire workflow on a Linux coordinator"));
         assert!(report.checks[0].remedy.contains("reviewed Darwin backend"));
         assert!(report.checks[0]
             .remedy
-            .contains("qualify the Linux route separately"));
+            .contains("Qualify the Linux route separately"));
     }
 
     #[test]

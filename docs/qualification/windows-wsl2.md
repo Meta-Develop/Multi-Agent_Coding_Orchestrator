@@ -5,6 +5,12 @@ This procedure covers [Windows route readiness][route] and the
 [operator quickstart](../OPERATOR_QUICKSTART.md#windows--wsl2-end-to-end-route)
 for installation, account setup, and launcher arguments.
 
+The current implementation supports only read-only supervision with external
+repository state. Writable supervision on that layout requires writable
+projection integration and Windows payload publication and recovery
+qualification. The readiness checks below can run while this implementation
+gate remains in place. Complete it before attempting writable qualification.
+
 ## Readiness checks
 
 Use matching Windows and Linux builds and an explicitly selected, already

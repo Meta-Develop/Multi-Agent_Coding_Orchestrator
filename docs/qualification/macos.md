@@ -37,9 +37,9 @@ systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$PWD" --
 ```
 
 Qualify the exact Linux host, runtime, and account before relying on a
-supervised run. For an explicit remote candidate through `--ssh-trust`, see
-[Supervised SSH qualification](supervised-ssh.md). That route has a separate
-qualification gate and cannot perform acceptance or publication.
+supervised run. Run `--ssh-trust` only from a qualified Linux coordinator.
+The remote Linux executor requires its own qualification and cannot perform
+acceptance or publication. See [Supervised SSH qualification](supervised-ssh.md).
 
 ## Evidence required for native support
 

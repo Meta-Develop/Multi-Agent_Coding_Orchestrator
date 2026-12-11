@@ -249,16 +249,23 @@ fn first_run_cli_checks_an_explicit_existing_repository_without_initializing_it(
     assert!(!refused.status.success());
     assert!(!missing.exists());
     let mapped = map(&existing)?;
-    ensure!(
-        mapped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&mapped.stderr)
-    );
-    let report: Value = serde_json::from_slice(&mapped.stdout)?;
-    let entries = report["entries"]
-        .as_array()
-        .context("repository map entries")?;
-    assert!(entries.iter().any(|entry| entry["path"] == "README.md"));
+    let stderr = String::from_utf8_lossy(&mapped.stderr);
+    if cfg!(target_os = "linux") {
+        ensure!(mapped.status.success(), "{stderr}");
+        let report: Value = serde_json::from_slice(&mapped.stdout)?;
+        let entries = report["entries"]
+            .as_array()
+            .context("repository map entries")?;
+        assert!(entries.iter().any(|entry| entry["path"] == "README.md"));
+    } else {
+        assert!(!mapped.status.success());
+        assert!(
+            stderr.contains(
+                "bounded worktree status requires the verified Linux containment boundary"
+            ),
+            "{stderr}"
+        );
+    }
     assert_eq!(fs::read(readme)?, contents);
     assert_eq!(fs::read(repo.path().join("config"))?, config);
     assert!(!existing.join(".mars").exists());
