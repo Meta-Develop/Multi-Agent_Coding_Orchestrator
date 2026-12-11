@@ -4,8 +4,6 @@
 //! a frontier into an auditable choice.
 
 use crate::safe_state::BoundedRegularReader;
-#[cfg(unix)]
-use crate::safe_state::SafeRoot;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -428,33 +426,28 @@ fn read_objective_profile_override(repo: &Path) -> Result<Option<Vec<u8>>> {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
         {
-            #[cfg(unix)]
-            let legacy_exists = {
-                let root = SafeRoot::open_existing(repo)?;
-                root.direct_child_exists(LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE)?
-            };
-            // SafeRoot is unsupported outside Unix. Match the existing
-            // path-based reader's scope and inspect only the legacy entry.
-            #[cfg(not(unix))]
-            let legacy_exists = match std::fs::symlink_metadata(
-                repo.join(LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE),
+            match BoundedRegularReader::read_relative(
+                repo,
+                LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE,
+                MAX_OBJECTIVE_PROFILE_FILE_BYTES,
             ) {
-                Ok(_) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "failed to inspect legacy repository objective profile override {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE}"
-                        )
-                    });
-                }
-            };
-            if legacy_exists {
-                bail!(
+                Ok(_) => bail!(
                     "legacy repository objective profile override found; rename {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE} to {OBJECTIVE_PROFILE_OVERRIDE_FILE}"
-                );
+                ),
+                Err(error)
+                    if error
+                        .root_cause()
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error).with_context(|| {
+                    format!(
+                        "failed to read bounded legacy repository objective profile override {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE}"
+                    )
+                }),
             }
-            Ok(None)
         }
         Err(error) => Err(error).with_context(|| {
             format!(
@@ -798,6 +791,61 @@ mod tests {
         assert!(error
             .to_string()
             .contains("rename maco-objective-profiles.json to mars-objective-profiles.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_checkout_resolves_default_and_refuses_legacy_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temp directory");
+        let repo = temp
+            .path()
+            .canonicalize()
+            .expect("canonical temp directory")
+            .join("repo");
+        fs::create_dir(&repo).expect("create checkout");
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o775))
+            .expect("make checkout group-writable");
+
+        assert_eq!(
+            resolve_objective_profile(&repo, None).expect("resolve shared checkout default"),
+            default_resolved_objective_profile().expect("built-in profile")
+        );
+
+        fs::write(
+            repo.join(LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE),
+            br#"{"schema_version":1,"profiles":[]}"#,
+        )
+        .expect("write legacy override");
+        let error = resolve_objective_profile(&repo, None)
+            .expect_err("legacy override must prevent built-in fallback in shared checkout");
+        assert!(error
+            .to_string()
+            .contains("rename maco-objective-profiles.json to mars-objective-profiles.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_legacy_override_symlink_fails_closed() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("temp directory");
+        let repo = temp
+            .path()
+            .canonicalize()
+            .expect("canonical temp directory");
+        symlink(
+            "missing.json",
+            repo.join(LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE),
+        )
+        .expect("create dangling legacy override symlink");
+
+        let error = resolve_objective_profile(&repo, None)
+            .expect_err("dangling legacy override must prevent built-in fallback");
+        assert!(error
+            .to_string()
+            .contains("failed to read bounded legacy repository objective profile override"));
     }
 
     #[test]

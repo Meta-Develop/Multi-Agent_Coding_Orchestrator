@@ -7,12 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{CandidateKey, ReasoningEffort};
 use crate::safe_state::BoundedRegularReader;
-#[cfg(unix)]
-use crate::safe_state::SafeRoot;
 
 const DEFAULT_POLICY: &str = include_str!("data/routing-policy.json");
 const LEGACY_ROUTING_POLICY_FILE: &str = "maco-routing-policy.json";
 pub const ROUTING_POLICY_FILE: &str = "mars-routing-policy.json";
+const MAX_POLICY_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -674,7 +673,7 @@ pub fn evaluate_task_grain(
 /// Read once and freeze the effective policy; callers persist this receipt with run evidence.
 pub fn load_routing_policy(repo: &Path) -> Result<FrozenRoutingPolicy> {
     let (bytes, source) =
-        match BoundedRegularReader::read_relative(repo, ROUTING_POLICY_FILE, 256 * 1024) {
+        match BoundedRegularReader::read_relative(repo, ROUTING_POLICY_FILE, MAX_POLICY_BYTES) {
             Ok(bytes) => (bytes, ROUTING_POLICY_FILE.to_string()),
             Err(error)
                 if error
@@ -702,26 +701,24 @@ pub fn load_routing_policy(repo: &Path) -> Result<FrozenRoutingPolicy> {
 }
 
 fn refuse_legacy_routing_policy(repo: &Path) -> Result<()> {
-    #[cfg(unix)]
-    let legacy_exists =
-        SafeRoot::open_existing(repo)?.direct_child_exists(LEGACY_ROUTING_POLICY_FILE)?;
-    #[cfg(not(unix))]
-    // SafeRoot does not support handle-relative inspection here.
-    let legacy_exists = match std::fs::symlink_metadata(repo.join(LEGACY_ROUTING_POLICY_FILE)) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("failed to inspect legacy routing policy {LEGACY_ROUTING_POLICY_FILE}")
-            });
-        }
-    };
-    if legacy_exists {
-        bail!(
+    match BoundedRegularReader::read_relative(
+        repo,
+        LEGACY_ROUTING_POLICY_FILE,
+        MAX_POLICY_BYTES,
+    ) {
+        Ok(_) => bail!(
             "legacy routing policy found: rename {LEGACY_ROUTING_POLICY_FILE} to {ROUTING_POLICY_FILE}"
-        );
+        ),
+        Err(error)
+            if error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error).context("failed to read bounded legacy routing policy"),
     }
-    Ok(())
 }
 
 /// Exact GUI principal identity, without credential material. Equality tokens stay opaque.
@@ -1146,6 +1143,39 @@ mod tests {
 
         std::fs::rename(legacy_path, repo.join(ROUTING_POLICY_FILE))?;
         assert_eq!(load_routing_policy(&repo)?.source, ROUTING_POLICY_FILE);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_routing_policy_checks_legacy_filename_in_group_writable_checkout() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?;
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o775))?;
+        assert_eq!(load_routing_policy(&repo)?.source, "bundled-routing-policy");
+
+        std::fs::write(repo.join(LEGACY_ROUTING_POLICY_FILE), DEFAULT_POLICY)?;
+        let error = load_routing_policy(&repo).expect_err("legacy policy must block fallback");
+        assert!(error
+            .to_string()
+            .contains("rename maco-routing-policy.json to mars-routing-policy.json"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_routing_policy_refuses_dangling_legacy_symlink() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?;
+        std::os::unix::fs::symlink("missing-policy.json", repo.join(LEGACY_ROUTING_POLICY_FILE))?;
+
+        let error = load_routing_policy(&repo).expect_err("legacy symlink must block fallback");
+        assert_eq!(
+            error.to_string(),
+            "failed to read bounded legacy routing policy"
+        );
         Ok(())
     }
 

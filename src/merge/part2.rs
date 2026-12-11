@@ -330,10 +330,19 @@ impl PrivateRuntimeDirectory {
     #[cfg(unix)]
     fn create_in_root(runtime_root: &Path, kind: PrivateRuntimeKind) -> Result<Self> {
         validate_private_runtime_root(runtime_root)?;
-        let _runtime_lock = PrivateRuntimeRootLock::acquire(runtime_root)?;
         let current_boot_id = private_runtime_boot_id()?;
+        if let Err(error) = scavenge_legacy_private_runtime_orphans_with(
+            runtime_root,
+            current_boot_id.as_deref(),
+            process_start_identity,
+        ) {
+            tracing::warn!(error = %error, "could not scavenge retained legacy private runtime");
+        }
+        let _runtime_lock =
+            PrivateRuntimeRootLock::acquire(runtime_root, PrivateRuntimeLayout::Active)?;
         scavenge_private_runtime_orphans_locked_with(
             runtime_root,
+            PrivateRuntimeLayout::Active,
             current_boot_id.as_deref(),
             process_start_identity,
         )?;
@@ -350,7 +359,8 @@ impl PrivateRuntimeDirectory {
             .as_nanos();
         for attempt in 0..32_u32 {
             let nonce = format!("{nanos}-{attempt}");
-            let path = runtime_root.join(format!("{}{pid}-{nonce}", kind.prefix()));
+            let prefix = kind.prefix(PrivateRuntimeLayout::Active);
+            let path = runtime_root.join(format!("{prefix}{pid}-{nonce}"));
             match reserve_owner_only_directory(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -411,7 +421,11 @@ impl PrivateRuntimeDirectory {
                 self.path.display()
             );
         }
-        let (owner, _) = read_private_runtime_owner(&self.path, self.owner.kind)?;
+        let owner_path = self
+            .owner
+            .kind
+            .owner_path(&self.path, PrivateRuntimeLayout::Active);
+        let (owner, _) = read_private_runtime_owner(&owner_path)?;
         if owner != self.owner {
             bail!(
                 "managed private runtime {} owner record changed while in use",
@@ -426,10 +440,12 @@ impl PrivateRuntimeDirectory {
             return Ok(());
         }
         self.verify_identity()?;
-        let _runtime_lock = PrivateRuntimeRootLock::acquire(&self.runtime_root)?;
+        let _runtime_lock =
+            PrivateRuntimeRootLock::acquire(&self.runtime_root, PrivateRuntimeLayout::Active)?;
         remove_owned_private_runtime_directory(
             &self.runtime_root,
             &self.path,
+            PrivateRuntimeLayout::Active,
             &self.owner,
             &self.directory_metadata,
         )?;
@@ -443,12 +459,15 @@ impl Drop for PrivateRuntimeDirectory {
         if self.closed {
             return;
         }
-        let Ok(_runtime_lock) = PrivateRuntimeRootLock::acquire(&self.runtime_root) else {
+        let Ok(_runtime_lock) =
+            PrivateRuntimeRootLock::acquire(&self.runtime_root, PrivateRuntimeLayout::Active)
+        else {
             return;
         };
         let _ = remove_owned_private_runtime_directory(
             &self.runtime_root,
             &self.path,
+            PrivateRuntimeLayout::Active,
             &self.owner,
             &self.directory_metadata,
         );
@@ -456,9 +475,9 @@ impl Drop for PrivateRuntimeDirectory {
 }
 
 impl PrivateRuntimeRootLock {
-    fn acquire(runtime_root: &Path) -> Result<Self> {
+    fn acquire(runtime_root: &Path, layout: PrivateRuntimeLayout) -> Result<Self> {
         validate_private_runtime_root(runtime_root)?;
-        let path = runtime_root.join(PRIVATE_RUNTIME_LOCK_FILE);
+        let path = runtime_root.join(layout.lock_file());
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
@@ -536,7 +555,9 @@ fn reserve_owner_only_directory(path: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn write_private_runtime_owner(directory: &Path, owner: &PrivateRuntimeOwner) -> Result<()> {
-    let owner_path = owner.kind.owner_path(directory);
+    let owner_path = owner
+        .kind
+        .owner_path(directory, PrivateRuntimeLayout::Active);
     let owner_parent = owner_path
         .parent()
         .context("private runtime owner path omitted parent")?;
@@ -580,28 +601,66 @@ fn scavenge_private_runtime_orphans_with(
     current_boot_id: Option<&str>,
     process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
 ) -> Result<PrivateRuntimeScavengeReport> {
-    validate_private_runtime_root(runtime_root)?;
-    let _runtime_lock = PrivateRuntimeRootLock::acquire(runtime_root)?;
-    scavenge_private_runtime_orphans_locked_with(runtime_root, current_boot_id, process_identity)
+    let layout = PrivateRuntimeLayout::Active;
+    let _runtime_lock = PrivateRuntimeRootLock::acquire(runtime_root, layout)?;
+    scavenge_private_runtime_orphans_locked_with(
+        runtime_root,
+        layout,
+        current_boot_id,
+        process_identity,
+    )
+}
+
+#[cfg(unix)]
+fn scavenge_legacy_private_runtime_orphans_with(
+    runtime_root: &Path,
+    current_boot_id: Option<&str>,
+    process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
+) -> Result<()> {
+    // SAFETY: geteuid has no arguments and returns the effective numeric uid.
+    let uid = unsafe { libc::geteuid() };
+    if runtime_root.file_name() != Some(OsStr::new(&format!("mars-runtime-{uid}"))) {
+        return Ok(());
+    }
+    let parent = runtime_root
+        .parent()
+        .context("private runtime root omitted its parent")?;
+    let legacy_root = parent.join(format!("maco-runtime-{uid}"));
+    match validate_private_runtime_root(&legacy_root) {
+        Ok(()) => {}
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+    let layout = PrivateRuntimeLayout::Legacy;
+    let _runtime_lock = PrivateRuntimeRootLock::acquire(&legacy_root, layout)?;
+    scavenge_private_runtime_orphans_locked_with(
+        &legacy_root,
+        layout,
+        current_boot_id,
+        process_identity,
+    )?;
+    Ok(())
 }
 
 #[cfg(unix)]
 fn scavenge_private_runtime_orphans_locked_with(
     runtime_root: &Path,
+    layout: PrivateRuntimeLayout,
     current_boot_id: Option<&str>,
-    process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
+    mut process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
 ) -> Result<PrivateRuntimeScavengeReport> {
-    #[cfg(target_os = "linux")]
-    let mut process_identity = process_identity;
-    #[cfg(not(target_os = "linux"))]
-    let _ = process_identity;
-
     let mut managed = Vec::new();
     for entry in fs::read_dir(runtime_root)
         .with_context(|| format!("failed to scan private runtime {}", runtime_root.display()))?
     {
         let entry = entry.context("failed to read private runtime entry")?;
-        let Some(kind) = private_runtime_kind_for_name(&entry.file_name())? else {
+        let Some(kind) = private_runtime_kind_for_name(&entry.file_name(), layout) else {
             continue;
         };
         managed.push((entry.path(), kind));
@@ -621,18 +680,21 @@ fn scavenge_private_runtime_orphans_locked_with(
     for (path, expected_kind) in managed {
         let outcome = (|| -> Result<bool> {
             let directory_metadata = validate_private_runtime_directory(&path)?;
-            let owner_path = expected_kind.owner_path(&path);
-            match fs::symlink_metadata(&owner_path) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    validate_incomplete_private_runtime_name(&path, expected_kind)?;
-                    remove_private_runtime_directory_by_identity(
-                        runtime_root,
-                        &path,
-                        &directory_metadata,
-                    )?;
-                    return Ok(true);
-                }
+            let owner_path = expected_kind.owner_path(&path, layout);
+            let owner_record = match fs::symlink_metadata(&owner_path) {
+                Ok(_) => match read_private_runtime_owner(&owner_path) {
+                    Ok(record) => Some(record),
+                    Err(error)
+                        if layout == PrivateRuntimeLayout::Legacy
+                            && error
+                                .downcast_ref::<serde_json::Error>()
+                                .is_some_and(|error| error.is_syntax() || error.is_eof()) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!(
@@ -641,9 +703,29 @@ fn scavenge_private_runtime_orphans_locked_with(
                         )
                     })
                 }
-            }
-            let (owner, owner_metadata) = read_private_runtime_owner(&path, expected_kind)?;
-            validate_private_runtime_owner(&path, &owner, expected_kind, current_boot_id)?;
+            };
+            let Some((owner, owner_metadata)) = owner_record else {
+                let pid = incomplete_private_runtime_pid(&path, expected_kind, layout)?;
+                if layout == PrivateRuntimeLayout::Legacy {
+                    // A missing or malformed record cannot distinguish a live owner from PID reuse.
+                    if !cfg!(target_os = "linux") {
+                        bail!(
+                            "cannot verify the PID in legacy runtime reservation {}",
+                            path.display()
+                        );
+                    }
+                    if process_identity(pid)?.is_some() {
+                        return Ok(false);
+                    }
+                }
+                remove_private_runtime_directory_by_identity(
+                    runtime_root,
+                    &path,
+                    &directory_metadata,
+                )?;
+                return Ok(true);
+            };
+            validate_private_runtime_owner(&path, &owner, expected_kind, layout, current_boot_id)?;
 
             let owner_is_live = if private_runtime_owner_boot_matches(&owner, current_boot_id)? {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -684,19 +766,19 @@ fn scavenge_private_runtime_orphans_locked_with(
                     path.display()
                 );
             }
-            let (current_owner, current_owner_metadata) =
-                read_private_runtime_owner(&path, expected_kind)?;
+            let (current_owner, current_owner_metadata) = read_private_runtime_owner(&owner_path)?;
             if current_owner != owner
                 || !same_filesystem_identity(&owner_metadata, &current_owner_metadata)
             {
                 bail!(
                     "private runtime owner {} changed while it was being reclaimed",
-                    expected_kind.owner_path(&path).display()
+                    owner_path.display()
                 );
             }
             remove_owned_private_runtime_directory(
                 runtime_root,
                 &path,
+                layout,
                 &owner,
                 &directory_metadata,
             )?;
@@ -729,13 +811,17 @@ fn scavenge_private_runtime_orphans_locked_with(
 }
 
 #[cfg(unix)]
-fn validate_incomplete_private_runtime_name(path: &Path, kind: PrivateRuntimeKind) -> Result<()> {
+fn incomplete_private_runtime_pid(
+    path: &Path,
+    kind: PrivateRuntimeKind,
+    layout: PrivateRuntimeLayout,
+) -> Result<u32> {
     let name = path
         .file_name()
         .and_then(OsStr::to_str)
         .context("incomplete private runtime name was not UTF-8")?;
     let remainder = name
-        .strip_prefix(kind.prefix())
+        .strip_prefix(kind.prefix(layout))
         .context("incomplete private runtime kind prefix changed")?;
     let (pid, nonce) = remainder
         .split_once('-')
@@ -758,32 +844,25 @@ fn validate_incomplete_private_runtime_name(path: &Path, kind: PrivateRuntimeKin
             path.display()
         );
     }
-    Ok(())
+    Ok(pid)
 }
 
 #[cfg(unix)]
-fn private_runtime_kind_for_name(name: &OsStr) -> Result<Option<PrivateRuntimeKind>> {
+fn private_runtime_kind_for_name(
+    name: &OsStr,
+    layout: PrivateRuntimeLayout,
+) -> Option<PrivateRuntimeKind> {
+    use std::os::unix::ffi::OsStrExt;
+
     let kinds = [
         PrivateRuntimeKind::CandidateCapture,
         PrivateRuntimeKind::CandidateValidation,
         PrivateRuntimeKind::PublicationGit,
         PrivateRuntimeKind::GhConfig,
     ];
-    let Some(name) = name.to_str() else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            return Ok(kinds
-                .iter()
-                .copied()
-                .find(|kind| name.as_bytes().starts_with(kind.prefix().as_bytes())));
-        }
-        #[cfg(not(unix))]
-        return Ok(None);
-    };
-    Ok(kinds
+    kinds
         .into_iter()
-        .find(|kind| name.starts_with(kind.prefix())))
+        .find(|kind| name.as_bytes().starts_with(kind.prefix(layout).as_bytes()))
 }
 
 fn validate_private_runtime_root(runtime_root: &Path) -> Result<()> {
@@ -844,12 +923,8 @@ fn validate_private_runtime_directory(path: &Path) -> Result<fs::Metadata> {
     Ok(metadata)
 }
 
-fn read_private_runtime_owner(
-    directory: &Path,
-    kind: PrivateRuntimeKind,
-) -> Result<(PrivateRuntimeOwner, fs::Metadata)> {
-    let path = kind.owner_path(directory);
-    let path_metadata = fs::symlink_metadata(&path)
+fn read_private_runtime_owner(path: &Path) -> Result<(PrivateRuntimeOwner, fs::Metadata)> {
+    let path_metadata = fs::symlink_metadata(path)
         .with_context(|| format!("private runtime owner {} is missing", path.display()))?;
     if path_metadata.file_type().is_symlink()
         || metadata_is_windows_reparse_point(&path_metadata)
@@ -860,7 +935,7 @@ fn read_private_runtime_owner(
             path.display()
         );
     }
-    validate_private_runtime_owner_file_metadata(&path, &path_metadata, None)?;
+    validate_private_runtime_owner_file_metadata(path, &path_metadata, None)?;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -869,19 +944,19 @@ fn read_private_runtime_owner(
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let file = options
-        .open(&path)
+        .open(path)
         .with_context(|| format!("failed to open private runtime owner {}", path.display()))?;
     let file_metadata = file
         .metadata()
         .with_context(|| format!("failed to inspect private runtime owner {}", path.display()))?;
-    validate_private_runtime_owner_file_metadata(&path, &file_metadata, Some(&file))?;
+    validate_private_runtime_owner_file_metadata(path, &file_metadata, Some(&file))?;
     if !same_filesystem_identity(&path_metadata, &file_metadata) {
         bail!(
             "private runtime owner {} changed while it was opened",
             path.display()
         );
     }
-    if file_metadata.len() == 0 || file_metadata.len() > PRIVATE_RUNTIME_OWNER_MAX_BYTES {
+    if file_metadata.len() > PRIVATE_RUNTIME_OWNER_MAX_BYTES {
         bail!(
             "private runtime owner {} has an invalid size",
             path.display()
@@ -891,7 +966,7 @@ fn read_private_runtime_owner(
     file.take(PRIVATE_RUNTIME_OWNER_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("failed to read private runtime owner {}", path.display()))?;
-    if bytes.is_empty() || bytes.len() as u64 > PRIVATE_RUNTIME_OWNER_MAX_BYTES {
+    if bytes.len() as u64 > PRIVATE_RUNTIME_OWNER_MAX_BYTES {
         bail!(
             "private runtime owner {} changed size while read",
             path.display()
@@ -953,13 +1028,14 @@ fn validate_private_runtime_owner(
     directory: &Path,
     owner: &PrivateRuntimeOwner,
     expected_kind: PrivateRuntimeKind,
+    layout: PrivateRuntimeLayout,
     current_boot_id: Option<&str>,
 ) -> Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system time before UNIX epoch while validating private runtime")?
         .as_secs();
-    let expected_name = format!("{}{}-{}", owner.kind.prefix(), owner.pid, owner.nonce);
+    let expected_name = format!("{}{}-{}", owner.kind.prefix(layout), owner.pid, owner.nonce);
     if owner.version != PRIVATE_RUNTIME_OWNER_VERSION
         || owner.pid == 0
         || owner.kind != expected_kind
@@ -1027,10 +1103,10 @@ fn validate_linux_boot_id(value: &str) -> Result<()> {
 fn remove_owned_private_runtime_directory(
     runtime_root: &Path,
     path: &Path,
+    layout: PrivateRuntimeLayout,
     expected_owner: &PrivateRuntimeOwner,
     expected_directory_metadata: &fs::Metadata,
 ) -> Result<()> {
-    let expected_kind = expected_owner.kind;
     let current_directory_metadata = validate_private_runtime_directory(path)?;
     if !same_filesystem_identity(expected_directory_metadata, &current_directory_metadata) {
         bail!(
@@ -1038,11 +1114,12 @@ fn remove_owned_private_runtime_directory(
             path.display()
         );
     }
-    let (current_owner, _) = read_private_runtime_owner(path, expected_kind)?;
+    let owner_path = expected_owner.kind.owner_path(path, layout);
+    let (current_owner, _) = read_private_runtime_owner(&owner_path)?;
     if &current_owner != expected_owner {
         bail!(
             "private runtime owner {} changed before cleanup",
-            expected_kind.owner_path(path).display()
+            owner_path.display()
         );
     }
     remove_private_runtime_directory_by_identity(runtime_root, path, expected_directory_metadata)

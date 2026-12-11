@@ -2533,21 +2533,54 @@ pub(crate) enum PrivateRuntimeKind {
     GhConfig,
 }
 
-impl PrivateRuntimeKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivateRuntimeLayout {
+    Active,
     #[cfg(unix)]
-    fn prefix(self) -> &'static str {
+    Legacy,
+}
+
+impl PrivateRuntimeLayout {
+    fn owner_file(self) -> &'static str {
         match self {
-            Self::CandidateCapture => "mars-candidate-capture-",
-            Self::CandidateValidation => "mars-candidate-validation-",
-            Self::PublicationGit => "mars-publication-git-",
-            Self::GhConfig => "mars-gh-config-",
+            Self::Active => PRIVATE_RUNTIME_OWNER_FILE,
+            #[cfg(unix)]
+            Self::Legacy => "maco-runtime-owner.json",
         }
     }
 
-    fn owner_path(self, directory: &Path) -> PathBuf {
+    fn lock_file(self) -> &'static str {
         match self {
-            Self::CandidateValidation => directory.join(".git").join(PRIVATE_RUNTIME_OWNER_FILE),
-            _ => directory.join(PRIVATE_RUNTIME_OWNER_FILE),
+            Self::Active => PRIVATE_RUNTIME_LOCK_FILE,
+            #[cfg(unix)]
+            Self::Legacy => ".maco-private-runtime.lock",
+        }
+    }
+}
+
+impl PrivateRuntimeKind {
+    #[cfg(unix)]
+    fn prefix(self, layout: PrivateRuntimeLayout) -> &'static str {
+        match (layout, self) {
+            (PrivateRuntimeLayout::Active, Self::CandidateCapture) => "mars-candidate-capture-",
+            (PrivateRuntimeLayout::Active, Self::CandidateValidation) => {
+                "mars-candidate-validation-"
+            }
+            (PrivateRuntimeLayout::Active, Self::PublicationGit) => "mars-publication-git-",
+            (PrivateRuntimeLayout::Active, Self::GhConfig) => "mars-gh-config-",
+            (PrivateRuntimeLayout::Legacy, Self::CandidateCapture) => "maco-candidate-capture-",
+            (PrivateRuntimeLayout::Legacy, Self::CandidateValidation) => {
+                "maco-candidate-validation-"
+            }
+            (PrivateRuntimeLayout::Legacy, Self::PublicationGit) => "maco-publication-git-",
+            (PrivateRuntimeLayout::Legacy, Self::GhConfig) => "maco-gh-config-",
+        }
+    }
+
+    fn owner_path(self, directory: &Path, layout: PrivateRuntimeLayout) -> PathBuf {
+        match self {
+            Self::CandidateValidation => directory.join(".git").join(layout.owner_file()),
+            _ => directory.join(layout.owner_file()),
         }
     }
 }
