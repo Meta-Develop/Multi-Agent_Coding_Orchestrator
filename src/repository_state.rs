@@ -960,10 +960,13 @@ pub(crate) fn inspect_supervisor_plan_selection(
     if let Some(context) = RepositoryStateContext::open_existing(repo, selection)? {
         context.revalidate()?;
     }
-    if let Some(selection) = selection.filter(|s| writable && s.root().is_some()) {
-        let worktree_root = worktree_root.context(
-            "writable external supervision requires an explicit owner-private Linux supervisor_worktree_root",
-        )?;
+    if let Some(selection) = selection.filter(|s| s.root().is_some()) {
+        let Some(worktree_root) = worktree_root else {
+            if writable {
+                bail!("writable external supervision requires an explicit owner-private Linux supervisor_worktree_root");
+            }
+            return Ok(());
+        };
         verify_supervisor_worktree_mount(worktree_root)?;
         let (_, repository_worktree) = repository_directories(repo)?;
         let control = open_control_root(selection.root().context("missing external state root")?)?;
@@ -1003,19 +1006,7 @@ pub(crate) fn require_supervisor_runtime_binding(
     let RepositoryStateContext::External { root, .. } = context else {
         return Ok(None);
     };
-    let binding =
-        binding.context("external supervision requires a machine-global runtime binding")?;
-    root.selection.revalidate()?;
-    if filesystem_path_bytes(&binding.config) != filesystem_path_bytes(root.selection.config_path())
-    {
-        bail!("supervisor runtime config differs from its repository-state authority");
-    }
-    let roots = inspect_supervisor_runtime_selection(&root.selection, &binding.root_id)?;
-    let roots = roots.context("external runtime selection disappeared")?;
-    roots.revalidate()?;
-    if let Some(worktree_root) = worktree_root {
-        roots.verify_worktree_separation(worktree_root)?;
-    }
+    let roots = validate_external_supervisor_runtime(&root.selection, binding, worktree_root)?;
     context.revalidate()?;
     #[cfg(target_os = "linux")]
     {
@@ -1025,6 +1016,24 @@ pub(crate) fn require_supervisor_runtime_binding(
     {
         Ok(None)
     }
+}
+
+pub(crate) fn validate_external_supervisor_runtime(
+    selection: &RepositoryStateSelection,
+    binding: Option<&crate::machine_global::MachineGlobalRetentionBinding>,
+    worktree_root: Option<&SafeRoot>,
+) -> Result<SupervisorRuntimeRoots> {
+    let binding =
+        binding.context("external supervision requires a machine-global runtime binding")?;
+    if filesystem_path_bytes(&binding.config) != filesystem_path_bytes(selection.config_path()) {
+        bail!("supervisor runtime config differs from its repository-state authority");
+    }
+    let roots = inspect_supervisor_runtime_selection(selection, &binding.root_id)?
+        .context("external runtime selection disappeared")?;
+    if let Some(worktree_root) = worktree_root {
+        roots.verify_worktree_separation(worktree_root)?;
+    }
+    Ok(roots)
 }
 
 /// Retained, existing-only prerequisites. CLI keeps these capabilities alive

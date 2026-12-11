@@ -160,6 +160,14 @@ fn validate_run_budget_pre_dispatch(
             && loaded.plan_metadata.execution_target.is_none()
             && loaded.plan_metadata.evidence_only_reaudit.is_none(),
     )?;
+    validate_plan_storage_pre_dispatch(loaded, options, verified_execution)
+}
+
+pub(super) fn validate_plan_storage_pre_dispatch(
+    loaded: &LoadedSupervisorPlan,
+    options: &SupervisorRunOptions,
+    verified_execution: bool,
+) -> Result<()> {
     let repository = crate::git_repository::discover(&options.repo)?;
     let selection = crate::repository_state::control_selection(repository.commondir())?;
     let root = supervisor_worktree_root(&repository, selection.as_ref())?;
@@ -179,21 +187,11 @@ fn validate_run_budget_pre_dispatch(
         .as_ref()
         .filter(|s| verified_execution && s.root().is_some())
     {
-        let binding = options
-            .machine_global_retention
-            .as_ref()
-            .context("external supervision requires a machine-global runtime binding")?;
-        if binding.config != selection.config_path() {
-            bail!("supervisor runtime config differs from its repository-state authority");
-        }
-        let roots = crate::repository_state::inspect_supervisor_runtime_selection(
+        crate::repository_state::validate_external_supervisor_runtime(
             selection,
-            &binding.root_id,
-        )?
-        .context("external runtime selection disappeared")?;
-        if let Some(root) = root.as_ref().filter(|_| writable) {
-            roots.verify_worktree_separation(root)?;
-        }
+            options.machine_global_retention.as_ref(),
+            root.as_ref(),
+        )?;
     }
     Ok(())
 }

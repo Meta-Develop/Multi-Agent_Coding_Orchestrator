@@ -228,6 +228,7 @@ struct RetentionFinalizationEvidence {
     marker_present: bool,
     payload_marker_present: bool,
     payload_lock_present: bool,
+    private_invocation_pending: bool,
 }
 
 impl RetentionFinalizationEvidence {
@@ -243,11 +244,19 @@ fn retention_finalization_evidence(
     payload: &SafeRoot,
 ) -> Result<RetentionFinalizationEvidence> {
     let external = external_artifact_selection(repository)?;
+    let private_invocation_pending = if external && family == RunArtifactFamily::Supervise {
+        private_invocation_reservations_present(
+            open_artifact_control(repository, family, run_id, false)?.as_ref(),
+        )?
+    } else {
+        false
+    };
     // Payload control names are only presence signals for unfinalized retention.
     Ok(RetentionFinalizationEvidence {
         marker_present: artifact_marker_exists(repository, family, run_id, payload)?,
         payload_marker_present: external && finalization_marker_name(payload)?.is_some(),
         payload_lock_present: external && payload.direct_child_exists(RUN_LOCK_FILE)?,
+        private_invocation_pending,
     })
 }
 

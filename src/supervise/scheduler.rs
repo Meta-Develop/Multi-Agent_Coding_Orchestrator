@@ -8063,7 +8063,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         crate::repository_state::require_supervisor_runtime_binding(
             &state_context,
             options.machine_global_retention.as_ref(),
-            supervisor_worktree_root.as_ref().filter(|_| writable),
+            supervisor_worktree_root.as_ref(),
         )?
     } else {
         None

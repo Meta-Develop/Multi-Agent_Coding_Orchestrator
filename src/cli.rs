@@ -2343,8 +2343,8 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                     writable,
                     worktree_root.as_ref(),
                 )?;
-                if let (true, Some(runtime), Some(worktree)) =
-                    (writable, runtime_roots.as_ref(), worktree_root.as_ref())
+                if let (Some(runtime), Some(worktree)) =
+                    (runtime_roots.as_ref(), worktree_root.as_ref())
                 {
                     runtime.verify_worktree_separation(worktree)?;
                 }

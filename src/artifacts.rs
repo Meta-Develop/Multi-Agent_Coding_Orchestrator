@@ -568,18 +568,23 @@ fn invocation_recovery_name(name: &Path) -> String {
 }
 
 fn ensure_no_private_invocation_reservations(control: Option<&ArtifactControl>) -> Result<()> {
-    if let Some(control) = control {
-        let names = control
-            .run
-            .direct_child_names_bounded(MAX_ARTIFACT_SCRATCH_DIRECTORIES + 16)?;
-        if names.iter().any(|name| {
-            name.to_string_lossy()
-                .starts_with(INVOCATION_RECOVERY_PREFIX)
-        }) {
-            bail!("unresolved private supervisor invocation scratch requires recovery");
-        }
+    if private_invocation_reservations_present(control)? {
+        bail!("unresolved private supervisor invocation scratch requires recovery");
     }
     Ok(())
+}
+
+fn private_invocation_reservations_present(control: Option<&ArtifactControl>) -> Result<bool> {
+    let Some(control) = control else {
+        return Ok(false);
+    };
+    let names = control
+        .run
+        .direct_child_names_bounded(MAX_ARTIFACT_SCRATCH_DIRECTORIES + 16)?;
+    Ok(names.iter().any(|name| {
+        name.to_string_lossy()
+            .starts_with(INVOCATION_RECOVERY_PREFIX)
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2681,7 +2686,8 @@ fn prune_artifacts_at<F: Copy>(
 
             match item.state {
                 RetentionItemState::Unfinalized(evidence)
-                    if evidence.is_unverifiable() && !policy.reclaim_unverifiable =>
+                    if evidence.private_invocation_pending
+                        || (evidence.is_unverifiable() && !policy.reclaim_unverifiable) =>
                 {
                     kept_count = kept_count.saturating_add(1);
                     refused_unfinalized_count = refused_unfinalized_count.saturating_add(1);
@@ -2693,10 +2699,11 @@ fn prune_artifacts_at<F: Copy>(
                         age_seconds,
                         RunArtifactPruneAction::RefuseUnfinalized,
                         selected_by,
-                        Some(
-                            "refusing to reclaim an artifact with unverifiable finalization evidence without explicit opt-in"
-                                .to_string(),
-                        ),
+                        Some(if evidence.private_invocation_pending {
+                            "refusing to reclaim a run with unresolved private invocation scratch".to_string()
+                        } else {
+                            "refusing to reclaim an artifact with unverifiable finalization evidence without explicit opt-in".to_string()
+                        }),
                     ));
                 }
                 RetentionItemState::Unfinalized(_) | RetentionItemState::External => {

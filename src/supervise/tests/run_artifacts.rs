@@ -146,6 +146,13 @@ fn writable_fake_supervision_captures_a_candidate_across_mounts() -> Result<()> 
             |root| inspect_supervisor_plan_selection(&repository, Some(&selection), true, root);
         assert!(admit(None).is_err());
         assert!(admit(Some(&control)).is_err());
+        assert!(inspect_supervisor_plan_selection(
+            &repository,
+            Some(&selection),
+            false,
+            Some(&control)
+        )
+        .is_err());
         fs::set_permissions(lanes.path(), fs::Permissions::from_mode(0o755))?;
         assert!(admit(Some(&lanes)).is_err());
         fs::set_permissions(lanes.path(), fs::Permissions::from_mode(0o700))?;
@@ -278,6 +285,26 @@ fn writable_fake_supervision_captures_a_candidate_across_mounts() -> Result<()> 
             .err()
             .context("an unresolved private invocation must deny reopening")?;
         assert!(format!("{error:#}").contains("unresolved private supervisor invocation scratch"));
+        let pruning = crate::artifacts::prune_runs_with_policy(
+            &repo,
+            RunArtifactFamily::Supervise,
+            &crate::artifacts::ArtifactRetentionPolicy {
+                unfinalized_grace: Some(Duration::ZERO),
+                reclaim_unverifiable: true,
+                external_writers_stopped: true,
+                ..crate::artifacts::ArtifactRetentionPolicy::count_only(0)
+            },
+            true,
+        )?;
+        let pending = pruning
+            .entries
+            .iter()
+            .find(|entry| entry.run_id == "external-runtime-journal")
+            .context("unresolved run must remain visible to retention")?;
+        assert_eq!(
+            pending.action,
+            crate::artifacts::RunArtifactPruneAction::RefuseUnfinalized
+        );
         Ok(())
     })
 }
