@@ -1178,12 +1178,17 @@ impl AttachedProcessTree {
                                     command,
                                     || unit.revalidate_native_start_entry(),
                                     has_release_validator.then_some(&mut check_authority),
-                                    |deadlines| {
-                                        unit.signal_start_gate(&mut gate, deadlines, cancellation)
+                                    |deadlines, clear_until| {
+                                        unit.signal_start_gate(
+                                            &mut gate,
+                                            deadlines,
+                                            cancellation,
+                                            Some(clear_until),
+                                        )
                                     },
                                 ),
                                 _ => Ok(check_authority().and_then(|()| {
-                                    unit.signal_start_gate(&mut gate, deadlines, cancellation)
+                                    unit.signal_start_gate(&mut gate, deadlines, cancellation, None)
                                 })),
                             }
                         }

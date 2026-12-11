@@ -1464,6 +1464,7 @@ impl SystemdUnit {
         gate: &mut File,
         deadlines: &ProcessDeadlines,
         cancellation: &ProcessCancellation,
+        clear_until: Option<Instant>,
     ) -> io::Result<()> {
         if let Some(tree) = &self.active_session_tree {
             tree.verify_release()?;
@@ -1478,6 +1479,12 @@ impl SystemdUnit {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "the total operation deadline was exhausted during containment setup",
+            ));
+        }
+        if clear_until.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "active-session clearance expired before the containment gate could release",
             ));
         }
         gate.write_all(b"start\n")

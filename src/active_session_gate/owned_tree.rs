@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use super::SYSTEMD_OPERATION_GRACE;
 use super::{
     ensure_not_cancelled, ensure_setup_budget, process_ownership_error, FixedProcessDeadline,
     ProcessCancellation, ProcessDeadlines, ProcessRunError, ProcessSpec, POLL_INTERVAL,
@@ -25,6 +27,13 @@ pub(super) enum ActiveSessionAdmission {
         gate: ActiveSessionGate,
         receipt: Receipt,
     },
+}
+
+pub(super) struct AdmissionClearance {
+    #[cfg(target_os = "linux")]
+    held: Duration,
+    #[cfg(target_os = "linux")]
+    observed_at: Instant,
 }
 
 pub(super) struct Receipt {
@@ -100,7 +109,7 @@ impl ActiveSessionAdmission {
         command: &str,
         revalidate_entry: impl Fn() -> io::Result<()>,
         mut validate_authority: Option<impl FnMut() -> io::Result<()>>,
-        mut release: impl FnMut(&ProcessDeadlines) -> io::Result<()>,
+        mut release: impl FnMut(&ProcessDeadlines, Instant) -> io::Result<()>,
     ) -> Result<io::Result<()>, ProcessRunError> {
         let phase = "active-session start gate";
         loop {
@@ -112,10 +121,8 @@ impl ActiveSessionAdmission {
             }
             // A hold observed after the expensive custody check requires another
             // revalidation before the next final detector check.
-            if !self
-                .wait(cancellation, label, command, deadlines)?
-                .is_zero()
-            {
+            let mut clearance = self.wait(cancellation, label, command, deadlines)?;
+            if !clearance.held.is_zero() {
                 continue;
             }
             if let Some(validate) = validate_authority.as_mut() {
@@ -124,27 +131,24 @@ impl ActiveSessionAdmission {
                 }
                 // The authority check can include a CAM round trip. Observe again
                 // before signalling, and start over after any resulting hold.
-                if !self
-                    .wait(cancellation, label, command, deadlines)?
-                    .is_zero()
-                {
+                clearance = self.wait(cancellation, label, command, deadlines)?;
+                if !clearance.held.is_zero() {
                     continue;
                 }
-                let observed = Instant::now();
-                // Also catch authority changes during that final observation. Do
-                // not release if this confirmation outlasts the polling cadence.
+                // Also catch authority changes during that final observation.
                 if let Err(error) = validate() {
                     return Ok(Err(error));
                 }
-                if observed.elapsed() >= self.poll_interval() {
-                    continue;
-                }
             }
+            // The cadence controls repeat observations. The bounded Systemd
+            // start handshake has its own window for final custody and authority
+            // checks, enforced again immediately before writing the gate.
+            let clear_until = clearance.observed_at + SYSTEMD_OPERATION_GRACE;
             let mut signal = || {
                 ensure_not_cancelled(cancellation, label, command, phase)?;
                 ensure_setup_budget(deadlines.setup(), label, command, phase)?;
                 deadlines.fixed.ensure_budget(label, command, phase)?;
-                Ok(release(deadlines))
+                Ok(release(deadlines, clear_until))
             };
             let Some(worker) = worker else {
                 return signal();
@@ -158,15 +162,14 @@ impl ActiveSessionAdmission {
         }
     }
 
-    // Returns only the time excluded from the operation budget. A clear check
-    // on the first observation consumes the ordinary setup budget.
+    // A clear check on the first observation consumes the ordinary setup budget.
     pub(super) fn wait(
         &self,
         cancellation: &ProcessCancellation,
         label: &str,
         command: &str,
         deadlines: &mut ProcessDeadlines,
-    ) -> Result<Duration, ProcessRunError> {
+    ) -> Result<AdmissionClearance, ProcessRunError> {
         let phase = "active-session admission";
         let fixed = deadlines.fixed;
         let check_budget = |elapsed| {
@@ -191,25 +194,35 @@ impl ActiveSessionAdmission {
             let ready = match self {
                 Self::Supervised(coordinator) => coordinator
                     .refresh_interruptible(true, &interrupted)
-                    .and_then(|_| coordinator.permits_dispatch()),
+                    .and_then(|(_, observed_at)| {
+                        coordinator
+                            .permits_dispatch()
+                            .map(|ready| (ready, observed_at))
+                    }),
                 Self::Standalone { gate, receipt } => {
                     gate.check_interruptible(&interrupted).map(|observation| {
+                        let observed_at = Instant::now();
                         receipt.observe(observation);
                         if !observation.permitted && held_at.is_none() {
                             receipt.record("spawn_held", observation, 0);
                         }
-                        observation.permitted
+                        (observation.permitted, observed_at)
                     })
                 }
             };
             check_budget(elapsed)?;
-            let ready = ready.map_err(|source| {
+            let (ready, _observed_at) = ready.map_err(|source| {
                 process_ownership_error(label.to_owned(), command.to_owned(), source)
             })?;
             if ready {
                 let held = held_at.map_or(Duration::ZERO, |at: Instant| at.elapsed());
                 deadlines.extend_for_hold(held, label, command)?;
-                return Ok(held);
+                return Ok(AdmissionClearance {
+                    #[cfg(target_os = "linux")]
+                    held,
+                    #[cfg(target_os = "linux")]
+                    observed_at: _observed_at,
+                });
             }
             held_at.get_or_insert_with(Instant::now);
             let next_poll = Instant::now() + self.poll_interval();
@@ -279,7 +292,7 @@ fn start_gate_revalidates_authority_after_an_admission_hold() {
                 "fixture authority changed during the hold",
             ))
         }),
-        |_| panic!("changed authority must not release the target"),
+        |_, _| panic!("changed authority must not release the target"),
     );
     assert_eq!(
         result.unwrap().unwrap_err().to_string(),
@@ -350,7 +363,7 @@ fn start_gate_observes_a_hold_that_begins_during_authority_validation() {
                     "fixture authority invalidated during hold",
                 ))
             }),
-            |_| panic!("protected transition must renew the authority check"),
+            |_, _| panic!("protected transition must renew the authority check"),
         )
         .unwrap()
         .unwrap_err();

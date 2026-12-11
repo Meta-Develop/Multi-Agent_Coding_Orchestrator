@@ -5,7 +5,7 @@ use std::{
     marker::PhantomData,
     rc::Rc,
     sync::{Arc, Mutex, MutexGuard, TryLockError},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::Serialize;
@@ -209,13 +209,14 @@ impl ActiveSessionCoordinator {
     #[cfg(test)]
     pub(crate) fn refresh(&self, has_pending_dispatch: bool) -> io::Result<GateObservation> {
         self.refresh_interruptible(has_pending_dispatch, &|| false)
+            .map(|(observation, _)| observation)
     }
 
     pub(crate) fn refresh_interruptible(
         &self,
         has_pending_dispatch: bool,
         interrupted: &dyn Fn() -> bool,
-    ) -> io::Result<GateObservation> {
+    ) -> io::Result<(GateObservation, Instant)> {
         // Serialize observation through publication while keeping the state
         // readable during detection so workers can act on published stops.
         let _refresh = loop {
@@ -234,6 +235,7 @@ impl ActiveSessionCoordinator {
         };
         self.operational_state()?.observation_current = false;
         let observation = self.detector.check_interruptible(interrupted)?;
+        let observed_at = Instant::now();
         let mut state = self.operational_state()?;
         if interrupted() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -255,7 +257,7 @@ impl ActiveSessionCoordinator {
         if has_pending_dispatch {
             state.record_held_dispatch()?;
         }
-        Ok(observation)
+        Ok((observation, observed_at))
     }
 
     pub(crate) fn permits_dispatch(&self) -> io::Result<bool> {

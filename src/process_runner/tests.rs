@@ -3925,6 +3925,29 @@ fn systemd_unit_fixture(runtime: &Path, helper_search_path: Option<OsString>) ->
 
 #[cfg(target_os = "linux")]
 #[test]
+fn systemd_start_gate_does_not_write_after_clearance_expires() {
+    let temp = tempfile::tempdir().unwrap();
+    let unit = systemd_unit_fixture(&temp.path().join("runtime"), None);
+    let gate_path = temp.path().join("signal");
+    let mut gate = File::create(&gate_path).unwrap();
+    let deadlines = ProcessDeadlines {
+        elapsed: None,
+        fixed: FixedProcessDeadline::default(),
+    };
+    let error = unit
+        .signal_start_gate(
+            &mut gate,
+            &deadlines,
+            &ProcessCancellation::new(),
+            Some(Instant::now()),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(fs::metadata(gate_path).unwrap().len(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn systemd_teardown_retains_staged_codex_home_files_for_the_parent() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("runtime");

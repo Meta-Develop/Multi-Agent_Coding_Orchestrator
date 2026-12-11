@@ -116,8 +116,21 @@ fn exercise_cgroup_hold() {
     );
 
     set_state(root, "detection-error");
+    wait_until("both runners record detector failure", || {
+        first.assert_running();
+        deferred.assert_running();
+        has_event(&first_dir, "active_session_detector_failed")
+            && has_event(&deferred_dir, "active_session_detector_failed")
+    });
+    assert_eq!(progress(&first_dir), stopped_progress, "paused tree ran");
+    assert!(
+        !deferred_dir.join("worker-started").try_exists().unwrap(),
+        "deferred worker started during a detector failure"
+    );
+
+    set_state(root, "idle");
     wait_until(
-        "zero-match detection-error resumes work and admits the deferred launch",
+        "verified idle resumes work and admits the deferred launch",
         || {
             first.assert_running();
             deferred.assert_running();
@@ -128,7 +141,6 @@ fn exercise_cgroup_hold() {
         },
     );
 
-    set_state(root, "idle");
     wait_until("both hooks verify idle again", || {
         latest_observation(&first_hook, "idle") && latest_observation(&deferred_hook, "idle")
     });
@@ -141,6 +153,8 @@ fn exercise_cgroup_hold() {
         &[
             ("active_session_detected", 1, 0),
             ("workers_paused", 1, 1),
+            ("active_session_detector_failed", 0, 0),
+            ("active_session_detector_recovered", 0, 0),
             ("active_session_cleared", 0, 0),
             ("workers_resumed", 0, 1),
         ],
@@ -150,6 +164,8 @@ fn exercise_cgroup_hold() {
         &[
             ("active_session_detected", 1, 0),
             ("spawn_held", 1, 0),
+            ("active_session_detector_failed", 0, 0),
+            ("active_session_detector_recovered", 0, 0),
             ("active_session_cleared", 0, 0),
         ],
     );
