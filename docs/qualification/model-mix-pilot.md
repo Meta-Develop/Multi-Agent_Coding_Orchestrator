@@ -57,25 +57,37 @@ when available. Grok workers require matching served models.
 Selection priors must use public per-effort benchmark scores with source URL
 and benchmark/snapshot date; no xhigh-to-low substitution is permitted.
 
-Prepare live inputs under the [shared prerequisites](README.md). Verify the
-exact Linux managed writable lanes for the frozen executables, including standard
-Grok 4.6 and 4.7 at `xhigh` over `headless_streaming_json`, and verify account and
-capacity admission under the applicable provider contract. Copy the caller plan
+**Live pilot blocked.** The evaluator checks that the frozen operator contract
+is current and lists the exact runtime, model and configured pricing plan for
+the Worker and Auditor in every arm. The held-out supervisor report leaves
+Grok settlement cost unknown even when authenticated token usage is complete.
+The caller plan also cannot establish which account the supervisor will bind
+for a future cell. The evaluator refuses the comparison before reservation or
+dispatch, including the all-Sol baseline, when an arm lacks a matching scope
+or attributable pricing cannot be established.
+
+Before a live run can be approved, the evaluator needs evidence tying each
+paid launch to its actual account and applicable plan, and an attributable cost
+record for authenticated usage on that runtime. Prepare inputs under the
+[shared prerequisites](README.md). Verify the exact Linux managed writable lanes
+for the frozen executables, including standard Grok 4.6 and 4.7 at `xhigh` over
+`headless_streaming_json`, and verify account and capacity admission under the
+applicable provider contract. Copy the caller plan
 outside the evaluated repository. Complete the existing
 [`operator-pricing.template.json`](../../examples/supervise/operator-pricing.template.json)
 mechanism in that operator-owned plan. Supply `pricing_plan_id`, exact account,
 model and plan scopes for both runtimes, contract ID, revision, effective and
-expiry dates, source and the normalized price-map digest. The execution preflight
-requires a validated operator contract before reserving a paid comparison run.
-The applicable contract is an operator input; do not substitute public API
-list prices or serialized zero cost. Keep provider-reported USD, contract cost
+expiry dates, source and the normalized price-map digest. Use contract rates
+applicable to the actual bound account and plan. Keep provider-reported USD, contract cost
 equivalents and Build allowance consumption distinct. Quota conversion and
-unavailable reasoning counts stay unknown; reasoning included in output must
-not be charged twice. Preserve the completed pricing contract unchanged across
+unavailable reasoning counts stay unknown. Count reasoning included in output
+toward output once. Preserve the completed pricing contract unchanged across
 arms. Freeze dated admissible priors/capability evidence for Sol, standard 4.6
 and standard 4.7 at xhigh in the source repository, and use its exact commit.
 
-After those gates and explicit paid-run approval, the exact live command is:
+The live command below is for use once attributable pricing evidence and the
+applicable contract are in place, the other gates pass, and the paid run is
+explicitly approved.
 
 ```bash
 env MARS_GROK_BIN="$grok" MARS_GROK_INTERACTION_PROTOCOL=headless_streaming_json \

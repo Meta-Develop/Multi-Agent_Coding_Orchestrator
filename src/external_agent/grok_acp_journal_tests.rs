@@ -128,4 +128,5 @@ fn grok47_acp_runner_sends_the_bound_worker_journal_prompt_once() -> Result<()> 
     fs::write(&target.prompt, b"substituted effective prompt")?;
     assert!(binding.revalidate(&spec, &target, &argv, profile).is_err());
     assert!(grok_acp_launch_prompt(&fs::read(&target.prompt)?, Some(&binding)).is_err());
+    Ok(())
 }

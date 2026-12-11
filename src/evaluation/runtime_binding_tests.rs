@@ -194,6 +194,114 @@ fn runtime_binding_refuses_partial_role_mismatch_fake_and_nonterminal_arms() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn paid_comparison_refuses_insufficient_pricing_before_reservation() {
+    use crate::llm::{pricing_contract::price_map_sha256, provider::ModelPricing};
+
+    let manifest = pilot_manifest();
+    let mut baseline_only = manifest.clone();
+    baseline_only.profiles.truncate(1);
+    let (_source, source_repo, base_commit) = init_committed_source_repo("baseline");
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = direct_plan(dir.path());
+    let mut plan: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let (_artifact, artifact_repo) = artifact_owner();
+    let mut request = real_provider_request(
+        HeldOutExplicitSourceBaseline {
+            source_repo,
+            base_commit,
+        },
+        path,
+    );
+    request.runtime = SupervisorRuntime::Codex;
+    let grok = fixture_runtime_executable(dir.path(), "grok-bin");
+    request
+        .additional_runtime_executables
+        .push(HeldOutAdditionalRuntimeBinding {
+            runtime: SupervisorRuntime::Grok,
+            executable: grok.clone(),
+        });
+    let _runtime_bindings = crate::supervise::bind_explicit_runtime_executables(
+        &request.source.source_repo,
+        &crate::orchestrator::RunId::new("held-out-runtime-binding-preflight").unwrap(),
+        request.runtime,
+        &request.runtime_executable,
+        &[(SupervisorRuntime::Grok, grok)],
+    )
+    .unwrap();
+
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fixtures/schemas/operator-pricing-plan-v1.valid.json"
+    ))
+    .unwrap();
+    let rate: ModelPricing =
+        serde_json::from_value(fixture["model_pricing"]["synthetic-fixture-model"].clone())
+            .unwrap();
+    let plan_id = fixture["pricing_plan_id"].as_str().unwrap();
+    let codex_scope = ("codex", "gpt-6.1-sol", plan_id);
+    let exact_grok = [("grok", "grok-4.6", plan_id), ("grok", "grok-4.7", plan_id)];
+    for (comparison, grok_scopes, expected) in [
+        (
+            &manifest,
+            &[][..],
+            "sol-grok-4.6' worker has no operator pricing scope",
+        ),
+        (
+            &manifest,
+            &[("codex", "grok-4.6", plan_id), exact_grok[1]][..],
+            "sol-grok-4.6' worker has no operator pricing scope",
+        ),
+        (
+            &manifest,
+            &[exact_grok[0], ("grok", "grok-4.7", "other-plan")][..],
+            "sol-grok-4.7' worker has no operator pricing scope",
+        ),
+        (
+            &manifest,
+            &exact_grok[..],
+            "pricing is unsupported for runtime 'grok', model 'grok-4.6'",
+        ),
+        (
+            &baseline_only,
+            &[][..],
+            "cannot verify exact operator pricing coverage for the bound account",
+        ),
+    ] {
+        let mut prices = BTreeMap::new();
+        let mut scopes = Vec::new();
+        for (runtime, model, scope_plan) in
+            std::iter::once(codex_scope).chain(grok_scopes.iter().copied())
+        {
+            prices.insert(model.to_string(), rate);
+            scopes.push(json!({
+                "runtime": runtime,
+                "model": model,
+                "account_id": "synthetic-fixture-account",
+                "plan_id": scope_plan,
+            }));
+        }
+        let mut contract = fixture["pricing_contract"].clone();
+        contract["scopes"] = json!(scopes);
+        contract["price_map_sha256"] = json!(price_map_sha256(&prices).unwrap());
+        plan["pricing_contract"] = contract;
+        plan["model_pricing"] = json!(prices);
+        plan["pricing_plan_id"] = json!(plan_id);
+        fs::write(&request.provider_plan, serde_json::to_vec(&plan).unwrap()).unwrap();
+
+        let error =
+            super::super::executed_experiment::run_held_out_real_provider_experiment_with_admission(
+                comparison,
+                request.clone(),
+                &artifact_repo,
+                || panic!("pricing must refuse before the reservation hook or any paid dispatch"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+        no_reserved_runs(&artifact_repo);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn cross_runtime_unknown_identity_withholds_later_paid_cells_and_rejects_tampering() {
     let manifest = pilot_manifest();
     let (_source, source_repo, base_commit) = init_committed_source_repo("baseline");

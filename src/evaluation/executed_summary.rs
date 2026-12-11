@@ -334,10 +334,14 @@ fn compare_runtime_bound_runs(
     fn dispatch(
         run: &ObservedExperimentRun,
     ) -> Option<super::runtime_binding::AppliedRoleSelections<'_>> {
-        run.profile_binding
-            .as_ref()?
-            .applied_role_selections(run.measurements.as_ref()?)
-            .ok()
+        let binding = run.profile_binding.as_ref()?;
+        let measurements = run.measurements.as_ref()?;
+        if !measurements.captured_role_identity_matches(binding)
+            || !parent_review_capture_proven(measurements, &run.held_out)
+        {
+            return None;
+        }
+        binding.applied_role_selections(measurements).ok()
     }
     let comparability = match (dispatch(left), dispatch(right)) {
         (Some(left), Some(right)) if left != right => {
@@ -1408,6 +1412,28 @@ mod tests {
             workspace.path(),
             &BTreeSet::new(),
         )?;
+        let mut unpriced = run.clone();
+        let unpriced_measurements = unpriced.measurements.as_mut().unwrap();
+        assert!(unpriced_measurements.pricing.is_none());
+        unpriced_measurements.bind_captured_role_identity(&binding)?;
+        unpriced.profile_binding = Some(binding.clone());
+        assert_eq!(
+            compare_runtime_bound_runs(&unpriced, &unpriced),
+            (
+                RequirementFourComparability::DispatchGroundedSelectionsEquivalent,
+                ExecutionTelemetryComparability::Incomparable,
+            )
+        );
+        let replay: ObservedExperimentRun =
+            serde_json::from_slice(&serde_json::to_vec(&unpriced)?)?;
+        assert_eq!(
+            compare_runtime_bound_runs(&unpriced, &replay),
+            (
+                RequirementFourComparability::Incomparable,
+                ExecutionTelemetryComparability::Incomparable,
+            )
+        );
+
         measurements.bind_captured_role_identity(&binding)?;
         run.profile_binding = Some(binding);
         run.measurements = Some(measurements);
@@ -1429,8 +1455,11 @@ mod tests {
             .unwrap()
             .requested_effort = Some("high".into());
         assert_eq!(
-            compare_runtime_bound_runs(&run, &changed).1,
-            ExecutionTelemetryComparability::Incomparable
+            compare_runtime_bound_runs(&run, &changed),
+            (
+                RequirementFourComparability::Incomparable,
+                ExecutionTelemetryComparability::Incomparable,
+            )
         );
         changed
             .measurements

@@ -34,6 +34,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod pricing;
+
 /// v1/v2 experiment scores remain unchanged. This schema supplies observations,
 /// not an evaluation certificate, an economic score, or a production selection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,8 +153,10 @@ impl ObservedExperimentRun {
         {
             bail!("one or more dispatches lack complete operator-contract usage and cost");
         }
-        if !measurements.captured_role_identity_matches(binding) {
-            bail!("role identity is not bound to an in-process parent capture");
+        if !measurements.captured_role_identity_matches(binding)
+            || !parent_review_capture_proven(measurements, &self.held_out)
+        {
+            bail!("role identity and measurements must match their in-process parent capture");
         }
         Ok(measurements)
     }
@@ -425,26 +429,14 @@ pub(crate) fn run_held_out_real_provider_experiment_with_admission<F>(
 where
     F: FnOnce() -> Result<()>,
 {
+    let parent_runtime = request.runtime;
     run_held_out_real_provider_experiment_with_dispatch_and_admission(
         manifest,
         request,
         artifact_repo,
         supervise::run_held_out_production_experiment,
         |frozen| {
-            if manifest
-                .profiles
-                .iter()
-                .any(|profile| profile.worker_runtime.is_some())
-            {
-                // The caller-plan loader already checked the contract and price-map digest.
-                let plan: serde_json::Value = serde_json::from_slice(&frozen.caller_plan_bytes)?;
-                if plan
-                    .get("pricing_contract")
-                    .is_none_or(serde_json::Value::is_null)
-                {
-                    bail!("runtime-bound paid comparison requires an operator pricing contract");
-                }
-            }
+            pricing::require_paid_comparison_coverage(manifest, parent_runtime, frozen)?;
             before_reservation()
         },
     )
