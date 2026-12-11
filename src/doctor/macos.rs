@@ -3,8 +3,9 @@
 
 use super::{check, one_line, Check, Status};
 use crate::host_storage::MacOsRoute;
+use crate::process_runner::MACOS_REQUIRED_CONTAINMENT_REFUSAL;
 
-const TOOL_REMEDY: &str = "provide a root-owned executable and safe ancestors at a fixed system entry; group/world-writable paths are refused; PATH is not used";
+const TOOL_REMEDY: &str = "check the root-owned executable and safe ancestors at a fixed system entry under /opt/homebrew/bin, /usr/local/bin, /usr/bin, or /bin; group/world-writable paths are refused; PATH is not used";
 const CONTAINMENT_REMEDY: &str =
     "use a qualified Linux route until a reviewed Darwin containment backend lands";
 const MAX_OBSERVATION_CHARS: usize = 1024;
@@ -48,7 +49,7 @@ fn evaluate(observations: &MacOsObservations) -> MacOsRoute {
         containment_status: check(
             "containment_status",
             Status::Fail,
-            "local macOS writable containment refused before spawn: MacOsHasNoReviewedProfile; no reviewed Darwin backend",
+            MACOS_REQUIRED_CONTAINMENT_REFUSAL,
             CONTAINMENT_REMEDY,
         ),
         interim_routes: vec![
@@ -123,6 +124,18 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_collection_reports_darwin_admission_and_architecture() {
+        let route = collect_native();
+        assert_eq!(route.arch, std::env::consts::ARCH);
+        assert_eq!(route.containment_status.status, Status::Fail);
+        assert_eq!(
+            route.containment_status.reason,
+            MACOS_REQUIRED_CONTAINMENT_REFUSAL,
+        );
     }
 
     #[test]

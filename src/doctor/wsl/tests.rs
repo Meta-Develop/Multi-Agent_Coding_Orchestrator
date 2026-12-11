@@ -27,7 +27,7 @@ fn ready_json() -> serde_json::Value {
         "systemd": true, "cgroup_v2": true, "delegated_cgroup": true,
         "helpers_available": [true, true, true, true, true, true, true],
         "runtime_directory": "/run/user/1000",
-        "mars": {"path": "/usr/local/bin/mars", "version": VERSION},
+        "mars": {"path": "/usr/local/bin/mars", "version": VERSION, "source_revision": FIXTURE_REVISION},
         "codex": "/usr/bin/codex"
     })
 }
@@ -50,11 +50,11 @@ fn evaluate_probe(probe: &FakeProbe) -> Vec<Check> {
 }
 
 fn evaluate_route(probe: &FakeProbe) -> crate::host_storage::WslRoute {
-    evaluate_windows_wsl_route(&collect(probe, None), VERSION)
+    evaluate_windows_wsl_route(&collect(probe, None), &fixture_build(VERSION))
 }
 
 #[test]
-fn ready_wsl2_has_package_parity_but_does_not_claim_launch_or_login_qualification() {
+fn ready_wsl2_has_build_parity_and_requires_launch_and_login_qualification() {
     let probe = probe(ready_json());
     let rows = evaluate_probe(&probe);
     for id in [
@@ -86,6 +86,56 @@ fn ready_wsl2_has_package_parity_but_does_not_claim_launch_or_login_qualificatio
             Observation::Guest("Ubuntu".into())
         ]
     );
+}
+
+#[test]
+fn same_package_version_cannot_hide_a_different_or_unstructured_build() {
+    for (revision, message) in [
+        (
+            serde_json::json!("fedcba9876543210fedcba9876543210fedcba98"),
+            "clean source revisions differ",
+        ),
+        (
+            serde_json::Value::Null,
+            "valid clean structured build identity",
+        ),
+        (
+            serde_json::json!("not-a-revision"),
+            "valid clean structured build identity",
+        ),
+    ] {
+        let mut json = ready_json();
+        json["mars"]["source_revision"] = revision;
+        let route = evaluate_route(&probe(json));
+        assert_eq!(route.version_parity.status, Status::Fail);
+        assert!(route.version_parity.reason.contains(message));
+    }
+    let snapshot = collect(&probe(ready_json()), None);
+    let native =
+        crate::build_identity::resolve_recorded_identity(VERSION, FIXTURE_REVISION, "dirty");
+    let route = evaluate_windows_wsl_route(&snapshot, &native);
+    assert_eq!(route.version_parity.status, Status::Warn);
+    assert!(route
+        .version_parity
+        .reason
+        .contains("launcher requires one"));
+}
+
+#[test]
+fn login_metadata_is_actionable_without_claiming_active_authentication() {
+    for (status, reason) in [
+        ("private_marker_present", "metadata is present"),
+        ("private_marker_missing", "a keyring or CAM may be in use"),
+        ("home_missing", "home path is missing"),
+        ("unverified", "check CODEX_HOME placement and ownership"),
+    ] {
+        let mut json = ready_json();
+        json["codex_login"] = status.into();
+        let route = evaluate_route(&probe(json));
+        assert_eq!(route.login_separation.status, Status::Warn);
+        assert!(route.login_separation.reason.contains(reason));
+        assert!(route.login_separation.reason.contains("provider validity"));
+    }
 }
 
 #[test]
@@ -262,8 +312,7 @@ fn readonly_probe_plan_uses_no_shell_profiles_setup_login_or_mutation() {
     }
     assert!(GUEST_READ_ONLY.contains("open(path, 'r')"));
     assert!(GUEST_READ_ONLY.contains("stdin=subprocess.DEVNULL"));
-    // Credential names may appear in the metadata inventory exclusion list;
-    // the virtual filesystem regression verifies they are never statted/read.
+    // The temp inventory excludes credential names before stat/open.
     assert!(GUEST_READ_ONLY.contains("'auth.json', 'credentials', 'credentials.json'"));
     // Inspect the native transport without ever executing it, on every target.
     let native = include_str!("native.rs");
@@ -279,10 +328,11 @@ fn readonly_probe_plan_uses_no_shell_profiles_setup_login_or_mutation() {
         probe.guest.clone(),
     );
     let snapshot = collect(&probe, None);
-    let first = serde_json::to_vec(&evaluate_windows_wsl_route(&snapshot, VERSION)).unwrap();
+    let build = fixture_build(VERSION);
+    let first = serde_json::to_vec(&evaluate_windows_wsl_route(&snapshot, &build)).unwrap();
     assert_eq!(
         first,
-        serde_json::to_vec(&evaluate_windows_wsl_route(&snapshot, VERSION)).unwrap()
+        serde_json::to_vec(&evaluate_windows_wsl_route(&snapshot, &build)).unwrap()
     );
     assert_eq!(
         before,
