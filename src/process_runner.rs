@@ -3311,7 +3311,7 @@ impl ProcessRunError {
             .is_some_and(|source| source.is::<PreSpawnSetupTimeout>())
     }
 
-    fn mark_setup_timeout_before_spawn(mut self) -> Self {
+    pub(crate) fn mark_setup_timeout_before_spawn(mut self) -> Self {
         if let Self::SetupTimeout { source, .. } = &mut self {
             let original = std::mem::replace(source, io::ErrorKind::TimedOut.into());
             *source = io::Error::new(original.kind(), PreSpawnSetupTimeout(original));

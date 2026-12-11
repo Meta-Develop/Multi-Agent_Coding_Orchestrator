@@ -847,7 +847,8 @@ mod tests {
                     command: "synthetic catalog".into(),
                     phase: "pre-release setup",
                     source: std::io::Error::from(std::io::ErrorKind::TimedOut),
-                })
+                }
+                .mark_setup_timeout_before_spawn())
             } else if scenario == "tee-conflict" {
                 Err(ProcessRunError::TeeConflict {
                     label: "synthetic catalog".into(),
