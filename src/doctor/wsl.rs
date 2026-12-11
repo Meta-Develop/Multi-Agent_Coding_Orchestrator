@@ -2,6 +2,7 @@
 //! Compiled for tests on every target; only the native transport is Windows-specific.
 
 use super::{check, Check, Status};
+use crate::build_identity::{ExecutableBuildIdentity, SourceState};
 use serde::Deserialize;
 
 const SETUP: &str = "run scripts/mars-wsl-setup.ps1 -Check -Distro <name>; use its explicit setup mode or mars-wsl-bootstrap.py to repair prerequisites";
@@ -10,6 +11,15 @@ const QUALIFY: &str = "run Linux mars doctor inside a delegated systemd user ser
 const ROOT_BUDGET_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const INVENTORY_MAX_ENTRIES: u64 = 4096;
 const INVENTORY_MAX_DEPTH: u64 = 6;
+const INVENTORY_PATHS: &[&str] = &[
+    "/tmp",
+    "/var/tmp",
+    "~/agent-work",
+    "~/mars-*",
+    "~/maco-*",
+    "~/.cache/mars-*",
+    "~/.cache/maco-*",
+];
 
 /// The transport accepts only this closed set of read-only observations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +130,25 @@ fn distributions(text: &str) -> Result<Vec<Distribution>, String> {
 struct GuestBinary {
     path: String,
     version: Option<String>,
+    source_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GuestLogin {
+    PrivateMarkerPresent,
+    PrivateMarkerMissing,
+    HomeMissing,
+    #[serde(other)]
+    Unverified,
+}
+
+#[cfg(test)]
+const FIXTURE_REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[cfg(test)]
+fn fixture_build(version: &str) -> ExecutableBuildIdentity {
+    crate::build_identity::resolve_recorded_identity(version, FIXTURE_REVISION, "clean")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +160,7 @@ struct Guest {
     runtime_directory: Option<String>,
     mars: Option<GuestBinary>,
     codex: Option<String>,
+    codex_login: Option<GuestLogin>,
     // Keep older guest fixtures/observations readable. Absence is an explicit
     // warning, never evidence of storage readiness.
     storage: Option<serde_json::Value>,
@@ -206,8 +236,13 @@ fn drvfs_mount_status(mount: &GuestMount) -> Status {
         .iter()
         .filter_map(|option| option.strip_prefix("umask="))
         .collect();
-    if !tokens.contains(&"metadata")
+    if tokens
+        .iter()
+        .filter(|&&option| option == "metadata")
+        .count()
+        != 1
         || tokens.contains(&"nometadata")
+        || tokens.contains(&"ro")
         || tokens
             .iter()
             .any(|option| option.starts_with("fmask=") || option.starts_with("dmask="))
@@ -239,7 +274,7 @@ fn guest_storage_checks(storage: &serde_json::Value) -> Vec<Check> {
             } else {
                 Status::Warn
             };
-            (status, format!("DrvFs mount options require metadata,umask=077 without fmask/dmask overrides; complete={}; error={:?}; mounts={:?}; read-only options observation only, not filesystem qualification", mounts.complete, mounts.error, mounts.mounts))
+            (status, format!("DrvFs mount options require writable metadata,umask=077 without fmask/dmask overrides; complete={}; error={:?}; mounts={:?}; options observed across exposed drives; check the actual repository and worktree mounts in the guest", mounts.complete, mounts.error, mounts.mounts))
         }
         _ => (
             Status::Warn,
@@ -265,14 +300,7 @@ fn guest_storage_checks(storage: &serde_json::Value) -> Vec<Check> {
     let inventory = serde_json::from_value::<GuestInventory>(storage["temp_inventory"].clone());
     let (status, reason) = match inventory {
         Ok(inventory)
-            if inventory.paths
-                == [
-                    "/tmp",
-                    "/var/tmp",
-                    "~/agent-work",
-                    "~/mars-*",
-                    "~/.cache/mars-*",
-                ]
+            if inventory.paths == INVENTORY_PATHS
                 && inventory.matched_roots.len() <= 128
                 && inventory.home.as_deref().is_none_or(|home| {
                     inventory_root_allowed(&format!("{home}/agent-work"), Some(home))
@@ -341,17 +369,12 @@ fn inventory_root_allowed(root: &str, home: Option<&str>) -> bool {
     else {
         return false;
     };
+    let name = relative.strip_prefix(".cache/").unwrap_or(relative);
     relative == "agent-work"
-        || (!relative.contains('/')
-            && relative.starts_with("mars-")
-            && relative.len() > 5
-            && !relative.chars().any(char::is_control))
-        || relative.strip_prefix(".cache/").is_some_and(|name| {
-            !name.contains('/')
-                && name.starts_with("mars-")
-                && name.len() > 5
-                && !name.chars().any(char::is_control)
-        })
+        || (!name.contains('/')
+            && (name.starts_with("mars-") || name.starts_with("maco-"))
+            && name.len() > 5
+            && !name.chars().any(char::is_control))
 }
 
 struct WslSnapshot {
@@ -416,7 +439,7 @@ fn collect(probe: &impl WslDoctorProbe, selected: Option<&str>) -> WslSnapshot {
 
 fn evaluate_windows_wsl_route(
     snapshot: &WslSnapshot,
-    native_version: &str,
+    native_build: &ExecutableBuildIdentity,
 ) -> crate::host_storage::WslRoute {
     let mut checks = vec![match &snapshot.distribution {
         Ok(distro) => check(
@@ -497,16 +520,35 @@ fn evaluate_windows_wsl_route(
         ),
         Err(error) => check("wsl_runtime_directory", Status::Warn, error, SETUP),
     });
+    let native_version = &native_build.package_version;
     let id = "wsl_mars_version";
+    let build_remedy = "install matching clean Windows and Linux mars builds using scripts/mars-wsl-setup.ps1 for the guest; rerun doctor and qualify the guest launch";
     checks.push(match guest.map(|g| &g.mars) {
+        _ if native_build.source_state != SourceState::Clean || native_build.source_revision.is_none() => check(
+            id, Status::Fail,
+            &format!("native version={native_version}; native mars does not have a known clean build identity; the launcher requires one"),
+            build_remedy,
+        ),
         Err(error) => check(id, Status::Warn, error, SETUP),
         Ok(None) => check(id, Status::Fail,
             &format!("Linux-side mars binary missing or fails system-file policy; native version={native_version}"), SETUP),
         Ok(Some(binary)) => {
             let version = binary.version.as_deref().unwrap_or("unknown");
-            check(id, if version == native_version { Status::Pass } else { Status::Fail },
-                &format!("{}: Linux mars version={version}; native version={native_version}; package-version parity only", binary.path),
-                "install matching Linux mars using scripts/mars-wsl-setup.ps1; rerun doctor and qualify the guest launch")
+            let guest_revision = binary.source_revision.as_deref().filter(|revision| {
+                revision.len() == 40 && revision.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            let (status, detail) = if version != native_version {
+                (Status::Fail, "package versions differ or guest version is unknown")
+            } else if guest_revision.is_none() {
+                (Status::Fail, "Linux mars did not report a valid clean structured build identity")
+            } else if guest_revision != native_build.source_revision.as_deref() {
+                (Status::Fail, "clean source revisions differ")
+            } else {
+                (Status::Pass, "clean package versions and source revisions match")
+            };
+            check(id, status,
+                &format!("{}: Linux mars version={version}; native version={native_version}; {detail}", binary.path),
+                build_remedy)
         }
     });
     checks.push(match guest {
@@ -526,8 +568,15 @@ fn evaluate_windows_wsl_route(
     {
         checks.extend(guest_storage_checks(storage));
     }
+    let login = match guest.ok().and_then(|guest| guest.codex_login.as_ref()) {
+        Some(GuestLogin::PrivateMarkerPresent) => "Codex login file metadata is present in a private guest-local home",
+        Some(GuestLogin::PrivateMarkerMissing) => "private guest-local Codex home has no file-based login marker; a keyring or CAM may be in use",
+        Some(GuestLogin::HomeMissing) => "Codex home path is missing in the guest exec environment",
+        Some(GuestLogin::Unverified) => "Codex home or login file could not be verified as private and guest-local; check CODEX_HOME placement and ownership",
+        None => "guest Codex login metadata unavailable",
+    };
     checks.push(check("wsl_authentication", Status::Warn,
-        "not checked: WSL guest login/account state is separate from native Windows; no credentials were read or copied",
+        &format!("{login}; WSL guest login/account state is separate from native Windows; provider validity and delegated-service configuration are unverified"),
         "authenticate the selected provider separately inside the WSL2 guest; do not copy native login state"));
     let storage_warning = if guest.is_ok_and(|guest| guest.storage.is_none()) {
         "; storage not checked: guest storage observations missing (DrvFs options, root budget and temp inventory unknown)"
@@ -559,12 +608,12 @@ fn evaluate_windows_wsl_route(
     }
 }
 
-/// Fixed isolated Python, no profiles, bytecode, shell, PATH lookup, account
-/// files, setup, service starts, or repository access. Only fixed system-file
-/// metadata, proc/sysfs and systemctl show are read; binaries get --version.
+/// Fixed isolated Python without profiles, bytecode, shell, PATH lookup, setup
+/// or service starts. Binaries get --version; login files get a metadata-only
+/// check with no content reads.
 /// Temp inventory reads directory entries/metadata only, through no-follow fds.
 const GUEST_READ_ONLY: &str = r#"
-import json, os, pathlib, stat, subprocess, time
+import json, os, pathlib, re, stat, subprocess, time
 
 def trusted(name, executable=True, owners=(0,)):
     try:
@@ -612,12 +661,13 @@ def read(path):
     except OSError:
         return ''
 
-def query(argv):
+def query(argv, trim=True):
     try:
         result = subprocess.run(argv, env=env, cwd='/', stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=3, check=True)
-        return result.stdout[:65536].decode('utf-8').strip()
+        output = result.stdout[:65536].decode('utf-8')
+        return output.strip() if trim else output
     except (OSError, UnicodeError, subprocess.SubprocessError):
         return ''
 
@@ -630,10 +680,26 @@ def binary(name):
     for prefix in prefixes:
         path = trusted(prefix / name, owners=(0, uid))
         if path:
-            words = query([path, '--version']).splitlines()
-            tokens = words[0].split() if words else []
+            output = query([path, '--version'], trim=False)
+            tokens = output.partition('\n')[0].split()
             version = tokens[1] if len(tokens) == 2 and tokens[0] in ('mars', 'multi-agent-runtime-system') else None
-            return {'path': path, 'version': version}
+            revision = clean_revision(output, version)
+            return {'path': path, 'version': version, 'source_revision': revision}
+    return None
+
+def clean_revision(output, version):
+    # Match the launcher's structured version grammar and line-ending policy.
+    semver = (r'[0-9]+\.[0-9]+\.[0-9]+'
+              r'(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+              r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+    if not 0 < len(output) <= 4096 or not version or not re.fullmatch(semver, version):
+        return None
+    lines = output.replace('\r\n', '\n').removesuffix('\n').split('\n')
+    if (len(lines) == 4 and lines[0] == 'mars ' + version
+            and lines[1] == 'package_version=' + version and lines[3] == 'source_state=clean'):
+        revision = re.fullmatch(r'source_revision=([0-9a-f]{40})', lines[2])
+        if revision:
+            return revision[1]
     return None
 
 def helper(name):
@@ -645,7 +711,7 @@ def helper(name):
     return None
 
 # Storage observations: fixed paths, no repository code or filesystem probes.
-def drvfs_mounts():
+def drvfs_mounts(filesystems=None):
     result = {'mounts': [], 'complete': False, 'error': None}
     try:
         with open('/proc/self/mountinfo', 'rb') as source:
@@ -671,6 +737,8 @@ def drvfs_mounts():
                     raise ValueError('invalid mountinfo path')
             ids.add(int(fields[0]))
             filesystem, options, super_options = fields[sep + 1], fields[5], fields[sep + 3]
+            if filesystems is not None:
+                filesystems[fields[0]] = filesystem
             tokens = (options + ',' + super_options).replace(';', ',').split(',')
             if filesystem == 'drvfs' or (filesystem == '9p' and 'aname=drvfs' in tokens):
                 if len(result['mounts']) >= 128:
@@ -681,6 +749,57 @@ def drvfs_mounts():
     except (OSError, UnicodeError, ValueError) as error:
         result['error'] = str(error)[:256]
     return result
+
+def held_directory(path, flags):
+    parts = path.split('/')[1:]
+    if (not path.startswith('/') or len(parts) > 32 or len(path) > 4096
+            or any(not part or part in ('.', '..', '.mars', '.maco') for part in parts)
+            or any(ord(char) < 32 or ord(char) == 127 for char in path)):
+        raise ValueError('invalid bounded directory path')
+    current = os.open('/', flags)
+    try:
+        for name in parts:
+            child = os.open(name, flags, dir_fd=current)
+            os.close(current)
+            current = child
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+def codex_login_state(filesystems):
+    # Inspect the exec environment only. Never print its values or open
+    # auth.json. A keyring and CAM accounts can work without this file.
+    owner = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        configured = os.environ.get('CODEX_HOME') or str(pathlib.Path.home() / '.codex')
+        directory = held_directory(configured, flags)
+    except FileNotFoundError:
+        return 'home_missing'
+    except (OSError, ValueError, RuntimeError):
+        return 'unverified'
+    try:
+        home = os.fstat(directory)
+        if owner == 0 or home.st_uid != owner or home.st_mode & 0o077:
+            return 'unverified'
+        mount_ids = [line.partition(':')[2].strip()
+                     for line in read('/proc/self/fdinfo/' + str(directory)).splitlines()
+                     if line.startswith('mnt_id:')]
+        if len(mount_ids) != 1 or filesystems.get(mount_ids[0]) not in ('ext4', 'xfs', 'btrfs'):
+            return 'unverified'
+        try:
+            marker = os.stat('auth.json', dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return 'private_marker_missing'
+        if (stat.S_ISREG(marker.st_mode) and marker.st_dev == home.st_dev
+                and marker.st_uid == owner and not marker.st_mode & 0o077):
+            return 'private_marker_present'
+        return 'unverified'
+    except (OSError, ValueError):
+        return 'unverified'
+    finally:
+        os.close(directory)
 
 def root_budget():
     try:
@@ -696,7 +815,8 @@ def root_budget():
         return {'error': 'root statvfs unavailable or invalid'}
 
 def temp_inventory():
-    paths = ['/tmp', '/var/tmp', '~/agent-work', '~/mars-*', '~/.cache/mars-*']
+    paths = ['/tmp', '/var/tmp', '~/agent-work', '~/mars-*', '~/maco-*',
+             '~/.cache/mars-*', '~/.cache/maco-*']
     max_entries, max_depth = 4096, 6
     result = {'paths': paths, 'home': None, 'home_owned': False, 'matched_roots': [],
               'count': 0, 'total_bytes': None,
@@ -781,24 +901,6 @@ def temp_inventory():
         except OSError:
             incomplete('metadata or directory unreadable/changed')
 
-    def held_directory(path):
-        parts = path.split('/')
-        if (not path.startswith('/') or len(parts) > 32
-                or any(part in ('.', '..') or part in runtime_dirs for part in parts)):
-            raise ValueError('invalid bounded inventory path')
-        current = os.open('/', flags)
-        try:
-            for name in parts:
-                if not name:
-                    continue
-                child = os.open(name, flags, dir_fd=current)
-                os.close(current)
-                current = child
-            return current
-        except BaseException:
-            os.close(current)
-            raise
-
     def scan_root(parent, name, path, owned=False, optional=False, allow_file=False):
         if not bounded():
             return
@@ -831,7 +933,7 @@ def temp_inventory():
                     # Every inspected name consumes the shared limit. Unrelated
                     # HOME/cache entries are never statted, opened or descended.
                     result['count'] += 1
-                    if entry.name.startswith('mars-') and len(entry.name) > 5:
+                    if entry.name.startswith(('mars-', 'maco-')) and len(entry.name) > 5:
                         scan_root(parent, entry.name, path + '/' + entry.name, owned=True, allow_file=True)
         except OSError:
             incomplete('HOME pattern enumeration unreadable')
@@ -842,7 +944,7 @@ def temp_inventory():
         if (home == '/' or home.endswith('/') or len(home) > 4096
                 or any(ord(char) < 32 or ord(char) == 127 for char in home)):
             raise ValueError('invalid HOME path')
-        home_fd = held_directory(home)
+        home_fd = held_directory(home, flags)
         if owner_uid == 0 or os.fstat(home_fd).st_uid != owner_uid:
             raise ValueError('HOME is not ordinary-current-user-owned')
         result['home'], result['home_owned'] = home, True
@@ -875,7 +977,7 @@ def temp_inventory():
         parent = None
         try:
             directory, name = path.rsplit('/', 1)
-            parent = held_directory(directory or '/')
+            parent = held_directory(directory, flags) if directory else os.open('/', flags)
             scan_root(parent, name, path)
         except (OSError, ValueError):
             incomplete('temp ancestor missing, symlinked or unreadable')
@@ -925,13 +1027,16 @@ try:
                        and stat.S_IMODE(info.st_mode) == 0o700)
 except OSError:
     private_runtime = False
+filesystems = {}
+mounts = drvfs_mounts(filesystems)
 print(json.dumps({'systemd': read('/proc/1/comm') == 'systemd',
                   'cgroup_v2': pathlib.Path('/sys/fs/cgroup/cgroup.controllers').is_file(),
                   'helpers_available': [bool(path) for path in helpers],
                   'runtime_directory': str(runtime) if private_runtime else None,
                   'delegated_cgroup': bool(ready), 'mars': binary('mars'),
                   'codex': codex,
-                  'storage': {'drvfs': drvfs_mounts(), 'root_budget': root_budget(),
+                  'codex_login': codex_login_state(filesystems) if mounts['complete'] else 'unverified',
+                  'storage': {'drvfs': mounts, 'root_budget': root_budget(),
                               'temp_inventory': temp_inventory()}}))
 "#;
 
@@ -947,7 +1052,7 @@ pub(super) fn collect_native() -> crate::host_storage::WslRoute {
     };
     #[cfg(not(test))]
     let snapshot = collect_native_snapshot();
-    evaluate_windows_wsl_route(&snapshot, env!("CARGO_PKG_VERSION"))
+    evaluate_windows_wsl_route(&snapshot, &ExecutableBuildIdentity::compiled())
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
@@ -977,7 +1082,7 @@ mod storage_tests {
                 "complete": true, "error": null},
             "root_budget": {"total_bytes": 16 * ROOT_BUDGET_BYTES,
                 "used_bytes": ROOT_BUDGET_BYTES - 1, "available_bytes": 0, "error": null},
-            "temp_inventory": {"paths": ["/tmp", "/var/tmp", "~/agent-work", "~/mars-*", "~/.cache/mars-*"], "count": 2,
+            "temp_inventory": {"paths": INVENTORY_PATHS, "count": 2,
                 "home": "/home/fixture", "home_owned": true, "matched_roots": ["/tmp", "/var/tmp"], "excluded_entries": 0,
                 "total_bytes": 0, "observed_bytes_lower_bound": 0, "complete": true,
                 "max_entries": INVENTORY_MAX_ENTRIES, "max_depth": INVENTORY_MAX_DEPTH,
@@ -1007,6 +1112,13 @@ mod storage_tests {
             ("9p", "metadata,umask=077", "aname=other", Status::Warn),
             ("drvfs", "rw,nometadata,umask=077", "rw", Status::Fail),
             ("drvfs", "metadata,umask=077", "nometadata", Status::Fail),
+            ("drvfs", "ro,metadata,umask=077", "rw", Status::Fail),
+            (
+                "drvfs",
+                "rw,metadata,umask=077",
+                "rw,metadata",
+                Status::Fail,
+            ),
             ("drvfs", "metadata,fmask=077,dmask=077", "rw", Status::Fail),
             ("drvfs", "metadata,umask=077,umask=000", "rw", Status::Fail),
             ("drvfs", "metadata,umask=077", "umask=077", Status::Fail),
@@ -1118,6 +1230,8 @@ mod storage_tests {
             ("/home/fixture/agent-work", true),
             ("/home/fixture/mars-source", true),
             ("/home/fixture/.cache/mars-temp", true),
+            ("/home/fixture/maco-source", true),
+            ("/home/fixture/.cache/maco-temp", true),
             ("/home/fixture2/mars-source", false),
             ("/home/fixture/.ssh", false),
             ("/home/fixture/.cache/other", false),
@@ -1176,7 +1290,7 @@ mod storage_tests {
                 "systemd": true, "cgroup_v2": true, "delegated_cgroup": true,
                 "helpers_available": [true, true, true, true, true, true, true],
                 "runtime_directory": "/run/user/1000", "codex": "/usr/bin/codex",
-                "mars": {"path": "/usr/bin/mars", "version": "fixture"}
+                "mars": {"path": "/usr/bin/mars", "version": "fixture", "source_revision": FIXTURE_REVISION}
             }))
             .unwrap()),
         };
@@ -1187,7 +1301,8 @@ mod storage_tests {
     #[test]
     fn storage_extension_keeps_legacy_route_contract_and_never_qualifies_launches() {
         let mut snapshot = guest_snapshot(None);
-        let legacy = evaluate_windows_wsl_route(&snapshot, "fixture");
+        let build = fixture_build("fixture");
+        let legacy = evaluate_windows_wsl_route(&snapshot, &build);
         assert_eq!(legacy.checks.len(), 10);
         assert!(legacy
             .checks
@@ -1196,7 +1311,7 @@ mod storage_tests {
                 && row.status == Status::Warn
                 && row.reason.contains("storage observations missing")));
         snapshot.guest.as_mut().unwrap().storage = Some(fixture());
-        let extended = evaluate_windows_wsl_route(&snapshot, "fixture");
+        let extended = evaluate_windows_wsl_route(&snapshot, &build);
         assert_eq!(extended.checks.len(), 13);
         assert!(extended
             .checks
@@ -1205,7 +1320,7 @@ mod storage_tests {
                 && row.status == Status::Warn
                 && row.reason.contains("/init.scope")));
         snapshot.guest.as_mut().unwrap().storage = Some(serde_json::json!({}));
-        let malformed = evaluate_windows_wsl_route(&snapshot, "fixture");
+        let malformed = evaluate_windows_wsl_route(&snapshot, &build);
         for id in [
             "wsl_drvfs_mount_options",
             "wsl_root_budget",
@@ -1234,7 +1349,7 @@ mod storage_tests {
         snapshot.linux = false;
         snapshot.windows_wsl = Some(evaluate_windows_wsl_route(
             &guest_snapshot(Some(storage)),
-            "fixture",
+            &fixture_build("fixture"),
         ));
         let report = evaluate(&snapshot);
         assert_report_contract(&report);
@@ -1298,7 +1413,7 @@ mod storage_tests {
         snapshot.linux = false;
         snapshot.windows_wsl = Some(evaluate_windows_wsl_route(
             &guest_snapshot(Some(bad)),
-            "fixture",
+            &fixture_build("fixture"),
         ));
         let report = evaluate(&snapshot);
         assert_report_contract(&report);
@@ -1314,7 +1429,10 @@ mod storage_tests {
         ] {
             let mut absent = guest_snapshot(None);
             absent.guest = guest;
-            snapshot.windows_wsl = Some(evaluate_windows_wsl_route(&absent, "fixture"));
+            snapshot.windows_wsl = Some(evaluate_windows_wsl_route(
+                &absent,
+                &fixture_build("fixture"),
+            ));
             let report = evaluate(&snapshot);
             assert_report_contract(&report);
             for id in [
@@ -1335,14 +1453,16 @@ mod storage_tests {
     }
 
     const PYTHON_STORAGE_FIXTURE: &str = r#"
-import io, stat, sys, types
+import io, pathlib, re, stat, sys, types
 source = sys.argv[1].split('# Storage observations:', 1)[1].split('# End storage observations.', 1)[0]
-source = source[source.index('\ndef drvfs_mounts():'):]
+source = source[source.index('\ndef drvfs_mounts('):]
 namespace = {'stat': stat}
 exec(source, namespace)
 namespace['open'] = lambda *args: io.BytesIO(b'1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:2 / /mnt/c rw - 9p C: rw,aname=drvfs;metadata;umask=077\n')
-mounts = namespace['drvfs_mounts']()
+filesystems = {}
+mounts = namespace['drvfs_mounts'](filesystems)
 assert mounts['complete'] and len(mounts['mounts']) == 1, mounts
+assert filesystems == {'1': 'ext4', '2': '9p'}
 for raw in (b'', b'bad mountinfo', b'x' * 65537,
             b'1 0 broken / / rw - ext4 /dev/root rw\n',
             b'1 0 8:1 / /bad\\999 rw - drvfs C: metadata,umask=077\n',
@@ -1364,6 +1484,7 @@ class Filesystem:
     O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC = 0, 1, 2, 4, 8
     def __init__(self):
         self.nodes, self.fds, self.opened, self.scanned = {}, {}, [], []
+        self.environ = {}
         self.next_fd, self.race = 1, None
         self.statted = []
         for path in ('/', '/tmp', '/var', '/var/tmp', '/home', '/home/fixture'):
@@ -1411,6 +1532,56 @@ def scan(fs, clock=None, home='/home/fixture'):
     assert result['count'] <= 4096 and len(result['errors']) <= 8
     assert result['complete'] or result['total_bytes'] is None
     return result
+
+# Login status inspects only private Linux home and file metadata.
+login = namespace['codex_login_state']
+fs = Filesystem()
+namespace['os'] = fs
+namespace['pathlib'] = types.SimpleNamespace(Path=types.SimpleNamespace(
+    home=lambda: pathlib.PurePosixPath('/home/fixture')))
+namespace['read'] = lambda path: 'mnt_id:\t1\n'
+linux_mounts = {'1': 'ext4'}
+assert login(linux_mounts) == 'home_missing'
+fs.add('/home/fixture/.codex', stat.S_IFDIR)
+assert login(linux_mounts) == 'private_marker_missing'
+marker = '/home/fixture/.codex/auth.json'
+fs.add(marker)
+assert login(linux_mounts) == 'private_marker_present'
+fs.add(marker, stat.S_IFLNK)
+assert login(linux_mounts) == 'unverified'
+fs.add(marker, uid=2000)
+assert login(linux_mounts) == 'unverified'
+fs.add(marker, device=2)
+assert login(linux_mounts) == 'unverified'
+fs.statted = []
+for mount in ('9p', 'drvfs', 'tmpfs'):
+    assert login({'1': mount}) == 'unverified'
+assert marker not in fs.statted and marker not in fs.opened
+fs.environ['CODEX_HOME'] = '/home/fixture/../fixture/.codex'
+assert login(linux_mounts) == 'unverified'
+fs.environ['CODEX_HOME'] = '/home/fixture/link'
+fs.add('/home/fixture/link', stat.S_IFLNK)
+assert login(linux_mounts) == 'unverified'
+assert not fs.fds
+
+parser = {'re': re}
+code = sys.argv[1].split('\ndef clean_revision(', 1)[1].split('\ndef helper(', 1)[0]
+exec('def clean_revision(' + code, parser)
+clean_revision = parser['clean_revision']
+version = '0.3.0-rc.1+build.2'
+revision = '0123456789abcdef0123456789abcdef01234567'
+lines = [f'mars {version}', f'package_version={version}', f'source_revision={revision}', 'source_state=clean']
+for ending in ('\n', '\r\n'):
+    output = ending.join(lines)
+    assert clean_revision(output, version) == revision
+    assert clean_revision(output + ending, version) == revision
+    assert clean_revision(output + ending * 2, version) is None
+assert clean_revision('\r'.join(lines), version) is None
+for variant in (lines[:1], lines[:1] + ['package_version=0.3.1'] + lines[2:],
+                lines[:3] + ['source_state=dirty'], lines[:3] + ['source_state=unknown'],
+                lines[:2] + ['source_revision=' + revision.upper()] + lines[3:]):
+    assert clean_revision('\n'.join(variant), version) is None
+assert clean_revision('\n'.join(lines).replace(version, 'invalid'), 'invalid') is None
 
 fs = Filesystem()
 fs.add('/tmp/file', size=9)
@@ -1501,7 +1672,10 @@ fs.add('/home/fixture/.cache', stat.S_IFLNK)
 assert not scan(fs)['complete'] and '/home/fixture/.cache' not in fs.scanned
 fs = Filesystem()
 fs.add('/home/fixture/mars-archive.tar', size=29)
-assert scan(fs)['total_bytes'] == 29
+fs.add('/home/fixture/maco-archive.tar', size=31)
+fs.add('/home/fixture/.cache', stat.S_IFDIR)
+fs.add('/home/fixture/.cache/maco-archive.tar', size=37)
+assert scan(fs)['total_bytes'] == 97
 fs = Filesystem()
 for number in range(129): fs.add('/home/fixture/mars-' + str(number), stat.S_IFDIR)
 result = scan(fs)

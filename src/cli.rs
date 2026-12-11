@@ -136,7 +136,7 @@ const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
 #[command(long_version = crate::build_identity::LONG_VERSION)]
 struct CliArgs {
     /// Select the registered Rust repository-state root (not Python workbench state).
-    /// Supports external control state; writable private Git execution remains gated.
+    /// Selects registered external control state for isolated supervision.
     #[arg(long, global = true, value_name = "REGISTERED_REPOSITORY_STATE_ROOT")]
     state_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -197,7 +197,22 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // Keep the plan parser (and its admission checks) for the explicit dry run.
+    // The WSL launcher forwards the global state selector before the command.
+    let command_index = match args.get(1).and_then(|arg| arg.to_str()) {
+        Some("--state-dir") => 3,
+        Some(arg) if arg.starts_with("--state-dir=") => 2,
+        _ => 1,
+    };
+    if args.get(command_index).is_some_and(|arg| arg == "run")
+        && args
+            .get(command_index + 1)
+            .is_some_and(|arg| arg == "--dry-run")
+    {
+        args.splice(command_index..command_index + 2, [OsString::from("plan")]);
+        return args;
+    }
     let Some(first) = args.get(1) else {
         return args;
     };
@@ -988,7 +1003,8 @@ mod repository_state_admission_tests {
             fs::write(&plan, serde_json::to_vec(&writable)?)?;
             let error = refuse_without_writes("runtime", &plan_operand, None)?;
             assert!(
-                format!("{error:#}").contains("read-only supervision only"),
+                format!("{error:#}")
+                    .contains("requires an explicit owner-private Linux supervisor_worktree_root"),
                 "{error:#}"
             );
             let valid_text = "  Review source.rs without changing its public interface.\n";
@@ -1027,7 +1043,9 @@ mod repository_state_admission_tests {
             for operand in [goal_operand, ["--literal-goal".into(), valid_text.into()]] {
                 let error = refuse_without_writes("runtime", &operand, None)?;
                 assert!(
-                    format!("{error:#}").contains("read-only supervision only"),
+                    format!("{error:#}").contains(
+                        "requires an explicit owner-private Linux supervisor_worktree_root"
+                    ),
                     "{error:#}"
                 );
             }
@@ -1451,7 +1469,7 @@ enum Command {
     Coord(CoordCommand),
     /// Start a run from a plan or goal file.
     #[command(
-        after_help = "Pass a plan file or --from-goal <FILE>. For a literal instruction, use mars <instruction>."
+        after_help = "Pass a plan file or --from-goal <FILE>. Use mars run --dry-run <FILE> to validate without starting a runtime. For a literal instruction, use mars <instruction>."
     )]
     Run(Box<RunSuperviseArgs>),
     /// Build a validated run plan from a task file or goal specification.
@@ -2323,6 +2341,8 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 selection.as_ref(),
                 args.worktree_root.as_deref(),
             )?;
+            let worktree_root =
+                supervise::supervisor_worktree_root(&repository, selection.as_ref())?;
             let validated_run_id = args.run_id.as_deref().map(RunId::new).transpose()?;
             let quota_config = args.quota_config.clone();
             let prior_data = args.prior_data.clone();
@@ -2379,6 +2399,20 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
             if existing.is_some() && role_category_override.is_some() {
                 bail!("--role-category cannot change an existing supervise run; resume uses its frozen role categories");
             }
+            let inspect_storage = |writable| -> Result<()> {
+                crate::repository_state::inspect_supervisor_plan_selection(
+                    &repository,
+                    selection.as_ref(),
+                    writable,
+                    worktree_root.as_ref(),
+                )?;
+                if let (Some(runtime), Some(worktree)) =
+                    (runtime_roots.as_ref(), worktree_root.as_ref())
+                {
+                    runtime.verify_worktree_separation(worktree)?;
+                }
+                Ok(())
+            };
             let prepared_plan = if goal_spec.is_none()
                 && selection.as_ref().is_some_and(|s| s.root().is_some())
             {
@@ -2400,28 +2434,21 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                         Ok(())
                     },
                 )?;
-                crate::repository_state::inspect_supervisor_plan_selection(
-                    &repository,
-                    selection.as_ref(),
-                    supervise::supervisor_plan_has_writable_roles(prepared.plan()),
-                )?;
+                if prepared.uses_primary_worktree() {
+                    bail!("external repository state requires isolated writable execution; primary worktree execution is unsupported");
+                }
+                inspect_storage(supervise::supervisor_plan_has_writable_roles(
+                    prepared.plan(),
+                ))?;
                 Some(prepared)
             } else {
                 if goal_spec.is_some() {
                     // Core goal lowering creates isolated assignments, without
                     // an authored primary-worktree execution declaration.
                     supervise::validate_goal_execution_target_opt_in(args.allow_primary_worktree)?;
-                    // Goal lowering generates writable execution roles.
-                    // Its external bounded-status/lowering route is not
-                    // ported: retain the existing writable refusal before
-                    // registering or invoking inventory/runtime work.
-                    if selection.as_ref().is_some_and(|s| s.root().is_some()) {
-                        crate::repository_state::inspect_supervisor_plan_selection(
-                            &repository,
-                            selection.as_ref(),
-                            true,
-                        )?;
-                    }
+                    // Goal lowering can select writable roles. Check the
+                    // isolated placement before registering or acquiring inventory.
+                    inspect_storage(true)?;
                 }
                 None
             };
@@ -2437,7 +2464,7 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
             if let Some(roots) = &runtime_roots {
                 roots.revalidate()?;
             }
-            state_context.require_supervisor_runtime(false)?;
+            state_context.revalidate()?;
             let (resolved_repo, resolved_run_id, resume_existing) = match existing {
                 Some((repo, run_id)) => (repo, run_id, true),
                 None => {
@@ -2473,11 +2500,7 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                                 .as_deref()
                                 .context("normal intake goal disappeared")?,
                         )?;
-                    crate::repository_state::inspect_supervisor_plan_selection(
-                        &repository,
-                        selection.as_ref(),
-                        supervise::supervisor_plan_has_writable_roles(&plan),
-                    )?;
+                    inspect_storage(supervise::supervisor_plan_has_writable_roles(&plan))?;
                     let frozen: crate::selection::routing_policy::FrozenRoutingPolicy =
                         serde_json::from_value(
                             document
@@ -6806,6 +6829,36 @@ fn expect_supervise_command(command: Command) -> SuperviseCommand {
 #[cfg(test)]
 mod cli_integration_tests {
     use super::*;
+
+    #[test]
+    fn run_dry_run_routes_to_the_plan_parser() -> Result<()> {
+        for prefix in [
+            vec!["mars", "run"],
+            vec!["mars", "--state-dir", "/srv/state", "run"],
+            vec!["mars", "--state-dir=/srv/state", "run"],
+        ] {
+            let state_selected = prefix.len() > 2;
+            let argv = prefix.into_iter().chain([
+                "--dry-run",
+                "--from-goal",
+                "goal file.md",
+                "--machine-global-config",
+                "/srv/config.json",
+            ]);
+            let cli = Cli::try_parse_from(route_literal_instruction_args(argv))?;
+            let Command::Plan(args) = cli.command else {
+                panic!("dry run must use plan admission and dispatch");
+            };
+            assert_eq!(args.from_goal.as_deref(), Some(Path::new("goal file.md")));
+            assert_eq!(
+                cli.state_dir.as_deref(),
+                state_selected.then_some(Path::new("/srv/state"))
+            );
+        }
+        let argv = ["mars", "run", "--dry-run", "plan.json", "--runtime", "fake"];
+        assert!(Cli::try_parse_from(route_literal_instruction_args(argv)).is_err());
+        Ok(())
+    }
     #[test]
     fn catalog_only_refresh_is_an_explicit_account_scoped_command() -> Result<()> {
         let parsed = Cli::try_parse_from(["mars", "refresh-codex-models", "--account-id", "work"])?;

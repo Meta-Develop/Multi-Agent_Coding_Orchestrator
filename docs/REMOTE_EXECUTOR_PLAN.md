@@ -1,6 +1,6 @@
 # Remote Agent Executor Plan
 
-**Status:** Planned. Rust implementation and the first laptop pilot are deferred until the owner's NixOS laptop is repaired.
+**Status:** Linux supports an explicitly selected SSH candidate route, including owner-paired peer placement. Local execution remains the default. See [supervised SSH qualification](qualification/supervised-ssh.md) for current behavior, validation and open gates. The phases below describe the design and its acceptance criteria.
 
 ## Motivation
 

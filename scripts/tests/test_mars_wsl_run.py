@@ -113,6 +113,59 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn(state, RUN.SCOPE_SCRIPT)
         self.assertNotIn(config, RUN.SCOPE_SCRIPT)
 
+    def test_drive_supervision_forwards_private_worktree_placement(self):
+        state = '/srv/mars-state/repositories'
+        worktree = '/srv/mars lanes/worktrees'
+        authority = ['--machine-global-config=/srv/mars-config/config.json',
+                     '--machine-global-runtime-root-id=runtime']
+        for repo, linux_repo in ((r'D:\projects\example', '/mnt/d/projects/example'),
+                                 ('/mnt/i/projects/example', '/mnt/i/projects/example')):
+            for prefix in (['run'], ['supervise', 'run']):
+                arguments = prefix + ['--worktree-root', worktree] + authority
+                with self.subTest(repo=repo, prefix=prefix):
+                    code, output, _ = self.cli(repo=repo, mode='--plan', arguments=arguments,
+                                                extra=['--state-dir', state])
+                    self.assertEqual(code, 0)
+                    command = json.loads(output)['argv']
+                    self.assertEqual(command[4], linux_repo)
+                    self.assertEqual(command[12:], ['--state-dir', state] + arguments)
+        self.assertIn('umask 077', RUN.SCOPE_SCRIPT)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_drive_supervision_refuses_missing_authority_and_unsafe_worktree_paths(self):
+        authority = ['--machine-global-config=/srv/mars-config/config.json',
+                     '--machine-global-runtime-root-id=runtime']
+        state = ['--state-dir=/srv/mars-state/repositories']
+        for prefix in (['run'], ['supervise', 'run']):
+            arguments = prefix + authority
+            for extra, forwarded in (([], arguments), (state, prefix),
+                                     (state, arguments + ['--worktree-root=/mnt/i/worktrees']),
+                                     (state, arguments + ['--worktree-root=/srv/mars-state']),
+                                     (state, arguments + ['--worktree-root=relative']),
+                                     (state, arguments + ['--worktree-root=/srv/first',
+                                                          '--worktree-root=/srv/second'])):
+                with self.subTest(extra=extra, forwarded=forwarded):
+                    self.assertEqual(self.cli(repo=r'I:\projects\example', extra=extra,
+                                              arguments=forwarded)[0], 1)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_bare_goals_cannot_bypass_supervisor_scope(self):
+        for arguments, reason in (
+                (['review-readme'], 'mars run --from-goal'),
+                (['--', 'review README'], 'mars run --from-goal'),
+                (['run', 'review README'], 'Windows-drive supervision requires --state-dir')):
+            with self.subTest(arguments=arguments):
+                code, _, errors = self.cli(repo=r'I:\projects\example', arguments=arguments)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, errors[-1]['error'])
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
     def test_state_paths_refused_before_translation_or_parity(self):
         for state in ('', 'state', '~/.local/state', '$HOME/state', r'C:\state',
                       r'\\server\share\state', 'C:state', '/mnt/c/state', '/mnt/Z/state',
@@ -205,7 +258,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_plan_forwards_config_without_runtime_root_id(self):
         config = '/home/operator/.config/mars/machine-global.json'
-        for command in (['plan'], ['supervise', 'plan']):
+        for command in (['run', '--dry-run'], ['plan'], ['supervise', 'plan']):
             with self.subTest(command=command):
                 arguments = command + ['--repo', '.', '--from-goal', '/srv/goal.md',
                                        '--machine-global-config', config]
@@ -216,10 +269,22 @@ class LauncherTests(unittest.TestCase):
                 root_id = '--machine-global-runtime-root-id=runtime'
                 code, _, errors = self.cli(arguments=arguments + [root_id])
                 self.assertEqual(code, 1)
-                self.assertIn('mars plan', errors[-1]['error'])
+                self.assertIn('mars run --dry-run', errors[-1]['error'])
         self.translate.assert_not_called()
         self.parity.assert_not_called()
         self.run.assert_not_called()
+
+    def test_dry_run_checks_guest_command_and_skips_runtime_scope(self):
+        arguments = ['run', '--dry-run', 'task with spaces.txt', '--repo', '.',
+                     '--machine-global-config=/srv/config/machine-global.json',
+                     '--worktree-root=/srv/managed/worktrees']
+        code, _, _ = self.cli(repo='/mnt/i/projects/example', arguments=arguments)
+        self.assertEqual(code, 0)
+        prefix = ['wsl.exe', '--distribution', 'ExampleLinux']
+        self.assertEqual(self.run.call_args_list, [
+            call(prefix + ['--exec', GUEST_MARS, '--help'], capture=True, timeout=10),
+            call(prefix + ['--cd', '/mnt/i/projects/example', '--exec', GUEST_MARS] + arguments),
+        ])
 
     def test_literal_operands_do_not_become_state_or_authority_options(self):
         arguments = ['run', '--', '--state-dir=/literal',
@@ -625,8 +690,11 @@ class LauncherTests(unittest.TestCase):
 
                 trusted.side_effect = lambda path, owners: path in {checkout_mars, outside_mars}
                 runner = Mock(side_effect=run_lookup)
-                code, _, errors = self.cli(repo=alias, run=runner,
-                                           arguments=['run', 'plan.json'], resolve_default=True)
+                code, _, errors = self.cli(
+                    repo=alias, run=runner, resolve_default=True,
+                    arguments=['run', 'plan.json', '--machine-global-config=/srv/config.json',
+                               '--machine-global-runtime-root-id=runtime'],
+                    extra=['--state-dir=/srv/state'])
                 self.assertEqual(code, 1)
                 self.assertIn('No trusted default WSL MARS', errors[-1]['error'])
                 runner.assert_called_once()

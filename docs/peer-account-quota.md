@@ -7,7 +7,8 @@ Use `mars run PLAN --shared-account-trust FILE` with an explicit
 owner-controlled trust file. See [the operator configuration schema](qualification/shared-peer-quota.md)
 for the local and registry-pinned SSH configuration. Each run captures its routes
 in the run-budget ledger, including across scheduler threads.
-Runtime routes that are absent retain existing local admission. Every runtime
+Omitted runtime routes retain existing local admission. Explicitly placed
+model-bearing work requires a route for its selected runtime. Every runtime
 and host drawing the same subscription must use the same numeric account ID and
 the same authority. The configuration is operator input, not plan/worker input.
 Keep it and the authority directory outside every child-writable workspace.
@@ -56,15 +57,23 @@ Arguments are directory, authority ID, authority generation, authenticated host
 ID, and authorized account ID. They come from the trusted wrapper, never SSH
 request JSON or `SSH_ORIGINAL_COMMAND`. The helper handles one length-prefixed
 closed-schema frame and exits. It has a bounded input/reply deadline and a bounded
-two-second lock acquisition. It exposes reserve, claim and unclaimed cancellation
-only. It exposes no initialization, quota editing, settlement, arbitrary command,
-or credential endpoint. No daemon or additional network listener is needed.
+two-second lock acquisition. It exposes reserve, claim, unclaimed cancellation
+and settlement. The settlement operation takes the original reservation under
+the same host and account binding and accepts no caller-supplied usage amount.
+No daemon or additional network listener is needed.
 SSH authentication remains host-local; the ledger stores numeric references,
 allowance units and timestamps only.
 
 Admission reserves under one stable kernel lock and publishes an fsynced atomic
-snapshot before returning. Immediately before provider invocation the supervisor
-durably claims that reservation. A claim is one-shot across process restart.
+snapshot before returning. Placed and direct SSH with a configured shared-account
+route reserve and claim allowance immediately before a fresh launch, after staging
+and preflight.
+The authority binds the claim to an authenticated SSH attempt digest that
+includes the coordinator's durable nonce. Existing intents keep their original
+claim key when they are replayed.
+Authenticated recovery of a submitted or launched attempt reuses its original
+custody without reserving fresh shared allowance. A claim is one-shot across
+process restart.
 Lost replies, interrupted dispatch, stale observations, revoked pairing and
 unreachable authority fail closed. A reservation is not an expiring lease: its
 timeout cannot create capacity while work might still run. Changing the runtime
@@ -72,12 +81,19 @@ after reserving cannot bypass the original account guard.
 
 Dropped, never-claimed reservations attempt an idempotent zero-use cancellation.
 Once claim I/O is attempted, automated cancellation is disabled even if its reply
-is lost or no provider starts. Claimed work, successful or failed, retains its hold
-until a trusted local account observer calls `PeerQuotaStore::settle_observed`
-with final observed allowance consumption. Token counters, process exit, remote
-stdout and elapsed time are not accepted as allowance receipts. Settlement records
-overruns in full and rejects conflicting replay. Failure to settle retains the
-reservation. `reconcile_account` refreshes trusted observations while preserving
+is lost or cancellation prevents submission after the claim. In that window the
+authority retains the hold because it lacks trusted proof of whether submission
+occurred. Claimed work retains its hold until a trusted local
+account observer records final allowance consumption using
+`PeerQuotaStore::record_observed_usage` or settles directly with
+`PeerQuotaStore::settle_observed`. The coordinator's settlement request applies
+the recorded observation and replays an existing receipt without charging twice.
+Until a trusted observer is wired to the provider, the SSH candidate route has no
+final allowance observation. An authority-side observer can resolve the exact
+reservation with `PeerQuotaStore::claimed_attempt` before recording externally
+verified usage. Settlement records overruns in full and takes
+allowance units rather than token counters or elapsed time.
+`reconcile_account` refreshes trusted observations while preserving
 holds and using the larger of accounted/observed usage and the smaller ceiling;
 it cannot replenish an unreset window. This may overcount ambiguous external
 usage, deliberately favoring safety over availability.

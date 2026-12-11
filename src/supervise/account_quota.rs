@@ -7,7 +7,7 @@
 
 use crate::{
     account_admission::{CoordinatorAccountAdmission, CoordinatorAccountReservation},
-    peer_quota::PeerQuotaError,
+    peer_quota::{authority::QuotaAttempt, PeerAdmissionRequest, PeerQuotaError, PeerUsageReceipt},
 };
 use std::{
     cell::RefCell,
@@ -88,7 +88,13 @@ pub(crate) struct SharedAccountDispatch {
     reservations: Arc<Mutex<DispatchReservations>>,
 }
 
-type DispatchReservations = BTreeMap<u64, (String, Option<CoordinatorAccountReservation>)>;
+type DispatchReservations = BTreeMap<u64, (String, DispatchClaim)>;
+
+#[derive(Debug)]
+enum DispatchClaim {
+    Pending(CoordinatorAccountReservation),
+    Attempted(PeerAdmissionRequest),
+}
 
 pub(crate) fn capture() -> Result<Option<SharedAccountDispatch>, PeerQuotaError> {
     let routes = ROUTES
@@ -129,16 +135,49 @@ impl SharedAccountDispatch {
         if reservations.contains_key(&id) {
             return Err(PeerQuotaError::ReservationConflict);
         }
-        reservations.insert(id, (runtime.to_owned(), Some(reservation)));
+        reservations.insert(
+            id,
+            (runtime.to_owned(), DispatchClaim::Pending(reservation)),
+        );
         Ok(())
     }
 
-    pub(crate) fn claim(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
-        let reservation = {
+    pub(crate) fn reserve_and_claim_for_ssh(
+        &self,
+        id: u64,
+        runtime: &str,
+        attempt: QuotaAttempt,
+        require_route: bool,
+    ) -> Result<(), PeerQuotaError> {
+        if require_route && !self.routes.contains_key(runtime) {
+            return Err(PeerQuotaError::LedgerUnavailable);
+        }
+        self.reserve(id, runtime)?;
+        self.claim(id, runtime, Some(attempt))
+    }
+
+    pub(crate) fn claim(
+        &self,
+        id: u64,
+        runtime: &str,
+        attempt: Option<QuotaAttempt>,
+    ) -> Result<(), PeerQuotaError> {
+        let mut reservation = {
             let mut held = self.lock()?;
             match held.get_mut(&id) {
-                Some((reserved_runtime, reservation)) if reserved_runtime == runtime => {
-                    reservation.take().ok_or(PeerQuotaError::AlreadyClaimed)?
+                Some((reserved_runtime, claim)) if reserved_runtime == runtime => {
+                    let DispatchClaim::Pending(pending) = claim else {
+                        return Err(PeerQuotaError::AlreadyClaimed);
+                    };
+                    let request = pending.request();
+                    // Record the original request before I/O. A lost reply can
+                    // mean that the authority already published the bound claim.
+                    let DispatchClaim::Pending(reservation) =
+                        std::mem::replace(claim, DispatchClaim::Attempted(request))
+                    else {
+                        unreachable!()
+                    };
+                    reservation
                 }
                 Some(_) => return Err(PeerQuotaError::ReservationConflict),
                 None if self.routes.contains_key(runtime) => {
@@ -147,18 +186,42 @@ impl SharedAccountDispatch {
                 None => return Ok(()),
             }
         };
-        let mut reservation = reservation;
-        reservation.claim()
+        reservation.claim_inner(attempt)
     }
 
-    /// Drop refunds only a never-claimed reservation. Claimed, timed-out,
-    /// successful, and interrupted work keeps its durable hold for the trusted
-    /// account observer; token usage is not allowance usage.
-    pub(crate) fn finish(&self, id: u64) {
-        let reservation = self.lock().ok().and_then(|mut held| held.remove(&id));
-        drop(reservation);
+    /// Retain the binding through a delayed observation or a lost settlement reply.
+    pub(crate) fn finish(&self, id: u64) -> Result<Option<PeerUsageReceipt>, PeerQuotaError> {
+        let (runtime, request) = {
+            let mut held = self.lock()?;
+            match held.get(&id) {
+                Some((runtime, DispatchClaim::Attempted(request))) => (runtime.clone(), *request),
+                Some((_, DispatchClaim::Pending(_))) => {
+                    let pending = held.remove(&id);
+                    drop(held);
+                    drop(pending); // Cancel is fenced against a committed launch claim.
+                    return Ok(None);
+                }
+                None => return Ok(None),
+            }
+        };
+        let route = &self.routes[&runtime];
+        // Even a locally journaled SSH rollback cannot refund a committed
+        // claim. The authority can correlate its attempt hash, but has no
+        // independent proof that the coordinator never submitted the launch.
+        let receipt = match route.settle_claim(request) {
+            Ok(None) => return Ok(None),
+            Ok(Some(receipt)) => Some(receipt),
+            Err(PeerQuotaError::ReservationNotClaimed) => {
+                // Lost claim replies are ambiguous until the authority checks its fence.
+                route.cancel_unclaimed(request)?;
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        self.lock()?.remove(&id);
+        Ok(receipt)
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

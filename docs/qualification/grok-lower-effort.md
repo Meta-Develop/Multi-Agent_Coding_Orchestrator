@@ -51,14 +51,15 @@ normally emits them; this preserves the accepted c30b terminal shape. Duplicate,
 ambiguous, malformed or mismatched identity also refuses publication while native
 token charges remain available. Any reported effort must be canonical and match.
 
-The owner policy dated 2026-11-02 uses the exact launch-bound requested effort
-as effort identity when the provider does not report effort. Reports record
-`effort_basis: requested`; `observed_effort` remains null. This is not a
-served-effort claim. Supported advertised `low` and `medium` lanes can pass this
-identity gate without upgrading to xhigh. A reported effort contradiction still
-refuses. No catalog, prior, containment, launch-proof, journal, complete-usage,
-independent-review, acceptance or publication gate is waived. Public or restored
-identity fields cannot recreate the private capture.
+The [2026-11-02 owner decision in #829](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/829)
+supersedes the served-effort prerequisite in the October 30 update on #688.
+The exact launch-bound request establishes effort identity. Reports record
+`effort_basis: requested` and keep `observed_effort` null. Canonical `low` and
+`medium` requests retain their exact value. Missing or conflicting model
+evidence and any reported effort contradiction still refuse publication.
+Catalog support, priors, containment, launch proof, journal, complete usage,
+independent review, acceptance and publication remain required. Public or
+restored identity fields cannot recreate the private capture.
 
 Selection uses dated public per-effort benchmark scores (for example,
 SWE-bench-style leaderboards) as priors, recording the exact source URL and
@@ -78,7 +79,7 @@ Offline validation (does not evaluate those account/prior gates):
 ```bash
 fixture=examples/supervise/qualification-grok-lower-effort.json
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$mars" plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" run --dry-run "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 ```
 
 After the exact eligibility gates pass, run with the existing managed account:

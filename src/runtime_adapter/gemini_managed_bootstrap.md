@@ -47,11 +47,19 @@ Completion requires the observed model to equal the exact selected model.
 Missing modelVersion and fallback/multiple-model responses cannot satisfy that
 gate. A complete mismatched-model observation can retain accounting and its
 actual model label, while publication fails. The response projection exposes
-no served effort. Under owner policy dated 2026-11-02 this absence alone is not
-a refusal, but the current model-only bootstrap does not render any explicit
-thinking setting. An effort request therefore remains unsupported and cannot
-qualify completion until it is bound to the actual launch configuration.
-Requested configuration is never reported as served effort.
+no served effort, and the model-only bootstrap sends no thinking setting.
+Preflight refuses a command carrying `reasoning_effort` and requires a valid
+model ID and an active command-bound live token grant for both workspace modes.
+
+With effort omitted, the supervisor can select a Gemini Worker from eligible
+catalog candidates or constrain selection to the caller's declared Gemini
+model. It preserves the selected candidate's effort in routing policy and
+provenance. It binds only the selected model to the command before issuing
+writable selection, process intent and the live token grant. An explicit
+role or assignment effort request is refused before launch authority is
+acquired. Applied and served effort remain unknown.
+The same handoff applies to automatically resolved parent review lenses.
+Gemini refuses an authored Auditor role or lens effort.
 
 Supervised settlement reports complete private input/output/total usage and the
 observed model. Only successful, safe, identity-matching completion settles as

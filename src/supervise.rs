@@ -806,7 +806,7 @@ pub(crate) fn bind_supervisor_worktree_root(
     })
 }
 
-fn supervisor_worktree_root(
+pub(crate) fn supervisor_worktree_root(
     repository: &Repository,
     selection: Option<&crate::machine_global::RepositoryStateSelection>,
 ) -> Result<Option<SafeRoot>> {
@@ -2182,6 +2182,19 @@ impl AssignmentMetadata {
 
     fn reasoning_effort(&self, assignment_id: &str) -> Option<ReasoningEffort> {
         self.reasoning_efforts.get(assignment_id).copied()
+    }
+
+    fn effort_was_requested(
+        &self,
+        requested_plan: &SupervisorPlan,
+        role: AgentRole,
+        assignment_id: &str,
+    ) -> bool {
+        requested_plan
+            .role_models
+            .get(&role)
+            .is_some_and(|selection| selection.reasoning_effort.is_some())
+            || self.reasoning_effort(assignment_id).is_some()
     }
 
     fn insert_direct_mechanical_duty(

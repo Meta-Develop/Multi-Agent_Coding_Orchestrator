@@ -48,6 +48,8 @@ pub(crate) struct ParentReviewCaptureProof {
     report_sha256: String,
     public_measurements_sha256: String,
     held_out_evidence_sha256: String,
+    role_identity_sha256: Option<String>,
+    runtime_bound_comparison: bool,
 }
 
 /// Typed measurements bound to one held-out profile repetition.
@@ -109,6 +111,38 @@ pub struct ObservedRunPricing {
     pub contract: Option<PricingContractProvenance>,
     pub charges: Vec<BudgetChargeReport>,
     pub cost_complete: bool,
+}
+
+impl ObservedRunMeasurements {
+    pub(super) fn bind_captured_role_identity(
+        &mut self,
+        binding: &super::ObservedProfileBinding,
+        runtime_bound_comparison: bool,
+    ) -> Result<()> {
+        if let Some(proof) = &mut self.parent_review_capture_proof {
+            proof.role_identity_sha256 = Some(sha256_hex(&serde_json::to_vec(binding)?));
+            proof.runtime_bound_comparison = runtime_bound_comparison;
+        }
+        Ok(())
+    }
+
+    pub(super) fn captured_runtime_bound_comparison(&self) -> bool {
+        self.parent_review_capture_proof
+            .as_ref()
+            .is_some_and(|proof| proof.runtime_bound_comparison)
+    }
+
+    pub(super) fn captured_role_identity_matches(
+        &self,
+        binding: &super::ObservedProfileBinding,
+    ) -> bool {
+        self.parent_review_capture_proof
+            .as_ref()
+            .and_then(|proof| proof.role_identity_sha256.as_ref())
+            .is_some_and(|digest| {
+                serde_json::to_vec(binding).is_ok_and(|bytes| *digest == sha256_hex(&bytes))
+            })
+    }
 }
 
 impl ObservedRunPricing {
@@ -335,6 +369,8 @@ fn seal_parent_review_capture_proof(
         .expect("measurements were sealed immediately after in-process capture"),
         held_out_evidence_sha256: hash_held_out_evidence_for_proof(held_out)
             .expect("held-out evidence was sealed immediately after in-process capture"),
+        role_identity_sha256: None,
+        runtime_bound_comparison: false,
     }
 }
 

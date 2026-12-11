@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     external_agent::executor::{
-        lifecycle::{LifecycleSshClient, OperatorTrust},
+        lifecycle::{repository, LifecycleSshClient, OperatorTrust},
         *,
     },
     safe_state::{BoundedRegularReader, SafeRoot},
@@ -149,6 +149,13 @@ mod candidate;
 pub(super) struct CandidateCoordinator;
 const MAX_INPUT: u64 = 1024 * 1024;
 const MAX_SCHEMA_INPUTS: usize = 8;
+const MAX_JOURNAL_OUTPUTS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateStage {
+    Committed,
+    Predecessor,
+}
 
 fn candidate_input(path: &Path, logical: &str, purpose: ManifestPurpose) -> Result<ManifestEntry> {
     Ok(ManifestEntry::input_file(
@@ -158,7 +165,10 @@ fn candidate_input(path: &Path, logical: &str, purpose: ManifestPurpose) -> Resu
     )?)
 }
 
-fn candidate_report_schemas(command: &ExternalAgentCommand) -> Result<Vec<ManifestEntry>> {
+fn candidate_report_schemas(
+    command: &ExternalAgentCommand,
+    stage: CandidateStage,
+) -> Result<Vec<ManifestEntry>> {
     if command.read_only_input_files.len() > MAX_SCHEMA_INPUTS {
         bail!("SSH candidate report schema count exceeds the staging limit");
     }
@@ -179,13 +189,136 @@ fn candidate_report_schemas(command: &ExternalAgentCommand) -> Result<Vec<Manife
             .filter(|name| name.ends_with(".schema.json"))
             .filter(|_| path.parent() == output_schema.parent())
             .context("SSH read-only input is outside the assignment schema binding")?;
+        let purpose = if stage == CandidateStage::Committed {
+            validate_candidate_input_path(path)?;
+            ManifestPurpose::ReadOnlyInput
+        } else {
+            ManifestPurpose::Schema
+        };
         entries.push(candidate_input(
             path,
             &format!("input/schemas/{name}"),
-            ManifestPurpose::Schema,
+            purpose,
         )?);
     }
     Ok(entries)
+}
+
+fn validate_candidate_input_path(path: &Path) -> Result<()> {
+    repository::source_path(
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .context("SSH input file name is not UTF-8")?,
+    )?;
+    for part in path.components() {
+        match part {
+            std::path::Component::Normal(name) => {
+                let name = name.to_str().context("SSH input path is not UTF-8")?;
+                // Local containing directories are omitted from the manifest.
+                // Apply the credential-name policy without requiring portable
+                // spelling of checkout ancestors or rejecting the run store.
+                let portable = name.replace(
+                    |ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '-' | '_'),
+                    "_",
+                );
+                if !portable.eq_ignore_ascii_case(".mars") {
+                    repository::source_path(&portable)?;
+                }
+            }
+            std::path::Component::ParentDir => bail!("SSH input path contains parent traversal"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn candidate_journal_paths(command: &ExternalAgentCommand) -> Result<Vec<LogicalPath>> {
+    if command.worker_journal_artifacts.len() > MAX_JOURNAL_OUTPUTS {
+        bail!("SSH candidate journal count exceeds the collection limit");
+    }
+    command
+        .worker_journal_artifacts
+        .iter()
+        .map(|journal| {
+            let subject = AssignmentId::new(&journal.worker_id)?;
+            let relative = format!("worker-journals/{}.jsonl", subject.as_str());
+            repository::source_path(&relative)?;
+            Ok(LogicalPath::new(format!("output/{relative}"))?)
+        })
+        .collect()
+}
+
+fn translate_candidate_prompt(
+    command: &ExternalAgentCommand,
+    prompt: Vec<u8>,
+    journals: &[LogicalPath],
+) -> Result<Vec<u8>> {
+    let mut paths = vec![
+        (command.cwd.as_path(), ".".to_owned()),
+        (
+            command.output_last_message.as_path(),
+            "../output/result".into(),
+        ),
+        (command.prompt.as_path(), "../input/prompt".into()),
+        (command.json_log.as_path(), "<coordinator log>".into()),
+    ];
+    if let Some(schema) = &command.output_schema {
+        paths.push((schema, "../input/schema".into()));
+        for input in &command.read_only_input_files {
+            if input != schema {
+                let name = input
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .context("SSH schema name")?;
+                paths.push((input, format!("../input/schemas/{name}")));
+            }
+        }
+    }
+    for (journal, logical) in command.worker_journal_artifacts.iter().zip(journals) {
+        paths.push((&journal.path, format!("../{}", logical.as_str())));
+        paths.push((&journal.incoming_root, "../output".into()));
+    }
+    if let Some(lifecycle) = &command.agent_lifecycle {
+        paths.push((&lifecycle.registry_repo, "<coordinator repository>".into()));
+    }
+    for root in &command.hidden_roots {
+        paths.push((root, "<coordinator path>".into()));
+    }
+    // Translate rendered coordinator paths before sending the opaque task text.
+    // Longer bindings win over their containing directories.
+    paths.sort_by_key(|(path, _)| std::cmp::Reverse(path.as_os_str().len()));
+    let mut prompt = String::from_utf8(prompt).context("SSH candidate prompt is not UTF-8")?;
+    for (path, logical) in paths {
+        if path.is_absolute() && path.parent().is_some() {
+            let rendered = path.to_str().context("SSH prompt path is not UTF-8")?;
+            prompt = prompt.replace(rendered, &logical);
+        }
+    }
+    let mut translated = String::with_capacity(prompt.len());
+    for line in prompt.lines() {
+        let line = if line.starts_with("- Run artifact root: ") {
+            "- Run artifact root: <coordinator artifacts>"
+        } else if line.starts_with("- Artifact-only incoming root: ") {
+            "- Artifact-only incoming root: ../output"
+        } else {
+            line
+        };
+        translated.push_str(line);
+        translated.push('\n');
+    }
+    translated.push_str(
+        "\nSSH candidate execution\n\
+         Work only in the assigned paths under the current directory. Return the schema-valid report as your final message.\n\
+         Local journal append and supervisor messaging bindings are unavailable. Use the remote tools for this candidate and report only observed evidence.\n\
+         Staged report schemas are under ../input/schemas when declared.\n",
+    );
+    for journal in journals {
+        translated.push_str(&format!(
+            "If the remote runtime emits this journal, its declared output path is ../{}.\n",
+            journal.as_str()
+        ));
+    }
+    Ok(translated.into_bytes())
 }
 
 impl CandidateCoordinator {
@@ -249,7 +382,25 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
             command,
             scopes,
             command.codex_native_delegation_is_disabled(),
+            CandidateStage::Committed,
         )
+    }
+
+    fn prepare_predecessor_recovery_for_scopes(
+        &self,
+        command: &ExternalAgentCommand,
+        scopes: &[PathBuf],
+    ) -> Result<Option<remote_execution::SupervisedSshInputs>> {
+        if !self.command_uses_canonical_candidate_route(command) {
+            return Ok(None);
+        }
+        Self::prepare_candidate_inputs(
+            command,
+            scopes,
+            command.codex_native_delegation_is_disabled(),
+            CandidateStage::Predecessor,
+        )
+        .map(Some)
     }
 
     fn prepare_legacy_head_recovery_for_scopes(
@@ -272,7 +423,8 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
         }
         // Keep the workspace access in the command digest while reproducing
         // HEAD's staging bytes for plain Codex, including read-only recovery.
-        Self::prepare_candidate_inputs(command, scopes, false).map(Some)
+        Self::prepare_candidate_inputs(command, scopes, false, CandidateStage::Predecessor)
+            .map(Some)
     }
 
     fn import_candidate(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<()> {
@@ -396,8 +548,8 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
     }
 
     fn cleanup_after_candidate_import(&self) -> bool {
-        // Durable collection and completed/refused import permit terminal
-        // cleanup only. They never establish native acceptance authority.
+        // Durable candidate disposition or a terminal collection rejection
+        // authorizes cleanup of the exact workspace.
         true
     }
 
@@ -411,10 +563,29 @@ impl CandidateCoordinator {
         command: &ExternalAgentCommand,
         scopes: &[PathBuf],
         disable_native_delegation: bool,
+        stage: CandidateStage,
     ) -> Result<remote_execution::SupervisedSshInputs> {
-        let mut entries = candidate_report_schemas(command)?;
+        let assignment_scopes = remote_execution::candidate_assignment_scopes(scopes)?;
+        let program = command
+            .program
+            .to_str()
+            .context("SSH program is not UTF-8")?;
+        if stage == CandidateStage::Committed {
+            AssignmentId::new(program).context("SSH requires a literal remote program name")?;
+            repository::source_path(program)?;
+            validate_candidate_input_path(&command.prompt)?;
+        }
+        let mut entries = candidate_report_schemas(command, stage)?;
+        let journals = if stage == CandidateStage::Committed {
+            candidate_journal_paths(command)?
+        } else {
+            Vec::new()
+        };
         let mut prompt = BoundedRegularReader::read_tree_no_follow(&command.prompt, MAX_INPUT)?;
-        if !command.worker_journal_artifacts.is_empty() || !command.read_only_input_files.is_empty()
+        if stage == CandidateStage::Committed {
+            prompt = translate_candidate_prompt(command, prompt, &journals)?;
+        } else if !command.worker_journal_artifacts.is_empty()
+            || !command.read_only_input_files.is_empty()
         {
             // Local journal, messaging and output capabilities stay with the coordinator.
             // Carry source edits and a final message through the bounded candidate channel.
@@ -424,9 +595,9 @@ impl CandidateCoordinator {
                   The coordinator owns its journal, messaging and artifact paths. Report only evidence you observed.\n\
                   The staged report schemas are under ../input/schemas relative to the worktree.\n",
             );
-            if prompt.len() as u64 > MAX_INPUT {
-                bail!("SSH candidate prompt exceeds the staging limit");
-            }
+        }
+        if prompt.len() as u64 > MAX_INPUT {
+            bail!("SSH candidate prompt exceeds the staging limit");
         }
         entries.push(ManifestEntry::input_file(
             LogicalPath::new("input/prompt")?,
@@ -434,12 +605,7 @@ impl CandidateCoordinator {
             prompt,
         )?);
         let mut args = vec![
-            TypedArg::Literal(BoundedLiteral::new(
-                command
-                    .program
-                    .to_str()
-                    .context("SSH program is not UTF8")?,
-            )?),
+            TypedArg::Literal(BoundedLiteral::new(program)?),
             TypedArg::Literal(BoundedLiteral::new("exec")?),
             TypedArg::Literal(BoundedLiteral::new("--json")?),
         ];
@@ -452,6 +618,9 @@ impl CandidateCoordinator {
             }
         }
         if let Some(schema) = &command.output_schema {
+            if stage == CandidateStage::Committed {
+                validate_candidate_input_path(schema)?;
+            }
             entries.push(candidate_input(
                 schema,
                 "input/schema",
@@ -487,20 +656,31 @@ impl CandidateCoordinator {
             TypedArg::ManifestPath(LogicalPath::new("output/result")?),
             TypedArg::FinalStdinMarker,
         ]);
-        entries.push(ManifestEntry::output_path(
-            LogicalPath::new("output/result")?,
-            ManifestPurpose::DeclaredOutput,
-            MAX_INPUT,
-        )?);
-        entries.push(ManifestEntry::output_path(
-            LogicalPath::new("output/events")?,
-            ManifestPurpose::DeclaredOutput,
-            MAX_INPUT,
-        )?);
-        let bundle =
-            crate::external_agent::executor::lifecycle::repository::snapshot_bundle(&command.cwd)?;
+        let mut outputs = Vec::new();
+        for (path, media_type) in [
+            (LogicalPath::new("output/result")?, "application/json"),
+            (LogicalPath::new("output/events")?, "application/x-ndjson"),
+        ]
+        .into_iter()
+        .chain(
+            journals
+                .into_iter()
+                .map(|path| (path, "application/x-ndjson")),
+        ) {
+            entries.push(ManifestEntry::output_path(
+                path.clone(),
+                ManifestPurpose::DeclaredOutput,
+                MAX_INPUT,
+            )?);
+            outputs.push(DeclaredOutput::new(path, media_type, MAX_INPUT)?);
+        }
+        let output_max_bytes = outputs.len() as u64 * MAX_INPUT;
+        let bundle = match stage {
+            CandidateStage::Committed => repository::committed_snapshot_bundle(&command.cwd)?,
+            CandidateStage::Predecessor => repository::snapshot_bundle(&command.cwd)?,
+        };
         entries.push(ManifestEntry::input_file(
-            LogicalPath::new(crate::external_agent::executor::lifecycle::repository::BUNDLE_PATH)?,
+            LogicalPath::new(repository::BUNDLE_PATH)?,
             ManifestPurpose::Schema,
             bundle,
         )?);
@@ -514,28 +694,9 @@ impl CandidateCoordinator {
             outputs: OutputPolicy::new(
                 4 * MAX_INPUT,
                 1024,
-                scopes
-                    .iter()
-                    .map(|s| {
-                        LogicalPath::new(format!(
-                            "workspace/{}",
-                            s.to_string_lossy().replace('\\', "/")
-                        ))
-                    })
-                    .collect::<std::result::Result<_, _>>()?,
-                vec![
-                    DeclaredOutput::new(
-                        LogicalPath::new("output/result")?,
-                        "application/json",
-                        MAX_INPUT,
-                    )?,
-                    DeclaredOutput::new(
-                        LogicalPath::new("output/events")?,
-                        "application/x-ndjson",
-                        MAX_INPUT,
-                    )?,
-                ],
-                2 * MAX_INPUT,
+                assignment_scopes,
+                outputs,
+                output_max_bytes,
             )?,
         })
     }
@@ -1154,14 +1315,24 @@ mod tests {
         index.add_path(Path::new("source.txt"))?;
         index.write()?;
         let prompt = root.join("prompt");
-        let schema = root.join("worker-report.schema.json");
-        let output_schema = root.join("worker-report.codex-output.schema.json");
-        fs::write(&prompt, b"Edit source.txt\n")?;
+        let schema_root = root.join(".mars/o2/runs/test/schemas");
+        fs::create_dir_all(&schema_root)?;
+        let schema = schema_root.join("worker-report.schema.json");
+        let output_schema = schema_root.join("worker-report.codex-output.schema.json");
+        let local_journal = root.join("private-journal");
+        let original_prompt = format!(
+            "Edit source.txt in {}\n- Run artifact root: {}\n- Execution journal path: {}\n",
+            worktree.display(),
+            schema_root.parent().unwrap().display(),
+            local_journal.display(),
+        );
+        fs::write(&prompt, &original_prompt)?;
+        fs::write(&local_journal, b"coordinator-only evidence")?;
         fs::write(&schema, b"{\"title\":\"worker report\"}")?;
         fs::write(&output_schema, b"{\"type\":\"object\"}")?;
         let mut command = ExternalAgentCommand::codex(
             "codex",
-            worktree,
+            &worktree,
             prompt,
             root.join("events"),
             root.join("result"),
@@ -1170,13 +1341,18 @@ mod tests {
         .with_read_only_input_file(&schema)
         .with_read_only_input_file(&schema)
         .with_read_only_input_file(&output_schema)
-        .with_worker_journal_artifact("worker", &root, root.join("private-journal"))
+        .with_worker_journal_artifact("worker", &root, &local_journal)
         .with_codex_native_delegation_disabled();
         command.output_schema = Some(output_schema);
         command.runtime_adapter = Some(crate::runtime_adapter::RuntimeAdapterConfig::defaults(
             RuntimeId::Codex,
         ));
         let scopes = [PathBuf::from("source.txt")];
+        let signature = git2::Signature::now("Test", "test@example.invalid")?;
+        let tree = repo.find_tree(index.write_tree()?)?;
+        repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])?;
+        // The bundle for a fresh attempt follows HEAD even if its worktree drifts.
+        fs::write(worktree.join("source.txt"), b"local edits\n")?;
         let inputs = CandidateCoordinator.prepare_for_scopes(&command, &scopes)?;
         let entries = inputs.manifest.entries();
         let schema_entry = entries
@@ -1187,8 +1363,52 @@ mod tests {
             schema_entry.input_bytes(),
             Some(fs::read(&schema)?.as_slice())
         );
-        assert_eq!(entries.len(), 6);
-        assert_eq!(fs::read(&command.prompt)?, b"Edit source.txt\n");
+        assert_eq!(schema_entry.purpose(), ManifestPurpose::ReadOnlyInput);
+        assert_eq!(entries.len(), 7);
+        let output = LogicalPath::new("output/worker-journals/worker.jsonl")?;
+        let journal_entry = inputs
+            .manifest
+            .entry(&output)
+            .context("journal declaration")?;
+        assert_eq!(journal_entry.purpose(), ManifestPurpose::DeclaredOutput);
+        assert!(journal_entry.input_bytes().is_none());
+        assert!(inputs
+            .outputs
+            .declared_outputs()
+            .iter()
+            .any(|entry| { entry.path() == &output && entry.max_bytes() == MAX_INPUT }));
+        let prompt = inputs
+            .manifest
+            .entry(&LogicalPath::new("input/prompt")?)
+            .and_then(ManifestEntry::input_bytes)
+            .context("staged prompt")?;
+        let prompt = std::str::from_utf8(prompt)?;
+        assert!(prompt.contains("../output/worker-journals/worker.jsonl"));
+        assert!(!prompt.contains(root.to_str().unwrap()));
+        assert_eq!(fs::read_to_string(&command.prompt)?, original_prompt);
+        assert_eq!(fs::read(&local_journal)?, b"coordinator-only evidence");
+        let predecessor = CandidateCoordinator
+            .prepare_predecessor_recovery_for_scopes(&command, &scopes)?
+            .context("predecessor stage")?;
+        assert_eq!(predecessor.outputs.declared_outputs().len(), 2);
+        assert!(predecessor.manifest.entry(&output).is_none());
+        let bundle_path = LogicalPath::new(repository::BUNDLE_PATH)?;
+        let bundle = |manifest: &InputManifest| {
+            manifest
+                .entry(&bundle_path)
+                .and_then(ManifestEntry::input_digest)
+                .cloned()
+        };
+        assert_ne!(bundle(&inputs.manifest), bundle(&predecessor.manifest));
+        fs::write(worktree.join("source.txt"), b"more local edits\n")?;
+        assert_eq!(
+            bundle(&inputs.manifest),
+            bundle(
+                &CandidateCoordinator
+                    .prepare_for_scopes(&command, &scopes)?
+                    .manifest
+            )
+        );
         let argv = inputs.launch.argv().arguments();
         for feature in ["multi_agent", "goals"] {
             assert!(argv.windows(2).any(|pair| {
@@ -1205,6 +1425,19 @@ mod tests {
                     .with_read_only_input_file(root.join("auth.json")),
                 &scopes,
             )
+            .is_err());
+        assert!(CandidateCoordinator
+            .prepare_for_scopes(
+                &command
+                    .clone()
+                    .with_worker_journal_artifact("../outside", &root, &local_journal,),
+                &scopes,
+            )
+            .is_err());
+        let mut absolute_program = command.clone();
+        absolute_program.program = root.join("codex");
+        assert!(CandidateCoordinator
+            .prepare_for_scopes(&absolute_program, &scopes)
             .is_err());
         let mut unsupported = command.clone();
         unsupported
@@ -1502,6 +1735,7 @@ mod tests {
             &command,
             &[PathBuf::from("src")],
             false,
+            CandidateStage::Predecessor,
         )?;
         let manifest = inputs.manifest.clone();
         let target: SshTargetConfig = serde_json::from_value(serde_json::json!({

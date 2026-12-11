@@ -56,6 +56,27 @@ impl CoordinatorAccountAdmission {
             claim_attempted: false,
         })
     }
+
+    pub(crate) fn settle_claim(
+        &self,
+        request: crate::peer_quota::PeerAdmissionRequest,
+    ) -> Result<Option<crate::peer_quota::PeerUsageReceipt>, crate::peer_quota::PeerQuotaError>
+    {
+        if request.account_id != self.account_id
+            || request.host_id != self.host_id
+            || request.reserved_units != self.dispatch_units
+        {
+            return Err(crate::peer_quota::PeerQuotaError::ReservationConflict);
+        }
+        self.client.settle_claim(request)
+    }
+
+    pub(crate) fn cancel_unclaimed(
+        &self,
+        request: crate::peer_quota::PeerAdmissionRequest,
+    ) -> Result<(), crate::peer_quota::PeerQuotaError> {
+        self.client.cancel_unclaimed(request)
+    }
 }
 
 /// A durable reservation, with a one-shot dispatch claim. An uncertain claim
@@ -75,12 +96,22 @@ impl CoordinatorAccountReservation {
     }
 
     pub fn claim(&mut self) -> Result<(), crate::peer_quota::PeerQuotaError> {
+        self.claim_inner(None)
+    }
+
+    pub(crate) fn claim_inner(
+        &mut self,
+        attempt: Option<crate::peer_quota::authority::QuotaAttempt>,
+    ) -> Result<(), crate::peer_quota::PeerQuotaError> {
         if self.claim_attempted {
             return Err(crate::peer_quota::PeerQuotaError::AlreadyClaimed);
         }
         // Fence locally before I/O. A lost response can mean a committed claim.
         self.claim_attempted = true;
-        self.client.claim(self.request)
+        match attempt {
+            Some(attempt) => self.client.claim_attempt(self.request, attempt),
+            None => self.client.claim(self.request),
+        }
     }
 }
 

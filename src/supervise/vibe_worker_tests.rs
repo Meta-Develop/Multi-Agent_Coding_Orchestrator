@@ -1,8 +1,7 @@
 //! Vibe admission tests.
 //!
-//! Every test builds its assignment from minimal JSON so the assertions stay
-//! independent of the repository sandbox fixtures. No environment variables are
-//! mutated and no live Vibe process or fake provider is started.
+//! Admission is tested with minimal plans. The Linux loopback integration uses
+//! a transport fixture as the executable of a managed Vibe Worker.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +13,10 @@ use super::{
     AgentRole, AssignmentPhase, OrchestratorAssignment, RoleCategory, RoleModelSelection,
     RuntimeModelCatalog, SupervisorPlan, SupervisorRuntime, UnavailableModelFallback,
 };
+
+#[cfg(target_os = "linux")]
+#[path = "vibe_worker_loopback_tests.rs"]
+mod loopback;
 
 /// Minimal direct execution-phase non-delegating terminal Worker assignment.
 fn vibe_worker_assignment() -> OrchestratorAssignment {

@@ -16,6 +16,16 @@ held output and matching client acknowledgement bind that basis; restored wire
 copies cannot supply it. Client model/effort acknowledgements remain separate
 from provider observations. The qualification flag's xhigh lane, identity,
 usage, journal, containment and independent acceptance gates are unchanged.
+When present, the ACP terminal's `_meta.modelId` must agree with the requested
+model. The client acknowledgement remains required, and conflicting terminal
+identity does not discard retained usage.
+
+The managed ACP runner sends the parent-held Worker prompt with the journal
+append instructions in the initial `session/prompt`. The parent checks the
+effective prompt against its held binding before dispatch and retains the exact
+ACP argv, selected account and confinement checks. The VM 901 run
+`qual-grok-616-w5h` stopped before provider launch and does not satisfy the open
+Linux qualification gate.
 
 Under bundled priors, selection preflight refuses this fixture before provider
 release with `model_unavailable` for Worker `grok` / `grok-4.7` / `xhigh`:
@@ -46,7 +56,7 @@ Offline validation (does not contact a provider):
 ```bash
 fixture=examples/supervise/qualification-grok47-acp.json
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$mars" plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" run --dry-run "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 ```
 
 After independent review of the implementation, fixture, prior and prerequisites,

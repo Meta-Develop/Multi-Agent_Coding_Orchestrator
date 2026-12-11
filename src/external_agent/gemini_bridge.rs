@@ -621,6 +621,22 @@ struct WireEvent {
     envelope_sha256: Option<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
+impl WireEvent {
+    fn is_pre_release(&self) -> bool {
+        !self.released
+            && self.terminal.is_none()
+            && self.terminal_ack.is_none()
+            && self.frames == 0
+            && self.wire_bytes == 0
+            && self.usage.is_none()
+            && !self.usage_snapshot_complete
+            && self.usage_lower_bound.is_none()
+            && self.observed_model_version.is_none()
+            && self.envelope_sha256.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg(any(target_os = "linux", test))]
@@ -1033,16 +1049,7 @@ impl Protocol {
         if event.kind == "admission" {
             if self.attempts.len() >= 128
                 || event.attempt_id != self.attempts.len() as u64 + 1
-                || event.released
-                || event.terminal.is_some()
-                || event.terminal_ack.is_some()
-                || event.frames != 0
-                || event.wire_bytes != 0
-                || event.usage.is_some()
-                || event.usage_snapshot_complete
-                || event.usage_lower_bound.is_some()
-                || event.observed_model_version.is_some()
-                || event.envelope_sha256.is_some()
+                || !event.is_pre_release()
                 || self.attempts.values().any(|prior| {
                     prior.terminal.is_none()
                         || (prior.request_class == "generation"
@@ -1084,7 +1091,7 @@ impl Protocol {
             bail!("Gemini attempt lifecycle regressed");
         }
         match event.kind.as_str() {
-            "release" if !old.released && !event.released && event.terminal.is_none() => {
+            "release" if !old.released && event.is_pre_release() => {
                 // Mark conservatively BEFORE ACK. Lost ACK cannot refund a
                 // potentially released request, even if no usage arrived.
                 self.evidence.provider_released = true;
@@ -1458,6 +1465,42 @@ fn run_linux(
     run_linux_online(spec, cancellation, started, report, selected_authority)
 }
 
+pub(crate) const UNSUPPORTED_EFFORT: &str =
+    "Gemini managed bootstrap accepts a model only; reasoning effort is unsupported";
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn managed_model(spec: &ExternalAgentCommand) -> Result<&str> {
+    if spec.reasoning_effort.is_some() {
+        bail!(UNSUPPORTED_EFFORT);
+    }
+    let model = spec
+        .model
+        .as_deref()
+        .context("Gemini requested model missing")?;
+    // Match the pinned bootstrap manifest's model syntax before acquiring
+    // managed authority or starting any provider traffic.
+    if model.len() > 128
+        || !model
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+    {
+        bail!("Gemini requested model has invalid bootstrap syntax");
+    }
+    Ok(model)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn managed_live_token_grant(spec: &ExternalAgentCommand) -> Result<LiveTokenGrant> {
+    spec.verified_live_token_grant()
+        .map_err(anyhow::Error::msg)?
+        .cloned()
+        .context("managed Gemini requires a finite live token reservation")
+}
+
 #[cfg(all(target_os = "linux", test))]
 fn run_linux_offline(
     spec: &ExternalAgentCommand,
@@ -1730,6 +1773,7 @@ fn run_linux_online(
     use crate::process_runner::GeminiOnlineBridgeProfile;
     use std::io::Write;
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let model = managed_model(spec)?;
     Descriptor::select(
         spec.runtime_adapter
             .as_ref()
@@ -1776,13 +1820,7 @@ fn run_linux_online(
         bail!("managed read-only Gemini requires an existing non-delegating role and its typed process intent");
     }
     let frozen = spec.gemini_run_account_binding.as_ref();
-    let grant = spec
-        .verified_live_token_grant()
-        .map_err(anyhow::Error::msg)?
-        .cloned();
-    if read_only && grant.is_none() {
-        bail!("managed read-only Gemini requires its existing finite live token reservation");
-    }
+    let grant = managed_live_token_grant(spec)?;
     let authority = with_provider_launch_admission(
         spec,
         started.checked_add(spec.timeout).unwrap_or(started),
@@ -1865,7 +1903,7 @@ fn run_linux_online(
         .collect::<String>();
     let prompt_hash = sha256_hex(&prompt);
     let manifest = serde_json::to_vec(&serde_json::json!({ "nonce": nonce,
-        "candidate": fs::canonicalize(&spec.cwd)?, "model": spec.model.as_deref().context("Gemini requested model missing")?,
+        "candidate": fs::canonicalize(&spec.cwd)?, "model": model,
         "workspaceAccess": if read_only { "read_only" } else { "read_write" }, "promptPath": control.path().join("prompt.txt"),
         "resultPath": result_file.path(), "promptSha256": prompt_hash,
         "bootstrapSha256": sha256_hex(Descriptor::BOOTSTRAP.as_bytes()),
@@ -1965,7 +2003,7 @@ fn run_linux_online(
     }
     authority.verify_binding_unchanged()?;
     let child_cancel = cancellation.child_scope();
-    let mut protocol = Protocol::new(nonce.clone(), prompt_hash, grant);
+    let mut protocol = Protocol::new(nonce.clone(), prompt_hash, Some(grant));
     protocol.budget_stop = spec.live_budget_stop.clone();
     protocol.release_authority = ReleaseAuthority::ManagedOAuth;
     protocol.evidence.usage_binding = Some(UsageBinding::bind(spec));
@@ -3549,6 +3587,81 @@ mod protocol_tests {
         BudgetReservationId, BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits,
         UsageMeasurement,
     };
+
+    #[test]
+    fn gemini_managed_selection_refuses_unrendered_effort_and_invalid_models() -> Result<()> {
+        let mut command = ExternalAgentCommand::codex(
+            Descriptor::GEMINI,
+            "candidate",
+            "prompt",
+            "log",
+            "result",
+            Duration::from_secs(1),
+        )
+        .with_model_selection(Some("gemini-2.5-pro".into()), None);
+        assert_eq!(managed_model(&command)?, "gemini-2.5-pro");
+        for effort in ["low", ""] {
+            command.reasoning_effort = Some(effort.into());
+            assert_eq!(
+                managed_model(&command).unwrap_err().to_string(),
+                UNSUPPORTED_EFFORT
+            );
+        }
+        command.reasoning_effort = None;
+        let oversized = "a".repeat(129);
+        for model in [
+            None,
+            Some(""),
+            Some("/gemini"),
+            Some("gemini pro"),
+            Some(oversized.as_str()),
+        ] {
+            command.model = model.map(str::to_owned);
+            assert!(managed_model(&command).is_err(), "{model:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_managed_writable_launch_requires_its_live_token_grant() -> Result<()> {
+        let mut command = ExternalAgentCommand::codex(
+            Descriptor::GEMINI,
+            "candidate",
+            "prompt",
+            "log",
+            "result",
+            Duration::from_secs(1),
+        )
+        .with_workspace_access(WorkspaceAccess::ReadWrite)
+        .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+        .with_runtime_adapter(
+            RuntimeId::GeminiCli,
+            RuntimeAdapterConfig::defaults(RuntimeId::GeminiCli),
+        )
+        .with_model_selection(Some("gemini-2.5-pro".into()), None);
+        assert_eq!(
+            managed_live_token_grant(&command).unwrap_err().to_string(),
+            "managed Gemini requires a finite live token reservation"
+        );
+
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(100),
+            ..RunBudgetLimits::default()
+        })?;
+        let reservation = reserve_worker(&ledger);
+        let grant = ledger
+            .live_token_grant(reservation)?
+            .context("missing test grant")?;
+        command.bind_live_token_grant(Some(grant.clone()));
+        assert_eq!(managed_live_token_grant(&command)?, grant);
+        // Changing a selected launch input after binding invalidates the grant.
+        command.reasoning_effort = Some("low".into());
+        assert_eq!(
+            managed_live_token_grant(&command).unwrap_err().to_string(),
+            "live token grant launch binding changed"
+        );
+        Ok(())
+    }
 
     pub(super) fn event(kind: &str, attempt: u64, total: Option<u64>) -> WireEvent {
         serde_json::from_value(event_value(kind, attempt, total)).unwrap()

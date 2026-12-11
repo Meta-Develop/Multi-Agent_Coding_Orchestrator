@@ -16,6 +16,7 @@ permission flags. Record both
 `dsh --version` and `node --version`. Refuse the run when
 `dsh --profile headless --help` does not show `--json`, `--permission-mode`,
 `--approval-policy`, `--session-id`, `--patch`, and a trailing `-` task.
+The Worker candidate also requires `--add-dir`.
 The published package's `engines.node >= 24.9.0` is the requirement; an older
 Node >= 22.19 installation note does not override it. The
 [pinned npm manifest](https://unpkg.com/@deepseek-ai/dsh@0.2.2-alpha.3/package.json),
@@ -72,13 +73,14 @@ the remaining implementation must establish the following:
   rows, duplicate IDs, unapproved home inserts/includes/presets and changed module
   resolution. A named profile, launcher hash or known-row denylist proves no
   arbitrary profile closure.
-- **No unaccounted auxiliary producer.** The runtime repair must add the known
-  `web-search-deepseek` row to the disable list. Its [pinned implementation](https://unpkg.com/@deepseek-ai/dsh-web-search-deepseek@0.2.2-alpha.3/lib/index.js)
-  makes a separately billed Messages call through native `fetch`, bypasses
+- **No unaccounted auxiliary producer.** The launch patch already disables
+  the known `web-search-deepseek` row. Its pinned implementation makes a
+  separately billed Messages call through native `fetch`, bypasses
   `ctx.llm` and Session accounting, and maps results without usage. Even a
   process-wide `llm/stream` observer misses it. The closed profile must omit this
   producer and prevent replacement search providers from mounting; disabling this
   one row does not establish closure.
+  [Pinned search implementation](https://unpkg.com/@deepseek-ai/dsh-web-search-deepseek@0.2.2-alpha.3/lib/index.js)
 - **Provider identity and explicit counter presence.** The [pinned translator](https://unpkg.com/@deepseek-ai/dsh-llm-deepseek@0.2.2-alpha.3/lib/index.js)
   ignores the response model in `message_start`, initializes input/output usage
   to zero and skips absent fields in `updateUsage()`. The [Agent loop](https://unpkg.com/@deepseek-ai/dsh-agent-loop@0.2.2-alpha.3/lib/index.js)
@@ -111,11 +113,14 @@ until current non-secret provisioning evidence establishes otherwise.
 
 Selection requires a routing prior file containing a dated prior for the exact
 `deepseek:<model>` pair and effort, plus a frozen canonical DeepSeek executable
-binding alongside Codex. Import dated public per-effort evidence through the
-[public-benchmark prior mechanism](priors/README.md), retaining exact task class,
-reference lane, benchmark/version/metric, source URL, publication/read dates and
-requested effort. Unknown or stale evidence and synthetic fixture identities
-do not establish eligibility. This page does not invent that prior.
+binding alongside Codex. The [DeepSeek Flash public prior](priors/deepseek-public-2026-12-11.md)
+provides a dated `localized_code_change` comparison for `deepseek-flash` at
+`low`, `high`, and `max`. A Researcher is selected under `review_gate` with
+terminal authority. Its live run needs separate dated evidence for that class
+and exact model/effort, through an accepted operator class-fit or a comparable
+public prior. Any execution capability policy required by selection must be
+bound separately. Unknown or stale evidence and synthetic fixture identities
+do not establish eligibility.
 `DEEPSEEK_API_KEY` is supplied by the launch environment only. Do not copy it
 into the evidence directory, the worktree, or the command line.
 
@@ -130,7 +135,9 @@ do not infer a Mistral subscription or enable PAYG. Keep unknowns explicit.
 Host preflight below executes the already provisioned CLI but makes no provider
 call. It is separate from offline source/fixture checks. Follow the shared
 preparation contract for `$repo`, `$mars`, `$config` and fresh private `$OUT`;
-set `$prior_dsh` to the accepted repository-relative prior snapshot.
+set `$prior_dsh` to the accepted repository-relative prior snapshot for the
+role. Both roles require a Linux systemd user manager with delegated cgroup v2
+containment and an admitted machine-global runtime root.
 
 ```bash
 export MARS_DSH_BIN="/absolute/canonical/path/to/dsh"
@@ -150,7 +157,8 @@ sandbox bindings without exposing executable siblings or a real home directory.
 
 For live read-only Researcher qualification, set `$research_fixture` to a fresh explicit
 Codex plan with one `read_only_researcher` on runtime `deepseek`, exact source
-paths, explicit model/effort and no nested assignments. Use a fresh private
+paths, explicit model/effort and no nested assignments. Bind `$prior_dsh` to
+the Researcher-eligible snapshot before running. Use a fresh private
 `$OUT` for this lane. The following command omits
 `--qualify-deepseek-headless`. Keep `--permission-mode read-only`; no shell,
 write, validation execution, session resume or `--add-dir` is authorized.

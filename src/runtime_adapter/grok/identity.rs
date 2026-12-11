@@ -168,8 +168,12 @@ mod tests {
             observed
         );
         assert!(observed
-            .publication_refusal(Some(model), Some("low"))
+            .publication_refusal(Some("grok-4.6"), Some("low"))
             .is_none());
+        assert_eq!(
+            observed.publication_refusal(Some("grok-4.6"), None),
+            Some("Grok admitted effort is missing or unknown")
+        );
     }
 
     #[test]

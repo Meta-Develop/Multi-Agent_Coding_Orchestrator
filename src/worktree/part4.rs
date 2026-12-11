@@ -1808,9 +1808,7 @@ fn external_bounded_status_runtime_root(
     context: &crate::repository_state::RepositoryStateContext,
 ) -> Result<SafeRoot> {
     context.revalidate()?;
-    let namespace = context
-        .worktree_state_path()
-        .context("external bounded status requires a completed worktree-state binding")?;
+    let namespace = context.worktree_status_coordinate()?;
     let parent = SafeRoot::open_existing(crate::process_runner::trusted_linux_runtime_root()?)?;
     let mount = parent.linux_mount_id()?;
     let name = format!(
@@ -1857,7 +1855,11 @@ impl BoundedStatusRuntimeRootConfig {
         }
     }
 
-    fn candidate_paths(&self, worktree: &Path, staging_root: Option<&Path>) -> Result<Vec<PathBuf>> {
+    fn candidate_paths(
+        &self,
+        worktree: &Path,
+        staging_root: Option<&Path>,
+    ) -> Result<Vec<PathBuf>> {
         if let Some(path) = &self.explicit_root {
             return Ok(vec![require_configured_bounded_status_runtime_root(
                 path,
@@ -1968,7 +1970,11 @@ fn worktree_local_bounded_status_runtime_root(
         published_path = staging_root
             .parent()
             .context("bounded-status staging root has no parent")?
-            .join(worktree.file_name().context("staged worktree has no name")?);
+            .join(
+                worktree
+                    .file_name()
+                    .context("staged worktree has no name")?,
+            );
         published_path.as_path()
     } else {
         worktree

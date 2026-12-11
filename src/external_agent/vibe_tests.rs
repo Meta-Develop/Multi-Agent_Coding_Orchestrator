@@ -1,6 +1,38 @@
-//! Vibe integration tests. Fake executable and synthetic inputs only: no
-//! installed Vibe, no network, no real credential files are ever opened.
+//! Vibe integration tests. Synthetic inputs only. The supervised HTTP fixture
+//! uses loopback and never opens a real credential file.
 use super::*;
+
+#[cfg(target_os = "linux")]
+pub(crate) const LOOPBACK_FIXTURE_KEY: &str = "synthetic-vibe-loopback-key";
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static LOOPBACK_FIXTURE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn loopback_fixture_active() -> bool {
+    LOOPBACK_FIXTURE_ACTIVE.get()
+}
+
+/// Use the ordinary external-agent runner and ignore ambient credential state
+/// on this test thread for the duration of the one bound command.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_loopback_vibe_fixture(
+    command: &ExternalAgentCommand,
+    cancellation: &ProcessCancellation,
+) -> ExternalAgentRun {
+    assert_eq!(command.invocation, ExternalAgentInvocation::Vibe);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOOPBACK_FIXTURE_ACTIVE.set(false);
+        }
+    }
+    assert!(!LOOPBACK_FIXTURE_ACTIVE.replace(true));
+    let _reset = Reset;
+    run_external_agent_cancellable(command, cancellation)
+}
 
 #[cfg(target_os = "linux")]
 mod automatic_journal {

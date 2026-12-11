@@ -137,14 +137,15 @@ missing, malformed, or unclean identities and missing/failed version probes.
 
 Complete the [runtime session and control-state setup](#runtime-session-and-control-state)
 below, including the persistent Linux state mount, established machine-global
-config, account/catalog and trusted executable checks. Then set `$goal` and
-`$config` to the prepared **absolute Linux** goal/config paths and launch:
+config, account/catalog and trusted executable checks. Set `$goal`, `$config`,
+`$state` and `$worktrees` to the prepared absolute Linux paths:
 
 ```powershell
-$launch = @('run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--json')
-python scripts/mars-wsl-run.py @route --plan -- @launch
-python scripts/mars-wsl-run.py @route --execute -- @launch
-python scripts/mars-wsl-run.py @route --execute -- collect windows-wsl-example-1 --repo . --json
+$external = $route + @('--state-dir', $state)
+$launch = @('run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--worktree-root', $worktrees, '--json')
+python scripts/mars-wsl-run.py @external --plan -- @launch
+python scripts/mars-wsl-run.py @external --execute -- @launch
+python scripts/mars-wsl-run.py @external --execute -- collect windows-wsl-example-1 --repo . --json
 ```
 
 The helper starts no visible console and closes child stdin. `run`
@@ -154,13 +155,13 @@ Arguments after `--` retain their boundaries and use Linux paths, relative to
 the declared repository when applicable. A forwarded `--repo` must be `.` or
 that same Linux repository. Retain run/collect reports and complete the live
 acceptance checks below before declaring this Windows-to-WSL2 route qualified.
+Pass goals to the wrapper through `run --from-goal` to enter this scope.
 
 A `/mnt/<drive>` repository emits a structured **DrvFs/9p Git overhead** warning.
 Follow the Option A layout in the [storage policy](#stateless-wsl2-storage-policy--5-gib):
-canonical repos/worktrees on Windows NVMe, persistent control state on a separate
-Linux filesystem. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
-adds disposable ext4 storage for Cargo targets only; it does not move source or
-Git metadata into the distro root or scratch disk. Review the performance warning
+canonical repositories and retained payloads on Windows NVMe, with private
+Linux control and managed worktree roots. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
+adds a separate disposable ext4 VHD for Cargo targets. Review the performance warning
 alongside `mars doctor` storage/permission results before a writable run.
 
 ### macOS host status
@@ -197,9 +198,11 @@ That exception still counts toward the root budget, needs the retention policy
 below, and must pass the same Linux filesystem/UID/mode checks; it is not a
 license for repository copies, build trees, or bulk logs. Prefer separately
 mounted persistent state so its growth cannot consume the OS budget.
-Keep canonical repositories, managed worktrees, bulk
-temporary files/logs, and payload artifacts on Windows NVMe through
-`/mnt/<drive>`. Place ordinary Cargo targets there too. Monitor both root usage
+Keep canonical repositories, bulk temporary files/logs, and retained payload
+artifacts on Windows NVMe through `/mnt/<drive>`. Writable supervision uses
+private Linux child checkouts. Put those checkouts on a separate Linux mount to
+keep them outside the distro root budget. Place ordinary Cargo targets on Windows
+NVMe for the Option A measurement. Monitor both root usage
 and the host VHD's allocated size: deleting guest files does not automatically
 shrink a previously grown host VHD. `mars doctor` only reports the guest used-byte
 budget; it never compacts, discards, or repairs storage.
@@ -234,7 +237,7 @@ be mistaken for the Linux control state that tracks them.
 
 ### Supervised child worktree placement
 
-Pass `--worktree-root /srv/fast/worktrees/project` to `plan` and
+Pass `--worktree-root /srv/fast/worktrees/project` to `mars run --dry-run` and
 `run`, or set `MARS_SUPERVISE_WORKTREE_ROOT` in their environment.
 The flag takes precedence over the environment. Use an absolute path to
 an existing, dedicated directory for one repository's supervised child
@@ -247,13 +250,14 @@ For a new machine-global state domain, the optional
 `"supervisor_worktree_root": "/srv/fast/worktrees/project"` field in the
 version-1 `machine-global.json` sets the placement default. The environment
 setting takes precedence and works with an established machine-global config
-whose exact bytes are pinned to durable state. For `plan`, pass
+whose exact bytes are pinned to durable state. For `mars run --dry-run`, pass
 `--machine-global-config <file>` on its own to preflight a specific config.
 For `run`, pair it with `--machine-global-runtime-root-id <id>`.
 The same flags apply after the `mars-wsl-run.py` separator. With no explicit
 config, plan uses `MARS_MACHINE_GLOBAL_CONFIG` or the standard XDG config when
 present. The plan carries no host path. With no placement setting, new
-children go under `.mars/worktrees/<sanitized-repo-name>`. Existing managed
+children in legacy mode go under `.mars/worktrees/<sanitized-repo-name>`. Writable
+external-state runs require explicit Linux placement. Existing managed
 worktrees remain recoverable and removable through their recorded bindings.
 
 The configured directory holds child checkouts. The runtime root ID selects
@@ -272,15 +276,18 @@ selects authenticated repository/worktree control namespaces; a declared
 runtime `roots` entry selected by `--machine-global-runtime-root-id` remains
 inside `/run/user/<uid>`. Active runs, checkpoints, locks, claims, registration
 keys, migration records, finalization authority and effect WAL belong on
-persistent Linux storage. Transient IPC/sockets/staging belong under the trusted
-runtime directory. Do not substitute DrvFs, tmpfs, or disposable Cargo storage
+persistent Linux storage. Transient IPC, staging, and live worker execution
+journals belong under the trusted runtime directory. The coordinator copies
+validated evidence into the retained run payload and leaves a recovery marker
+if it cannot prove that invocation scratch was cleaned up. Do not substitute
+DrvFs, tmpfs, or disposable Cargo storage
 for either persistent state root.
 
 Both persistent directories must already exist with canonical, symlink-free
 paths, current-user ownership and mode `0700`. Keep config mode `0600` and its
 exact established bytes. Linux mount identity, `openat2`, ownership, mode and
-atomic state checks remain fail-closed. DrvFs source/worktrees still require
-`metadata,umask=077`; state relocation does not relax source admission. There
+atomic state checks remain fail-closed. A DrvFs canonical repository requires
+`metadata,umask=077`, writable mount settings, and safe UID and modes. There
 is no weaker-filesystem fallback, automatic migration, or fallback to
 `.git/maco/state` after external selection. Do not erase a binding to change roots.
 
@@ -294,6 +301,7 @@ an explicitly external domain can use this config (replace `UID` literally):
   "version": 1,
   "state_root": "/srv/mars-state/mars",
   "repository_state_root": "/srv/mars-state/repositories",
+  "supervisor_worktree_root": "/srv/mars-worktrees/example",
   "roots": [
     {
       "id": "runtime",
@@ -318,13 +326,22 @@ python scripts/mars-wsl-run.py @external --plan -- run --repo . --run-id externa
 
 The wrapper's selector occurs once **before its `--` separator**. For
 `run`, forward both machine-global flags after the separator. For
-`plan`, forward `--machine-global-config` on its own.
+`mars run --dry-run`, forward `--machine-global-config` on its own.
 The plan creates nothing and proves neither mount presence nor authority.
-Execution rechecks version parity and Linux admission. The external-state
-private Git/writable-worker projection is still incomplete: external binding
-does **not** qualify writable provider execution. Only migrated control/artifact
-operations and permitted read-only supervisor paths may be used; unsupported
-paths remain refused. Keep the config and migration records for recovery.
+Execution rechecks version parity and Linux admission. Prepare the worktree
+directory as a canonical, symlink-free, owner-UID `0700` directory on a supported
+Linux filesystem such as ext4. It must be separate from the repository,
+configuration, control state and invocation runtime. `--worktree-root` can
+select that directory for an established config without rewriting it. A private
+tmpfs worktree root is suitable only when the mount will survive until the run
+and any recovery or cleanup are complete.
+
+Writable execution stays in managed worktrees. The coordinator validates the
+private Git object closure and imports candidate objects to the canonical
+repository. Its primary checkout and refs remain outside candidate import.
+The linked-worktree metadata is used from Linux; run its lifecycle operations
+in the same WSL guest. Keep the config and migration records for recovery.
+Complete the Windows-to-WSL qualification before relying on a DrvFs deployment.
 
 Retain resolved run evidence for **at least 30 days (2,592,000 seconds) after
 resolution**. Retain active or unresolved runs/claims, effect WAL, recovery and
@@ -597,7 +614,7 @@ install -d -m 0700 "$base" \
 }
 ```
 This legacy repository-state example leaves `repository_state_root` unset.
-The external variant and its current writable-execution limits are documented
+The external variant and its isolated writable execution requirements are documented
 above; adding that field to an established domain is not an implicit migration.
 For a new shared state domain, write this object once to `$base/machine-global.json`.
 Keep an exact persistent copy with the established Linux control state so it
@@ -940,7 +957,7 @@ The run must still admit the selected model and effort from CAM-bound metadata.
 
 Set: `repo=/path/to/target-repo`, `base=$XDG_RUNTIME_DIR/mars-e2e`, `run_id=example-1`, `mars=/path/to/target/release/mars`.
 
-A writable fixture repository has to satisfy these conditions before `plan` or `run`. `plan` with `--repo` refuses a writable plan when any condition fails, one message per condition, and does not start a runtime. Launch checks them again because the repository can change before a child starts. Read-only plans skip the repository-local identity check. These checks do not select an account or a catalog.
+A writable fixture repository has to satisfy these conditions before `mars run --dry-run` or `mars run`. The dry run with `--repo` refuses a writable plan when any condition fails, one message per condition, and does not start a runtime. Launch checks them again because the repository can change before a child starts. Read-only plans skip the repository-local identity check. These checks do not select an account or a catalog.
 
 - Repository-local `user.name` and `user.email`. Global Git identity is not projected.
 - Clone with `git clone --no-hardlinks` and without `--reference`, so Git object storage, refs, and `packed-refs` have no hard-link aliases. Reinstall a hard-linked active `commit-msg` hook.
@@ -952,7 +969,7 @@ Copy the complete example plan for the exact README append task:
 
 ```bash
 install -m 0600 examples/supervise/mixed-codex-grok-plan.json "$base/plan.json"
-"$mars" plan "$base/plan.json" --repo "$repo" --json
+"$mars" run --dry-run "$base/plan.json" --repo "$repo" --json
 ```
 
 [examples/supervise/mixed-codex-grok-plan.json](../examples/supervise/mixed-codex-grok-plan.json) assigns one direct, non-delegating
@@ -965,7 +982,7 @@ runtime evidence. Omitting it leaves task risk unknown; selection refuses with
 `task.risk must be known before candidate evaluation` even when preclaim passed.
 The non-spawning JSON plan check validates the document and replay. Loading,
 sniffing, or reopening a recorded queue does not apply repository conditions.
-`plan --repo` refuses a writable plan when those conditions fail. It
+`mars run --dry-run --repo` refuses a writable plan when those conditions fail. It
 does not check live account/catalog eligibility or run the selector. Notes are opaque to
 that check, so parser success alone does not prove that an older executable
 understands the verification contract. The wrapper also probes goal lowering.
@@ -989,7 +1006,7 @@ import sys
 
 pathlib.Path(sys.argv[2]).write_text(json.loads(pathlib.Path(sys.argv[1]).read_text())["task"])
 PYGOAL
-"$mars" plan --from-goal "$base/goal.md" --repo "$repo" --json > "$base/generated-plan.json"
+"$mars" run --dry-run --from-goal "$base/goal.md" --repo "$repo" --json > "$base/generated-plan.json"
 python3 - "$base/generated-plan.json" "$base/plan.json" <<'PYPLAN'
 import json
 import pathlib
@@ -1008,7 +1025,7 @@ plan["role_models"] = {"worker": {
 }}
 pathlib.Path(sys.argv[2]).write_text(json.dumps(plan, indent=2) + "\n")
 PYPLAN
-"$mars" plan "$base/plan.json" --repo "$repo" --json
+"$mars" run --dry-run "$base/plan.json" --repo "$repo" --json
 ```
 
 Generated assignment ids can differ from the shipped plan. Do not substitute a
@@ -1058,8 +1075,8 @@ replace live catalog or authority gates. `models` arrays may be empty to retain
 the bundled rows; the optional file is unnecessary for that case. See the
 full [`ModelPrior` fields](../src/selection/types.rs#L317) for prior rows.
 
-Evidence from this checkout (`"$mars" run --help` and
-`"$mars" plan --help`, abbreviated):
+Use `"$mars" run --help` for execution options and
+`"$mars" run --dry-run --help` for validation options.
 
 ```text
 Usage: mars run [OPTIONS] [SUPERVISOR_PLAN]
@@ -1070,7 +1087,7 @@ Options:
   --only-runtime <ONLY_RUNTIME>     Restrict selection and dispatch; requires matching --runtime and absolute --runtime-bin
   --prior-data <REPO_RELATIVE_FILE>  Repository-relative strict versioned operator prior/capability snapshot
 
-Usage: mars plan [OPTIONS] [TASK_FILE]
+Dry-run form: mars run --dry-run [OPTIONS] [TASK_FILE]
   [TASK_FILE]  Plain-text task/spec file or JSON supervisor plan file
 ```
 
@@ -1088,7 +1105,7 @@ The explicit worker category check is in
 Validate locally without starting a runtime:
 
 ```bash
-"$mars" plan "$base/plan.json" --repo "$repo" --json
+"$mars" run --dry-run "$base/plan.json" --repo "$repo" --json
 ```
 
 Check the existing machine-global state before launching either runtime:
@@ -1150,7 +1167,7 @@ check to `$OUT/machine-global-status.json` and `$OUT/machine-global-status.stder
 then copies the plan into a fresh directory under `$base`. It records the
 executable identity in `$OUT/mars-version.txt` and `$OUT/mars-sha256.txt`, validates the plan into
 `$OUT/checked-plan.json`, and lowers its exact task via non-spawning
-`plan --from-goal` into `$OUT/generated-plan.json`. The generated plan
+`mars run --dry-run --from-goal` into `$OUT/generated-plan.json`. The generated plan
 and normalized checked plan must retain the same direct-worker verification
 contract, task, scope, resolved policy SHA-256 and source, assessment policy
 SHA-256 and provenance, and every routing feature value (including risk,

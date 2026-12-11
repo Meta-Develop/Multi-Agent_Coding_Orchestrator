@@ -2,7 +2,10 @@
 use super::{EvaluationError, ExperimentManifest};
 use crate::{
     artifacts::state_auth::sha256_hex,
-    supervise::{self, AgentRole, SupervisorRuntime, UnavailableModelFallback},
+    runtime_adapter::{effort_matches_request, IdentityBasis},
+    supervise::{
+        self, AgentRole, RoleUsageObservation, SupervisorRuntime, UnavailableModelFallback,
+    },
 };
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -38,40 +41,104 @@ pub struct ObservedRoleIdentity {
     pub observed_model: Option<String>,
     pub observed_effort: Option<String>,
     #[serde(default)]
-    pub model_basis: Option<crate::runtime_adapter::IdentityBasis>,
+    pub model_basis: Option<IdentityBasis>,
     #[serde(default)]
-    pub effort_basis: Option<crate::runtime_adapter::IdentityBasis>,
+    pub effort_basis: Option<IdentityBasis>,
     pub unavailable_reason: Option<String>,
 }
 
 impl ObservedRoleIdentity {
-    pub(super) fn complete(&self) -> bool {
-        use crate::runtime_adapter::IdentityBasis;
-        let model = match self.model_basis {
-            Some(IdentityBasis::ProviderReported) => self.observed_model.is_some(),
-            Some(IdentityBasis::Requested) => {
-                self.requested_model.is_some()
-                    && matches!(
-                        self.requested_runtime,
-                        SupervisorRuntime::Codex | SupervisorRuntime::Cursor
-                    )
+    fn applied_selection(&self) -> Option<(SupervisorRuntime, &str, Option<&str>)> {
+        let model = match (self.model_basis, self.observed_model.as_deref()) {
+            (Some(IdentityBasis::ProviderReported), Some(model)) if !model.trim().is_empty() => {
+                model
             }
-            None => false,
-        };
-        let effort = match self.effort_basis {
-            Some(IdentityBasis::ProviderReported) => self.observed_effort.is_some(),
-            Some(IdentityBasis::Requested) => self.requested_effort.is_some(),
-            // Gemini's managed bootstrap is model-only; no explicit effort is applied.
-            None => {
-                self.requested_runtime == SupervisorRuntime::GeminiCli
-                    && self.requested_effort.is_none()
+            (Some(IdentityBasis::Requested), None)
+                if matches!(
+                    self.requested_runtime,
+                    SupervisorRuntime::Codex | SupervisorRuntime::Cursor
+                ) =>
+            {
+                self.requested_model
+                    .as_deref()
+                    .filter(|model| !model.trim().is_empty())?
             }
+            _ => return None,
         };
-        model && effort
+        let effort = match (self.effort_basis, self.observed_effort.as_deref()) {
+            (Some(IdentityBasis::ProviderReported), Some(effort)) if !effort.trim().is_empty() => {
+                Some(effort)
+            }
+            (Some(IdentityBasis::Requested), None)
+                if effort_matches_request(self.requested_effort.as_deref(), None) =>
+            {
+                self.requested_effort.as_deref()
+            }
+            // Gemini's managed bootstrap is model-only.
+            (None, None)
+                if self.requested_runtime == SupervisorRuntime::GeminiCli
+                    && self.requested_effort.is_none() =>
+            {
+                None
+            }
+            _ => return None,
+        };
+        Some((self.requested_runtime, model, effort))
+    }
+
+    fn complete(&self) -> bool {
+        self.applied_selection().is_some()
     }
 }
 
+pub(super) type AppliedRoleSelections<'a> =
+    BTreeMap<AgentRole, (SupervisorRuntime, &'a str, Option<&'a str>)>;
+
 impl ObservedProfileBinding {
+    pub(super) fn worker_uses_secondary_runtime(&self) -> bool {
+        self.roles
+            .get(&AgentRole::Worker)
+            .zip(self.roles.get(&AgentRole::Auditor))
+            .is_some_and(|(worker, auditor)| worker.requested_runtime != auditor.requested_runtime)
+    }
+
+    /// A direct Worker and its independent review must both dispatch. Other
+    /// declared roles participate only when the parent observed or charged work.
+    pub(super) fn applied_role_selections(
+        &self,
+        measurements: &super::ObservedRunMeasurements,
+    ) -> Result<AppliedRoleSelections<'_>> {
+        let mut required =
+            std::collections::BTreeSet::from([AgentRole::Worker, AgentRole::Auditor]);
+        for (role, usage) in &measurements.role_usage {
+            if usage.observation == RoleUsageObservation::ProcessObserved && usage.usage.is_some() {
+                required.insert(*role);
+            }
+        }
+        if let Some(pricing) = &measurements.pricing {
+            required.extend(pricing.charges.iter().map(|charge| charge.role));
+        }
+        required.extend(self.roles.iter().filter_map(|(role, identity)| {
+            (identity.model_basis.is_some() || identity.effort_basis.is_some()).then_some(*role)
+        }));
+        required
+            .into_iter()
+            .map(|role| {
+                let selection = self
+                    .roles
+                    .get(&role)
+                    .and_then(ObservedRoleIdentity::applied_selection)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "incomplete launch-bound role identity for {}",
+                            role.as_str()
+                        )
+                    })?;
+                Ok((role, selection))
+            })
+            .collect()
+    }
+
     pub(super) fn observe(&mut self, reader: &crate::artifacts::ArtifactRunReader) {
         for (role, identity) in &mut self.roles {
             match supervise::observed_role_identity(
@@ -129,11 +196,7 @@ pub(super) fn validate_observed_bindings(
     manifest: &ExperimentManifest,
     runs: &[super::ObservedExperimentRun],
 ) -> Result<()> {
-    if !manifest
-        .profiles
-        .iter()
-        .any(|profile| profile.worker_runtime.is_some())
-    {
+    if !requires_runtime_bound_evidence(manifest, runs) {
         return Ok(());
     }
     manifest.validate_for_observation()?;
@@ -168,7 +231,9 @@ pub(super) fn validate_observed_bindings(
             if identity.requested_model != selection.model
                 || identity.requested_effort != selection.reasoning_effort
                 || (*role == AgentRole::Worker
-                    && Some(identity.requested_runtime) != profile.worker_runtime)
+                    && profile
+                        .worker_runtime
+                        .is_some_and(|runtime| identity.requested_runtime != runtime))
             {
                 bail!("requested role identity differs from manifest");
             }
@@ -204,6 +269,25 @@ pub(super) fn validate_observed_bindings(
         }
     }
     Ok(())
+}
+
+pub(super) fn requires_runtime_bound_evidence(
+    manifest: &ExperimentManifest,
+    runs: &[super::ObservedExperimentRun],
+) -> bool {
+    manifest
+        .profiles
+        .iter()
+        .any(|profile| profile.worker_runtime.is_some())
+        || runs.iter().any(|run| {
+            run.measurements
+                .as_ref()
+                .is_some_and(super::ObservedRunMeasurements::captured_runtime_bound_comparison)
+                || run
+                    .profile_binding
+                    .as_ref()
+                    .is_some_and(ObservedProfileBinding::worker_uses_secondary_runtime)
+        })
 }
 
 pub(super) fn validate_profile_runtime_bindings(

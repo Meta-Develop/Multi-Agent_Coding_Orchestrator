@@ -265,7 +265,7 @@ impl PreclaimRunEvidence {
             };
         }
         Self {
-            repo_map: crate::repo_map::scan_repository(repo).ok(),
+            repo_map: crate::repo_map::scan_repository_for_supervision(repo).ok(),
             semantic_map: crate::repo_semantic::scan_repository(repo).ok(),
             runtime: Some(runtime),
             execution_runtime,

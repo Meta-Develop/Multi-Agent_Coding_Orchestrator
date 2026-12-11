@@ -6,8 +6,13 @@ import { describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 import Workbench from '@/pages/Workbench'
 import Dashboard from '@/pages/Dashboard'
+import type { WorkbenchConnection } from '@/types/workbench'
 
-const desktop = { running: true, reachable: true, window: 'available' }
+const desktop: WorkbenchConnection['desktop'] = {
+  running: true,
+  reachable: true,
+  window: 'available',
+}
 const runtime = { id: 'windows-user-install', label: 'Installed Orca' }
 const project = {
   handle: 'project-opaque',
@@ -436,6 +441,60 @@ describe('Workbench', () => {
     expect(
       await screen.findByText(/No supported local Git projects registered/),
     ).toBeVisible()
+  })
+
+  it('requires an explicit reconnect after an interrupted first launch', async () => {
+    const user = userEvent.setup()
+    let finishConnection!: (connection: WorkbenchConnection) => void
+    stub({
+      workbench_connect: () =>
+        new Promise<WorkbenchConnection>((resolve) => {
+          finishConnection = resolve
+        }),
+    })
+    const firstLaunch = render(<Workbench />)
+    const launch = screen.getByRole('button', {
+      name: 'Launch Orca and connect',
+    })
+    await waitFor(() => expect(launch).toBeEnabled())
+    await user.click(launch)
+    expect(
+      screen.getByText('Launching installed Orca and verifying its window…'),
+    ).toBeVisible()
+    expect(invoke).toHaveBeenNthCalledWith(2, 'workbench_connect', {
+      runtimeId: runtime.id,
+      action: 'openOrca',
+    })
+    firstLaunch.unmount()
+
+    stub()
+    render(<Workbench />)
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Connect' })).toBeEnabled(),
+    )
+    await act(async () => {
+      finishConnection({ version: '1.4.282', projects: [project], desktop })
+    })
+    expect(screen.queryByLabelText('Project')).not.toBeInTheDocument()
+    expect(invoke).toHaveBeenCalledTimes(3)
+
+    await selectTree()
+    expect(screen.getByLabelText('Project')).toHaveValue(project.handle)
+    expect(screen.getByLabelText('Worktree session')).toHaveValue(tree.handle)
+    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+      'workbench_runtimes',
+      'workbench_connect',
+      'workbench_runtimes',
+      'workbench_connect',
+      'workbench_worktrees',
+      'workbench_daily',
+    ])
+    expect(invoke).toHaveBeenNthCalledWith(4, 'workbench_connect', {
+      runtimeId: runtime.id,
+    })
+    expect(invoke).toHaveBeenNthCalledWith(5, 'workbench_worktrees', {
+      projectHandle: project.handle,
+    })
   })
 
   it('reports a background terminal without claiming it was shown and never retries creation', async () => {

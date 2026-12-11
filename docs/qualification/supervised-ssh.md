@@ -3,10 +3,10 @@
 Status: **not qualified**. The shipped Linux lifecycle client/helper and operator
 trust loader support a bounded **candidate-only** CLI route, explicit peer
 placement, private Git bundle transfer, isolated coordinator candidate import and
-terminal cleanup. Native provider admission, network/account capabilities,
-trusted native usage recapture and scheduler recovery/accounting remain
-unavailable. It cannot publish or accept an assignment. A live two-host qualification remains an owner
-gate; the deterministic tests contact no SSH host and make no provider calls.
+terminal cleanup. Native provider admission, trusted usage recapture, and
+acceptance through the supervisor's validation and independent review gates
+remain open. Physical two-host qualification is pending. Deterministic transport
+tests use the local helper and make no provider calls.
 
 The atomic command SSH client uses a different protocol and is not a source of
 supervised lifecycle receipts. Only its fixed OpenSSH option construction is reused.
@@ -90,15 +90,24 @@ launch preserves its original custody and does not require another probe.
 
 ## Repository transfer and candidate import
 
-The existing `mars run --ssh-trust` route now sends a self-contained v2 Git
-bundle with one deterministic, parentless assignment snapshot commit. It captures
-current tracked regular-file bytes and executable modes, including coordinator
-edits and tracked deletions. It exports no Git history, local configuration, hooks,
-object alternates, credentials or untracked state. Symlinks, gitlinks, reserved
-metadata/credential paths and ambiguous cross-platform paths refuse before launch.
-The bounds are 1 MiB per source file, 1,024 index entries, 16 MiB total source and
-8 MiB bundle; explicit SSH transport limits can tighten these further. A larger
-bundle therefore requires a matching reviewed `max_file_bytes` transport limit.
+For fresh assignments, `run --ssh-trust` pins the current commit and
+sends a self-contained v2 Git bundle with one deterministic, parentless snapshot
+of its tree. It preserves committed file bytes and executable modes. It omits Git
+history, local configuration, hooks, object alternates, credentials, and dirty
+index and worktree changes. Symlinks, gitlinks, reserved metadata and credential
+paths, and ambiguous cross-platform paths refuse before launch.
+Fresh snapshots allow 2 MiB per file, 2,048 regular files and 48 MiB of decoded
+source, with an 8 MiB packed bundle cap and a 64 MiB protocol frame cap. Reviewed
+SSH transport limits can tighten those bounds. Before indexing, the helper
+streams every packed object through fixed-size buffers. It caps each decoded
+stream and each delta result at 4 MiB and charges streams and delta results
+against a 96 MiB aggregate limit. Validation and index progress share a 10-second
+deadline. The selected tree still has its own file, count and byte limits.
+Recovery of submitted work uses predecessor staging only when it reproduces the
+authenticated checkpoint request.
+An updated helper can discard a confirmed predecessor stage using the
+authenticated journal's session, workspace, and launch key even when the old
+input bytes are unavailable. A launch intent prevents this discard.
 
 The helper atomically reserves a fresh mode-0700 assignment directory keyed by
 the immutable stage identity. It initializes an independent ODB, fetches only the
@@ -107,7 +116,10 @@ checkout hooks or filters. No clone hard links, shared worktrees, ambient remote
 or network fetch are used. The candidate process can inspect the isolated Git
 metadata read-only; only its workspace/output roots are writable.
 
-Collection returns a bounded binary-capable patch and declared candidate outputs.
+The supervisor stages declared report schemas as read-only inputs and maps
+journal output paths into the assignment directory. Collection returns a bounded
+binary-capable patch and declared candidate outputs. The result, event stream,
+and any collected worker journals remain untrusted candidate artifacts.
 The coordinator uses its **held immutable staging manifest**, rather than rereading
 mutable source or accepting a peer-reported base, to rebuild that patch. It checks
 both sides of every diff against declared collection paths, applies the complete
@@ -141,6 +153,10 @@ for accepted output.
 The authenticated collection journal persists before import. Candidate-only
 `candidate_held` and `candidate_rejected` barriers remain distinct from
 `candidate_recaptured`; they grant cleanup only and cannot create native evidence.
+If writing the journal is interrupted, recovery compares the next collection
+reply with the authenticated prefix already held by the coordinator. A changed
+reply retains custody for reconciliation. Current readers support older byte-array
+chunks. Older binaries cannot read newly written text chunks.
 Terminal cleanup runs after durable import or a recorded import refusal. It uses
 inode-bound, no-follow deletion of this assignment's files and keeps bounded
 identity/cleanup tombstones for exact-key recovery. Partial staging failures clean
@@ -151,11 +167,19 @@ replies remain uncertain and are reconciled with the identical attempt. Unknown
 launch/native cancellation custody always retains the workspace. A collection
 failure also retains remote files until a bounded collection can be persisted;
 it is never treated as successful cleanup.
+For a terminal scope violation, the updated helper can return an identity-bound
+rejection with no artifact payload. The coordinator persists the rejection before
+requesting cleanup and refuses candidate import.
 
 A failed attempt with confirmed terminal removal remains a launched attempt.
-The supervisor releases its local scratch and reconciles the run budget with
-missing provider usage. A claimed shared account allowance stays held for the
-trusted account observer to reconcile.
+The supervisor releases its local scratch and records missing native provider
+usage in the run budget. For explicitly placed model-bearing work, the
+coordinator requires a shared-account route for the selected runtime before
+claiming admission. On completion, failure or cancellation, it requests
+settlement using the original reservation. The authority settles only final
+usage supplied by its trusted observer. Identical requests replay the same
+receipt. If final usage is unavailable, the reservation stays charged against
+the shared account. The peer journal never supplies a settlement amount.
 
 ## Operator trust
 
@@ -332,6 +356,15 @@ safe prelaunch discard and admission expiry across launch reconciliation.
 
 ## Live operator gate (not yet qualified)
 
+On 2026-12-11, a noninteractive SSH probe from the Windows coordinator reached
+the second host's SSH service and received a tailnet policy denial for the
+configured account. A WSL2 probe with strict host-key checking also received
+a policy denial. The documented ephemeral guest route uses an inbound-deny
+network policy and does not expose a guest SSH target. No guest was provisioned
+and no second-host assignment was executed. These observations establish an
+access blocker only. Injected transport and local-helper tests are separate
+from physical two-host qualification.
+
 Use only an already trusted second host and a disposable repository. No live
 commands are part of deterministic testing. `MARS_BIN`, `SSH_PLAN`, `SSH_TRUST`,
 `COORD_REPO`, `EVIDENCE`, `RUN_ID`, and machine-global binding values below are
@@ -342,7 +375,7 @@ live acceptance gate; these commands exercise the available dispatch boundary:
 
 ```sh
 require_qualification_commands "$MARS_BIN" || exit 1
-"$MARS_BIN" plan "$SSH_PLAN" --repo "$COORD_REPO" --json > "$EVIDENCE/plan.json"
+"$MARS_BIN" run --dry-run "$SSH_PLAN" --repo "$COORD_REPO" --json > "$EVIDENCE/plan.json"
 systemd-run --user --scope --quiet -p Delegate=yes "$MARS_BIN" run "$SSH_PLAN" --repo "$COORD_REPO" --run-id "$RUN_ID" \
   --ssh-trust "$SSH_TRUST" --runtime codex --codex-bin codex \
   --machine-global-config "$MACHINE_GLOBAL_CONFIG" \

@@ -2196,6 +2196,9 @@ impl PublicationGitContext {
         remote_url: &str,
         operation: PublicationGitOperation,
     ) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        crate::process_runner::require_macos_containment(operation.label(), "git")?;
+
         Self::create_with_token_source(worktree_path, remote_url, operation, |key| {
             env::var(key).ok()
         })

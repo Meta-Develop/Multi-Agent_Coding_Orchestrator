@@ -228,7 +228,7 @@ pub fn persist_launch_preflight(
             "repo_map",
             PREFLIGHT_REPO_MAP_RELATIVE,
             PREFLIGHT_REPO_MAP_MARKER,
-            capture_repo_map(&repo),
+            capture_repo_map(&repo, spec.family),
         )?,
         write_json_capture(
             writer,
@@ -533,8 +533,13 @@ fn short_status(status: Status) -> String {
     }
 }
 
-fn capture_repo_map(repo: &Path) -> Result<Value> {
-    let map = repo_map::scan_repository(repo).context("failed to capture repository map")?;
+fn capture_repo_map(repo: &Path, family: RunArtifactFamily) -> Result<Value> {
+    let map = if family == RunArtifactFamily::Supervise {
+        repo_map::scan_repository_for_supervision(repo)
+    } else {
+        repo_map::scan_repository(repo)
+    }
+    .context("failed to capture repository map")?;
     serde_json::to_value(map).context("failed to serialize repository map")
 }
 
