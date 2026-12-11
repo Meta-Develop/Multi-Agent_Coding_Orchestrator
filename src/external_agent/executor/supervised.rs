@@ -350,50 +350,55 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
                 target: self.owner.executor.target().clone(),
                 stage: self.request.clone(),
             });
-        self.validate_stage_discard(call).map(Effect::Confirmed)
+        validate_stage_discard(self.request.key(), self.request.identity(), call)
+            .map(Effect::Confirmed)
     }
+}
 
-    pub(crate) fn discard_confirmed_stage(&self) -> ExecutorResult<DiscardStageReceipt> {
-        let State::Staged(staged) = &self.state else {
-            return Err(invalid("identity-bound discard requires a confirmed stage"));
-        };
-        revalidate_trust(
-            &self.owner.trust,
-            trust_deadline(self.owner.trust.limits().execution_timeout_millis),
-        )?;
-        self.validate_stage_discard(self.owner.executor.transport().discard_confirmed_stage(
-            ConfirmedStageDiscardRequest {
-                target: self.owner.executor.target().clone(),
-                stage_key: self.request.key().clone(),
-                staged: SubmittedLaunchIdentity::for_launch(staged),
-            },
-        ))
-    }
-
-    fn validate_stage_discard(
+impl<T: SshTransport> SupervisedSshExecutor<T> {
+    pub(crate) fn discard_confirmed_stage(
         &self,
-        call: TransportCall<DiscardStageReceipt>,
+        checkpoint: &SupervisedCheckpoint,
     ) -> ExecutorResult<DiscardStageReceipt> {
-        match call {
-            TransportCall::Response(receipt) => {
-                if receipt.protocol_version != EXECUTOR_PROTOCOL_VERSION
-                    || receipt.stage_key != *self.request.key()
-                    || receipt.identity != *self.request.identity()
-                    || !receipt.workspace_removed
-                {
-                    return Err(invalid(
-                        "stage cleanup receipt differs from cancelled request",
-                    ));
-                }
-                Ok(receipt)
-            }
-            TransportCall::NotStarted(error) => Err(error.into()),
-            TransportCall::LostResponse { .. } => Err(invalid(
-                "cancelled stage cleanup uncertain; reconcile identical attempt",
-            )),
-        }
+        let request = checkpoint.confirmed_stage_discard(self.executor.target())?;
+        revalidate_trust(
+            &self.trust,
+            trust_deadline(self.trust.limits().execution_timeout_millis),
+        )?;
+        let call = self
+            .executor
+            .transport()
+            .discard_confirmed_stage(request.clone());
+        validate_stage_discard(&request.stage_key, &request.assignment, call)
     }
+}
 
+fn validate_stage_discard(
+    key: &IdempotencyKey,
+    identity: &AssignmentIdentity,
+    call: TransportCall<DiscardStageReceipt>,
+) -> ExecutorResult<DiscardStageReceipt> {
+    match call {
+        TransportCall::Response(receipt) => {
+            if receipt.protocol_version != EXECUTOR_PROTOCOL_VERSION
+                || &receipt.stage_key != key
+                || &receipt.identity != identity
+                || !receipt.workspace_removed
+            {
+                return Err(invalid(
+                    "stage cleanup receipt differs from cancelled request",
+                ));
+            }
+            Ok(receipt)
+        }
+        TransportCall::NotStarted(error) => Err(error.into()),
+        TransportCall::LostResponse { .. } => Err(invalid(
+            "cancelled stage cleanup uncertain; reconcile identical attempt",
+        )),
+    }
+}
+
+impl<'a, T: SshTransport> SupervisedSshAttempt<'a, T> {
     pub fn binding(&self) -> &SupervisedAttemptId {
         &self.binding
     }

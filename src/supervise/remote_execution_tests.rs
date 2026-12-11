@@ -283,7 +283,7 @@ impl SshTransport for FakeTransport {
         TransportCall::Response(DiscardStageReceipt {
             protocol_version: EXECUTOR_PROTOCOL_VERSION,
             stage_key: request.stage_key,
-            identity: request.staged.assignment().clone(),
+            identity: request.assignment,
             workspace_removed: true,
         })
     }
@@ -1043,17 +1043,7 @@ fn confirmed_predecessor_discards_after_crash_before_launch_intent() -> Result<(
     let (_, replay) = replay_journal(&fixture.journal())?;
     assert!(replay.checkpoint.unwrap().has_confirmed_unlaunched_stage());
 
-    let source = fixture.command.cwd.join("src/lib.rs");
-    fs::write(&source, b"drift\n")?;
-    assert!(format!("{:#}", dispatch(&current)).contains("exact attempt"));
-    assert!(fixture
-        .transport
-        .0
-        .lock()
-        .unwrap()
-        .confirmed_discards
-        .is_empty());
-    fs::write(&source, b"old\n")?;
+    fs::remove_file(fixture.command.cwd.join("src/lib.rs"))?;
 
     fixture.transport.0.lock().unwrap().lost_discard = true;
     assert!(format!("{:#}", dispatch(&current)).contains("cleanup uncertain"));
@@ -1079,17 +1069,23 @@ fn confirmed_predecessor_discards_after_crash_before_launch_intent() -> Result<(
 #[cfg(target_os = "linux")]
 #[test]
 fn cancelled_predecessor_recovers_lost_discard_by_confirmed_stage_identity() -> Result<()> {
-    assert_cancelled_predecessor_discard_recovery(false)
+    assert_cancelled_predecessor_discard_recovery(None)
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn cancelled_predecessor_recovers_after_crash_before_discard_intent() -> Result<()> {
-    assert_cancelled_predecessor_discard_recovery(true)
+    assert_cancelled_predecessor_discard_recovery(Some("stage_discard_intent"))
 }
 
 #[cfg(target_os = "linux")]
-fn assert_cancelled_predecessor_discard_recovery(crash_before_intent: bool) -> Result<()> {
+#[test]
+fn cancelled_predecessor_recovers_after_crash_before_cancellation_receipt() -> Result<()> {
+    assert_cancelled_predecessor_discard_recovery(Some("cancelled_receipt"))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_cancelled_predecessor_discard_recovery(crash_at: Option<&str>) -> Result<()> {
     let (fixture, current, predecessor) = predecessor_candidate_fixture()?;
     // The predecessor staged the worktree, while the updated route pins HEAD.
     fs::write(
@@ -1097,7 +1093,9 @@ fn assert_cancelled_predecessor_discard_recovery(crash_before_intent: bool) -> R
         b"predecessor worktree edit\n",
     )?;
     let scopes = [PathBuf::from("src")];
-    let dispatch = |host: &SupervisedSshHost, admit: &dyn Fn() -> Result<()>| {
+    let dispatch = |host: &SupervisedSshHost,
+                    cancellation: &ProcessCancellation,
+                    admit: &dyn Fn() -> Result<()>| {
         let custody = std::cell::Cell::new(LaunchCustody::Submitted);
         let error = host
             .dispatch
@@ -1106,9 +1104,9 @@ fn assert_cancelled_predecessor_discard_recovery(crash_before_intent: bool) -> R
                 fixture.identity(),
                 &scopes,
                 &fixture.command,
-                &ProcessCancellation::new(),
+                cancellation,
                 admit,
-                &|| panic!("a cancelled stage must not reach launch admission"),
+                &|_| panic!("a cancelled stage must not reach launch admission"),
                 &custody,
             )
             .unwrap_err();
@@ -1118,31 +1116,44 @@ fn assert_cancelled_predecessor_discard_recovery(crash_before_intent: bool) -> R
 
     let session = SessionId::new("predecessor-session")?;
     let workspace = WorkspaceId::new("predecessor-workspace")?;
+    let cancellation = ProcessCancellation::new();
+    let before_receipt = crash_at == Some("cancelled_receipt");
     {
         let mut observed = fixture.transport.0.lock().unwrap();
-        observed.lost_discard = !crash_before_intent;
+        observed.lost_discard = crash_at.is_none();
+        observed.cancel_on_stage = before_receipt.then(|| cancellation.clone());
         observed.stage_identity = Some((session.clone(), workspace.clone()));
     }
-    if crash_before_intent {
-        FAIL_PHASE.with(|slot| slot.replace(Some("stage_discard_intent".into())));
+    if let Some(phase) = crash_at {
+        FAIL_PHASE.with(|slot| slot.replace(Some(phase.into())));
     }
-    let error = dispatch(&predecessor, &|| {
+    let error = dispatch(&predecessor, &cancellation, &|| {
         if !fixture.transport.0.lock().unwrap().stages.is_empty() {
             bail!("peer capacity refused after staging");
         }
         Ok(())
     });
-    assert!(format!("{error:#}").contains("cleanup requires identical-attempt reconciliation"));
+    let expected = if before_receipt {
+        "publication failure: receipt"
+    } else {
+        "cleanup requires identical-attempt reconciliation"
+    };
+    assert!(format!("{error:#}").contains(expected));
     {
         let journal = fixture.journal();
-        if crash_before_intent {
-            assert!(format!("{error:#}").contains("publication failure: before_effect"));
+        if crash_at.is_some() {
             let last = journal.records().last().context("cancellation receipt")?;
-            assert_eq!(last.phase, "receipt");
-            assert_eq!(
-                last.payload["receipt"],
-                "prelaunch refusal: peer capacity refused after staging"
-            );
+            if before_receipt {
+                assert_eq!(last.phase, "before_effect");
+                assert_eq!(last.payload["receipt"], "intent");
+            } else {
+                assert!(format!("{error:#}").contains("publication failure: before_effect"));
+                assert_eq!(last.phase, "receipt");
+                assert_eq!(
+                    last.payload["receipt"],
+                    "prelaunch refusal: peer capacity refused after staging"
+                );
+            }
             assert!(journal
                 .records()
                 .iter()
@@ -1154,8 +1165,11 @@ fn assert_cancelled_predecessor_discard_recovery(crash_before_intent: bool) -> R
         assert!(replay.cancelled && replay.discard_required && !replay.stage_discarded);
     }
 
+    fs::remove_file(fixture.command.cwd.join("src/lib.rs"))?;
     for _ in 0..2 {
-        let error = dispatch(&current, &|| panic!("discard must not readmit the attempt"));
+        let error = dispatch(&current, &ProcessCancellation::new(), &|| {
+            panic!("discard must not readmit the attempt")
+        });
         assert!(format!("{error:#}").contains("predecessor stage discarded"));
     }
     let (_, replay) = replay_journal(&fixture.journal())?;
@@ -1163,7 +1177,7 @@ fn assert_cancelled_predecessor_discard_recovery(crash_before_intent: bool) -> R
     assert!(replay.stage_discarded);
     let observed = fixture.transport.0.lock().unwrap();
     assert_eq!(observed.stages.len(), 1);
-    if crash_before_intent {
+    if crash_at.is_some() {
         assert!(observed.discards.is_empty());
     } else {
         assert_eq!(observed.discards, observed.stages);
@@ -1172,12 +1186,9 @@ fn assert_cancelled_predecessor_discard_recovery(crash_before_intent: bool) -> R
         panic!("expected one identity-only discard");
     };
     assert_eq!(discard.stage_key, *observed.stages[0].stage.key());
-    assert_eq!(
-        discard.staged.assignment(),
-        observed.stages[0].stage.identity()
-    );
-    assert_eq!(discard.staged.session_id(), &session);
-    assert_eq!(discard.staged.workspace_id(), &workspace);
+    assert_eq!(&discard.assignment, observed.stages[0].stage.identity());
+    assert_eq!(discard.session_id, session);
+    assert_eq!(discard.workspace_id, workspace);
     assert!(observed.launches.is_empty() && observed.statuses.is_empty());
     Ok(())
 }
@@ -1199,7 +1210,7 @@ fn fresh_candidate_sync_rollback_preserves_collection_until_retry() -> Result<()
             &fixture.command,
             &ProcessCancellation::new(),
             admission,
-            &|| Ok(()),
+            &|_| Ok(()),
             custody,
         )
     };
@@ -1294,7 +1305,7 @@ fn candidate_staging_cleanup_sync_failure_preserves_submitted_custody() -> Resul
             &fixture.command,
             &ProcessCancellation::new(),
             admission,
-            &|| Ok(()),
+            &|_| Ok(()),
             &custody,
         )
     };
@@ -1387,7 +1398,7 @@ fn current_candidate_resume_refuses_new_environment_requirements() -> Result<()>
             command,
             &cancellation,
             admission,
-            &|| Ok(()),
+            &|_| Ok(()),
             &custody,
         )
     };
@@ -1510,6 +1521,7 @@ fn read_only_candidate_recovers_only_an_authenticated_legacy_intent() -> Result<
             &command,
             &cancellation,
             &|| bail!("fresh read-only refusal reached the capacity probe"),
+            &|_| panic!("fresh read-only refusal reached final admission"),
             &std::cell::Cell::new(LaunchCustody::NotStarted),
         )
         .unwrap_err();
@@ -1843,6 +1855,7 @@ fn canonical_prepare_mismatch_never_enters_legacy_recovery_or_cancels() -> Resul
                 FAIL_PHASE.with(|slot| slot.replace(Some("before_effect".into())));
                 Ok(())
             },
+            &|_| panic!("fault before launch intent must precede final admission"),
             &std::cell::Cell::new(LaunchCustody::NotStarted),
         )
         .unwrap_err();
@@ -1866,6 +1879,7 @@ fn canonical_prepare_mismatch_never_enters_legacy_recovery_or_cancels() -> Resul
             &command,
             &ProcessCancellation::new(),
             &|| panic!("mismatched canonical recovery requested launch admission"),
+            &|_| panic!("unexpected final launch admission"),
             &custody,
         )
         .unwrap_err();
@@ -1915,6 +1929,7 @@ fn read_only_legacy_prelaunch_intent_discards_without_admission_or_launch() -> R
                     }
                     Ok(())
                 },
+                &|_| panic!("unlaunched predecessor must not reach final admission"),
                 &std::cell::Cell::new(LaunchCustody::NotStarted),
             )
             .unwrap_err();
@@ -1954,6 +1969,7 @@ fn read_only_legacy_prelaunch_intent_discards_without_admission_or_launch() -> R
                     &command,
                     &ProcessCancellation::new(),
                     &|| panic!("prelaunch legacy recovery requested launch admission"),
+                    &|_| panic!("unexpected final launch admission"),
                     &custody,
                 )
                 .unwrap_err();
@@ -2104,6 +2120,7 @@ fn read_only_legacy_uncertain_stage_discards_without_admission_or_launch() -> Re
                 &command,
                 &ProcessCancellation::new(),
                 &|| panic!("prelaunch legacy recovery requested launch admission"),
+                &|_| panic!("unexpected final launch admission"),
                 &custody,
             )
             .unwrap_err();
@@ -2281,6 +2298,163 @@ fn healthy_peer_capacity(role: RoleCategory) -> crate::peer_capacity::CapacityRe
     report
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> Result<()> {
+    use crate::{
+        peer_quota::PeerQuotaError,
+        supervise::account_quota::tests::{fixture as quota_fixture, prepare_ssh_budget},
+    };
+
+    for placed in [false, true] {
+        for worker_id in [None, Some("worker")] {
+            let (_quota_directory, store, mut route) = quota_fixture(10);
+            route.runtime = "codex".into();
+            let _routes = account_quota::bind_shared_account_routes(vec![route])?;
+            let fixture = Fixture::new();
+            let identity = SshDispatchIdentity {
+                run_id: "fixture".into(),
+                assignment_id: "assignment".into(),
+                worker_id: worker_id.map(str::to_owned),
+                attempt: NonZeroU32::MIN,
+            };
+            let journal_id = identity.journal_id()?;
+            let mut host = fixture.host.clone();
+            if placed {
+                let now = crate::budget_ledger::unix_now()?;
+                let role = AgentRole::Worker.authority_category();
+                let admission = serde_json::from_value(json!({
+                    "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea",
+                    "key_generation": 1, "advertised_at": now, "expires_at": now + 30,
+                    "effective_capacity": 1, "runtimes": ["codex"], "role_categories": [role],
+                    "qualifications": [{"runtime": "codex", "role_category": role,
+                        "qualified_at": now, "expires_at": now + 3600}],
+                }))?;
+                host = host
+                    .with_peer_admission(admission)
+                    .with_peer_capacity_probe(|_, role| Ok(healthy_peer_capacity(role)))
+                    .bind_peer_assignment(PeerAssignmentRequest {
+                        peer_id: target().host_id.as_str().into(),
+                        runtime: "codex".into(),
+                        role_category: role,
+                        assignment_id: identity.assignment_id.clone(),
+                        worker_id: identity.worker_id.clone(),
+                    })?;
+            }
+            let mut metadata = AssignmentMetadata::new();
+            metadata.executors.insert(
+                (identity.assignment_id.clone(), identity.worker_id.clone()),
+                host.selection().clone(),
+            );
+            metadata.ssh_hosts.push(host.clone());
+            let dispatch =
+                |fixture: &Fixture,
+                 metadata: &AssignmentMetadata,
+                 before_launch: &dyn Fn(QuotaAttempt) -> Result<()>| {
+                    assignment_executor::dispatch_assignment_external(
+                        metadata,
+                        &fixture.repo,
+                        &RunId::new(&identity.run_id)?,
+                        &identity.assignment_id,
+                        worker_id,
+                        1,
+                        &[PathBuf::from("src")],
+                        &fixture.command,
+                        &ProcessCancellation::new(),
+                        None,
+                        &|_, _, _| panic!("SSH dispatch fell back to the local runner"),
+                        before_launch,
+                    )
+                };
+            let placed_runtime = metadata.placed_ssh_runtime(&identity.assignment_id, worker_id);
+            assert_eq!(placed_runtime, placed.then_some("codex"));
+            fixture.transport.0.lock().unwrap().lost_launch = true;
+            let original = RunBudgetLedger::new(RunBudgetLimits::default())?;
+            let mut first = prepare_ssh_budget(&original, &fixture.command, &metadata, worker_id);
+            let lost = dispatch(&fixture, &metadata, &|attempt| {
+                first.claim_before_ssh_launch(attempt, placed_runtime)
+            })
+            .unwrap_err();
+            assert!(launch_may_have_started(&lost), "{lost:#}");
+            assert_eq!(
+                inspect_journal_launch_custody(&fixture.repo, &journal_id)?,
+                LaunchCustody::Submitted
+            );
+            let auth = repository_authenticator_key_only(&fixture.repo)?;
+            let journal = RemoteJournal::inspect_published_instance(auth, &journal_id)?;
+            let (intent, _) = replay_journal(&journal)?;
+            drop(journal);
+            let digest = intent
+                .quota_attempt
+                .context("authenticated SSH quota digest")?;
+            assert_eq!(
+                digest,
+                identity.quota_attempt(&intent.checkpoint.binding.nonce)?
+            );
+            let claim = store
+                .claimed_attempt(1, 11, digest)?
+                .context("original SSH claim")?;
+            first.settle_invoked_without_usage()?;
+
+            let restarted = RunBudgetLedger::new(RunBudgetLimits::default())?;
+            if placed {
+                metadata.ssh_hosts[0] = host.clone().with_peer_capacity_probe(|_, _| {
+                    panic!("submitted recovery must not query fresh capacity")
+                });
+            }
+            let mut recovery =
+                prepare_ssh_budget(&restarted, &fixture.command, &metadata, worker_id);
+            let run = dispatch(&fixture, &metadata, &|_| {
+                panic!("submitted recovery must not readmit the original claim")
+            })?;
+            assert!(!run.publishable);
+            recovery.settle_invoked_without_usage()?;
+            assert_eq!(
+                inspect_journal_launch_custody(&fixture.repo, &journal_id)?,
+                LaunchCustody::Cleaned
+            );
+            {
+                let observed = fixture.transport.0.lock().unwrap();
+                assert_eq!(observed.stages.len(), 1);
+                assert_eq!(observed.launches.len(), 1);
+                assert_eq!(observed.statuses.len(), 1);
+                assert_eq!(observed.collections.len(), 1);
+                assert_eq!(observed.cleanups, 1);
+            }
+
+            metadata.ssh_hosts[0] = host;
+            let second_repo = Fixture::new();
+            let mut fresh =
+                prepare_ssh_budget(&restarted, &second_repo.command, &metadata, worker_id);
+            let denial = dispatch(&second_repo, &metadata, &|attempt| {
+                assert_ne!(
+                    attempt, digest,
+                    "repository-local IDs cannot alias a prior claim"
+                );
+                let result = fresh.claim_before_ssh_launch(attempt, placed.then_some("codex"));
+                assert_eq!(
+                    result
+                        .as_ref()
+                        .unwrap_err()
+                        .downcast_ref::<PeerQuotaError>(),
+                    Some(&PeerQuotaError::QuotaExhausted)
+                );
+                result
+            })
+            .unwrap_err();
+            assert!(format!("{denial:#}").contains("account quota exhausted"));
+            assert!(!launch_may_have_started(&denial));
+            fresh.settle_not_started()?;
+            assert_eq!(store.claimed_attempt(1, 11, digest)?, Some(claim));
+            let observed = fixture.transport.0.lock().unwrap();
+            assert_eq!(observed.stages.len(), 2);
+            assert_eq!(observed.launches.len(), 1);
+            assert_eq!(observed.discards.as_slice(), &observed.stages[1..]);
+        }
+    }
+    Ok(())
+}
+
 fn phases(repo: &Path) -> Vec<String> {
     let root = repo
         .join(".git/maco/state")
@@ -2418,7 +2592,7 @@ impl Fixture {
             &self.command,
             cancellation,
             admission,
-            &|| Ok(()),
+            &|_| Ok(()),
             &custody,
         );
         (result, custody.get())
@@ -2487,7 +2661,7 @@ fn final_launch_admission_refusal_recovers_discard_without_replaying_admission()
     let fixture = Fixture::new();
     fixture.transport.0.lock().unwrap().lost_discard = true;
     let admission_calls = std::cell::Cell::new(0);
-    let dispatch = |before_launch: &dyn Fn() -> Result<()>| {
+    let dispatch = |before_launch: &dyn Fn(QuotaAttempt) -> Result<()>| {
         fixture.host.dispatch_with_launch_admission(
             &fixture.repo,
             fixture.identity(),
@@ -2497,7 +2671,7 @@ fn final_launch_admission_refusal_recovers_discard_without_replaying_admission()
             before_launch,
         )
     };
-    let error = dispatch(&|| {
+    let error = dispatch(&|_| {
         admission_calls.set(admission_calls.get() + 1);
         let observed = fixture.transport.0.lock().unwrap();
         assert_eq!(observed.stages.len(), 1);
@@ -2534,7 +2708,7 @@ fn final_launch_admission_refusal_recovers_discard_without_replaying_admission()
     }
 
     let error =
-        dispatch(&|| panic!("refused launch must not reenter final admission")).unwrap_err();
+        dispatch(&|_| panic!("refused launch must not reenter final admission")).unwrap_err();
     assert!(error.to_string().contains("quota claim refused"));
     let observed = fixture.transport.0.lock().unwrap();
     assert_eq!(observed.stages.len(), 1);
@@ -3490,6 +3664,7 @@ fn uncleaned_legacy_rejection_reimports_before_authorizing_cleanup() -> Result<(
                 &fixture.command,
                 &ProcessCancellation::new(),
                 &|| panic!("recovery must reuse the submitted launch"),
+                &|_| panic!("unexpected final launch admission"),
                 &custody,
             )
             .unwrap_err();
@@ -3579,6 +3754,7 @@ fn collection_replay_preserves_candidate_outcomes_and_launch_checkpoint() -> Res
         command_digest: "1".repeat(64),
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
+        quota_attempt: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -4140,6 +4316,7 @@ fn legacy_not_started_rollbacks_before_collection() -> Result<()> {
         command_digest: "1".repeat(64),
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
+        quota_attempt: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -4259,6 +4436,7 @@ fn collection_start_test_intent() -> Result<(String, Value)> {
         command_digest: "1".repeat(64),
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
+        quota_attempt: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -4465,7 +4643,7 @@ fn collection_start_accepts_terminal_or_collected_checkpoint() -> Result<()> {
 }
 
 #[test]
-fn collection_start_blocks_rollback_after_progress_clears_collection() -> Result<()> {
+fn interrupted_collection_retains_chunks_and_blocks_checkpoint_rollback() -> Result<()> {
     let (instance, intent) = collection_start_test_intent()?;
     let session =
         json!({"session": "session", "workspace": "workspace", "launch_key": "2".repeat(64)});
@@ -4479,15 +4657,18 @@ fn collection_start_blocks_rollback_after_progress_clears_collection() -> Result
     checkpoint["state"] = json!({"Staged": session});
     let rollback = json!({"checkpoint": checkpoint, "receipt": "local refusal", "cancelled": true});
     let start = json!({});
+    let chunk = json!([1, 2, 3]);
     let prefix = [
         ("intent", None, &intent),
         ("receipt", None, &terminal),
         ("collection_started", None, &start),
+        ("collection_chunk", None, &chunk),
         ("receipt", None, &interrupted),
     ];
     let (_, replay) = replay_ssh_history(&instance, prefix.into_iter())?;
     assert!(replay.cancelled);
     assert!(replay.collection.is_none());
+    assert_eq!(replay.pending_collection, Some((vec![1, 2, 3], 1)));
 
     checkpoint["state"] = json!("Cancelled");
     let cancellation = json!({
@@ -4496,11 +4677,11 @@ fn collection_start_blocks_rollback_after_progress_clears_collection() -> Result
     for (phase, progress) in [("not_started", &rollback), ("receipt", &cancellation)] {
         let records = prefix.into_iter().chain([(phase, None, progress)]);
         let Err(error) = replay_ssh_history(&instance, records) else {
-            panic!("collection start must bar rollback after progress clears the collection");
+            panic!("the retained collection prefix must bar checkpoint rollback");
         };
         assert_eq!(
             error.to_string(),
-            "SSH history regresses launch checkpoint progress"
+            "SSH progress changes the checkpoint during an active collection"
         );
     }
     Ok(())
@@ -4667,7 +4848,7 @@ fn placement_mismatch_with_uninspectable_key_fails_closed() -> Result<()> {
             _: &ExternalAgentCommand,
             _: &ProcessCancellation,
             _: &dyn Fn() -> Result<()>,
-            _: &dyn Fn() -> Result<()>,
+            _: &dyn Fn(QuotaAttempt) -> Result<()>,
             _: &std::cell::Cell<LaunchCustody>,
         ) -> Result<ExternalAgentRun> {
             panic!("placement mismatch reached the transport dispatch");
@@ -6168,6 +6349,7 @@ fn absent_frozen_tree_deletion_is_a_deterministic_candidate_rejection() -> Resul
             &fixture.command,
             &ProcessCancellation::new(),
             &|| Ok(()),
+            &|_| Ok(()),
             &custody,
         )
         .unwrap_err();
@@ -6857,7 +7039,7 @@ fn cost_only_budget_stop_cancels_active_ssh_dispatch() -> Result<()> {
             _: &ExternalAgentCommand,
             cancellation: &ProcessCancellation,
             _: &dyn Fn() -> Result<()>,
-            _: &dyn Fn() -> Result<()>,
+            _: &dyn Fn(QuotaAttempt) -> Result<()>,
             _: &std::cell::Cell<LaunchCustody>,
         ) -> Result<ExternalAgentRun> {
             let transport_scope = cancellation.child_scope();
@@ -6965,6 +7147,7 @@ fn selected_supervisor_dispatch_requires_explicit_trust_and_keeps_local_default(
     let mut metadata = AssignmentMetadata::new();
     let run_id = crate::orchestrator::RunId::new("run-7").unwrap();
     let launch_admissions = std::cell::Cell::new(0);
+    let admitted_digest = std::cell::Cell::new(None);
     let dispatch = |metadata: &AssignmentMetadata, runner: &CancellableExternalRunner<'_>| {
         assignment_executor::dispatch_assignment_external(
             metadata,
@@ -6978,8 +7161,8 @@ fn selected_supervisor_dispatch_requires_explicit_trust_and_keeps_local_default(
             &ProcessCancellation::new(),
             None,
             runner,
-            &|identity| {
-                assert_eq!(identity, &fixture.identity());
+            &|digest| {
+                admitted_digest.set(Some(digest));
                 launch_admissions.set(launch_admissions.get() + 1);
                 Ok(())
             },
@@ -7013,6 +7196,10 @@ fn selected_supervisor_dispatch_requires_explicit_trust_and_keeps_local_default(
     let run = dispatch(&metadata, &never_local).unwrap();
     assert!(!run.publishable);
     assert_eq!(launch_admissions.get(), 1);
+    assert_eq!(
+        replay_journal(&fixture.journal()).unwrap().0.quota_attempt,
+        admitted_digest.get()
+    );
     assert_eq!(fixture.transport.0.lock().unwrap().launches.len(), 1);
     assert!(SupervisedSshHost::configure::<FakeTransport>(
         ExecutorSelection::ssh(target()),

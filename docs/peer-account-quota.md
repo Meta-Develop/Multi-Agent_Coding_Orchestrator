@@ -65,7 +65,9 @@ Admission reserves under one stable kernel lock and publishes an fsynced atomic
 snapshot before returning. Placed and direct SSH with a configured shared-account
 route reserve and claim allowance immediately before a fresh launch, after staging
 and preflight.
-The authority binds the claim to the supervisor's SSH attempt digest.
+The authority binds the claim to an authenticated SSH attempt digest that
+includes the coordinator's durable nonce. Existing intents keep their original
+claim key when they are replayed.
 Authenticated recovery of a submitted or launched attempt reuses its original
 custody without reserving fresh shared allowance. A claim is one-shot across
 process restart.

@@ -98,13 +98,16 @@ index and worktree changes. Symlinks, gitlinks, reserved metadata and credential
 paths, and ambiguous cross-platform paths refuse before launch.
 Fresh snapshots allow 2 MiB per file, 2,048 regular files and 48 MiB of decoded
 source, with an 8 MiB packed bundle cap and a 64 MiB protocol frame cap. Reviewed
-SSH transport limits can tighten those bounds. The helper enforces the packed
-limit before indexing and checks decoded size on the selected tree. A decoded
-resource bound during pack indexing remains open. Recovery uses predecessor
-staging only when it reproduces the authenticated checkpoint request.
-An updated helper can discard a confirmed predecessor stage by its exact
-identity without receiving the old input bytes. A launch intent prevents
-this discard.
+SSH transport limits can tighten those bounds. Before indexing, the helper
+streams every packed object through fixed-size buffers. It caps each decoded
+stream and each delta result at 4 MiB and charges streams and delta results
+against a 96 MiB aggregate limit. Validation and index progress share a 10-second
+deadline. The selected tree still has its own file, count and byte limits.
+Recovery of submitted work uses predecessor staging only when it reproduces the
+authenticated checkpoint request.
+An updated helper can discard a confirmed predecessor stage using the
+authenticated journal's session, workspace, and launch key even when the old
+input bytes are unavailable. A launch intent prevents this discard.
 
 The helper atomically reserves a fresh mode-0700 assignment directory keyed by
 the immutable stage identity. It initializes an independent ODB, fetches only the

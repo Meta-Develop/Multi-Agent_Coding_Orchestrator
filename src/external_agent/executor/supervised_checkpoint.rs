@@ -199,6 +199,23 @@ impl SupervisedCheckpoint {
         matches!(self.state, ResumeState::Staged(_))
     }
 
+    pub(super) fn confirmed_stage_discard(
+        &self,
+        target: &SshTargetConfig,
+    ) -> ExecutorResult<ConfirmedStageDiscardRequest> {
+        let ResumeState::Staged(session) = &self.state else {
+            return Err(invalid("identity-bound discard requires a confirmed stage"));
+        };
+        Ok(ConfirmedStageDiscardRequest {
+            target: target.clone(),
+            stage_key: self.stage_key.clone(),
+            assignment: self.binding.assignment_identity(&target.host_id)?,
+            session_id: session.session.clone(),
+            workspace_id: session.workspace.clone(),
+            launch_key: session.launch_key.clone(),
+        })
+    }
+
     pub(crate) fn is_cancelled_before_launch(&self) -> bool {
         matches!(self.state, ResumeState::Cancelled)
     }

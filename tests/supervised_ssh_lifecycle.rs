@@ -361,7 +361,10 @@ fn confirmed_stage_discard_uses_the_exact_identity_without_inputs() {
     let discard = ConfirmedStageDiscardRequest {
         target: f.target.clone(),
         stage_key: attempt.stage_request().key().clone(),
-        staged,
+        assignment: staged.assignment().clone(),
+        session_id: staged.session_id().clone(),
+        workspace_id: staged.workspace_id().clone(),
+        launch_key: staged.launch_key().clone(),
     };
     assert!(remote.join("files").is_dir());
     assert!(matches!(

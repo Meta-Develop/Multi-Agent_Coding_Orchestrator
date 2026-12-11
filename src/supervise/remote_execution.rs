@@ -16,6 +16,7 @@ use crate::{
         SupervisedSshAttempt, SupervisedSshExecutor, TerminationPolicy,
     },
     peer_placement::OperatorPeerAdmission,
+    peer_quota::authority::QuotaAttempt,
     safe_state::SafeRoot,
     state_journal::{AuthenticatedStateJournal, JournalSpec, MigratedJournalRecord},
 };
@@ -72,6 +73,12 @@ impl SshDispatchIdentity {
     fn journal_id(&self) -> Result<String> {
         Ok(crate::artifacts::state_auth::sha256_hex(
             &serde_json::to_vec(self)?,
+        ))
+    }
+
+    fn quota_attempt(&self, nonce: &Nonce) -> Result<QuotaAttempt> {
+        Ok(crate::artifacts::state_auth::sha256_bytes(
+            &serde_json::to_vec(&(self, nonce))?,
         ))
     }
 }
@@ -234,7 +241,7 @@ trait HostDispatch: Send + Sync {
         command: &ExternalAgentCommand,
         cancellation: &ProcessCancellation,
         admit_new_launch: &dyn Fn() -> Result<()>,
-        before_launch: &dyn Fn() -> Result<()>,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
         custody: &std::cell::Cell<LaunchCustody>,
     ) -> Result<ExternalAgentRun>;
 }
@@ -453,7 +460,7 @@ impl SupervisedSshHost {
         command: &ExternalAgentCommand,
         cancellation: &ProcessCancellation,
     ) -> Result<ExternalAgentRun> {
-        self.dispatch_with_launch_admission(repo, identity, scopes, command, cancellation, &|| {
+        self.dispatch_with_launch_admission(repo, identity, scopes, command, cancellation, &|_| {
             Ok(())
         })
     }
@@ -465,7 +472,7 @@ impl SupervisedSshHost {
         scopes: &[PathBuf],
         command: &ExternalAgentCommand,
         cancellation: &ProcessCancellation,
-        before_launch: &dyn Fn() -> Result<()>,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
     ) -> Result<ExternalAgentRun> {
         let custody = std::cell::Cell::new(LaunchCustody::NotStarted);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -667,7 +674,7 @@ pub(super) fn cleaned_failure_host(
             command: &ExternalAgentCommand,
             _: &ProcessCancellation,
             _: &dyn Fn() -> Result<()>,
-            _: &dyn Fn() -> Result<()>,
+            _: &dyn Fn(QuotaAttempt) -> Result<()>,
             custody: &std::cell::Cell<LaunchCustody>,
         ) -> Result<ExternalAgentRun> {
             use crate::safe_state::AtomicStateWriter;
@@ -910,6 +917,15 @@ fn replay_ssh_history<'a>(
     let intent = Intent::deserialize(payload).context("invalid SSH intent")?;
     if instance != intent.identity.journal_id()? {
         bail!("SSH history identity differs from its authenticated instance");
+    }
+    if let Some(attempt) = intent.quota_attempt {
+        if attempt
+            != intent
+                .identity
+                .quota_attempt(&intent.checkpoint.binding.nonce)?
+        {
+            bail!("SSH history quota claim differs from its authenticated attempt");
+        }
     }
     intent.termination.policy()?;
     if intent.checkpoint.binding.run_id.as_str() != intent.identity.run_id
@@ -1217,11 +1233,11 @@ fn replay_ssh_history<'a>(
             }
             if checkpoint.has_confirmed_unlaunched_stage() {
                 replay.confirmed_stage = Some(checkpoint.clone());
-            } else if progress_is_prelaunch_cancellation
+            } else if replay.cancelled
                 && checkpoint.is_cancelled_before_launch()
                 && replay.confirmed_stage.is_some()
             {
-                // A crash can leave cancellation durable before the cleanup intent.
+                // The validated cancellation can be durable before its receipt or cleanup intent.
                 replay.discard_required = true;
             }
             if let Some(key) = checkpoint.cleanup_key() {
@@ -1301,6 +1317,7 @@ pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<PathBuf> {
             command_digest: "1".repeat(64),
             scopes: vec![PathBuf::from("src")],
             checkpoint: checkpoint.clone(),
+            quota_attempt: None,
             termination: DurableTermination {
                 term_grace_ms: 100,
                 kill_wait_ms: 100,
@@ -1406,6 +1423,8 @@ struct Intent {
     command_digest: String,
     scopes: Vec<PathBuf>,
     checkpoint: SupervisedCheckpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_attempt: Option<QuotaAttempt>,
     termination: DurableTermination,
 }
 
@@ -1513,7 +1532,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         command: &ExternalAgentCommand,
         cancellation: &ProcessCancellation,
         admit_new_launch: &dyn Fn() -> Result<()>,
-        before_launch: &dyn Fn() -> Result<()>,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
         custody: &std::cell::Cell<LaunchCustody>,
     ) -> Result<ExternalAgentRun> {
         custody.set(LaunchCustody::Submitted);
@@ -1596,6 +1615,13 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     kill_wait_ms: grace,
                 }
             });
+        let quota_attempt = match &existing {
+            Some(intent) => match intent.quota_attempt {
+                Some(digest) => digest,
+                None => crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(&identity)?),
+            },
+            None => identity.quota_attempt(&binding.nonce)?,
+        };
         let prepare_attempt = |inputs: SupervisedSshInputs| -> Result<_> {
             if inputs.outputs.assignment_scopes() != expected_scopes {
                 bail!("SSH output policy differs from the coordinator's assignment scopes");
@@ -1612,7 +1638,6 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             Ok((attempt, frozen_manifest))
         };
         let mut used_legacy_recovery = false;
-        let mut discard_predecessor_stage = None;
         let mut prepared = self
             .coordinator
             .prepare_for_scopes(command, scopes)
@@ -1625,13 +1650,28 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 .as_ref()
                 .is_ok_and(|(attempt, _)| attempt.matches_checkpoint_request(&intent.checkpoint));
             if !matches_current {
-                let confirmed_stage = replay.predecessor_stage_for_discard();
+                if let Some(stage) = replay
+                    .predecessor_stage_for_discard()
+                    .filter(|_| !noncanonical)
+                {
+                    if !replay.stage_discarded {
+                        let mut progress = Progress {
+                            checkpoint: replay.checkpoint.clone().unwrap_or_else(|| stage.clone()),
+                            receipt: "cancelled stage cleanup intent".into(),
+                            cancelled: true,
+                        };
+                        append_remote(&mut journal, "before_effect", None, &progress)?;
+                        let receipt = self.executor.discard_confirmed_stage(stage)?;
+                        progress.receipt =
+                            format!("cancelled stage cleanup confirmed: {receipt:?}");
+                        append_remote(&mut journal, "receipt", None, &progress)?;
+                    }
+                    bail!("SSH predecessor stage discarded before launch");
+                }
                 let recovery = if noncanonical {
                     self.coordinator
                         .prepare_legacy_head_recovery_for_scopes(command, scopes)?
-                } else if confirmed_stage.is_none()
-                    && replay.launch_custody(intent) == LaunchCustody::NotStarted
-                {
+                } else if replay.launch_custody(intent) == LaunchCustody::NotStarted {
                     // A prepared or uncertain predecessor has no confirmed stage to discard.
                     None
                 } else {
@@ -1643,9 +1683,6 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     if recovered.0.matches_checkpoint_request(&intent.checkpoint) {
                         prepared = Ok(recovered);
                         used_legacy_recovery = noncanonical;
-                        if !noncanonical {
-                            discard_predecessor_stage = confirmed_stage.cloned();
-                        }
                     }
                 }
             }
@@ -1680,6 +1717,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     command_digest,
                     scopes: scopes.to_vec(),
                     checkpoint: attempt.checkpoint(),
+                    quota_attempt: Some(quota_attempt),
                     termination,
                 },
             )?;
@@ -1722,23 +1760,6 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 .map(|bytes| (bytes, collection_binding.as_ref())),
             used_legacy_recovery,
         )?;
-        if let Some(stage) = discard_predecessor_stage {
-            if !stage_discarded {
-                // Restore the stage in memory for identity-only discard. Journal
-                // progress keeps the last disposition, including cancellation.
-                attempt.restore_checkpoint(&stage, None, false)?;
-                let mut progress = Progress {
-                    checkpoint,
-                    receipt: "cancelled stage cleanup intent".into(),
-                    cancelled: true,
-                };
-                append_remote(&mut journal, "before_effect", None, &progress)?;
-                let receipt = attempt.discard_confirmed_stage()?;
-                progress.receipt = format!("cancelled stage cleanup confirmed: {receipt:?}");
-                append_remote(&mut journal, "receipt", None, &progress)?;
-            }
-            bail!("SSH predecessor stage discarded before launch");
-        }
         let finish_terminal_rejection =
             |journal: &mut RemoteJournal,
              receipt: &CollectionReceipt,
@@ -1874,7 +1895,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     deadline_expired()
                 },
                 || {
-                    before_launch().inspect_err(|_| {
+                    before_launch(quota_attempt).inspect_err(|_| {
                         final_admission_refused = true;
                     })
                 },

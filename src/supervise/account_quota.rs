@@ -224,4 +224,4 @@ impl SharedAccountDispatch {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

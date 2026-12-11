@@ -1,13 +1,21 @@
 //! Bounded, self-contained Git bundles. No clone, alternates, hooks or network.
 use anyhow::{bail, Context, Result};
+use flate2::{Decompress, FlushDecompress, Status};
 use git2::{Oid, Repository};
-use std::{io::Write, path::Path};
+use std::{
+    io::Write,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 pub(crate) const BUNDLE_PATH: &str = "input/repository.bundle";
 pub(crate) const MAX_REPOSITORY_BYTES: usize = 48 * 1024 * 1024;
 pub(crate) const MAX_REPOSITORY_ENTRIES: usize = 2048;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PACK_OBJECT_BYTES: usize = 2 * MAX_FILE_BYTES as usize;
+const MAX_PACK_DECODED_BYTES: usize = 2 * MAX_REPOSITORY_BYTES;
+const PACK_INDEX_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -203,18 +211,16 @@ pub(crate) fn fetch_bundle(repo: &Repository, bytes: &[u8]) -> Result<Oid> {
     }
     let commit = Oid::from_str(reference)?;
     let pack = &bytes[end + 2..];
-    let count = pack
-        .get(8..12)
-        .filter(|_| pack.starts_with(b"PACK"))
-        .context("assignment bundle is missing a Git pack header")?;
-    let count = u32::from_be_bytes(count.try_into()?) as usize;
-    if count == 0 || count > 2 * MAX_REPOSITORY_ENTRIES + 2 {
-        bail!("assignment bundle pack exceeds object count bound");
-    }
+    let deadline = Instant::now() + PACK_INDEX_DEADLINE;
+    validate_pack_resources(pack, deadline)?;
     let odb = repo.odb()?;
     let mut writer = odb.packwriter()?;
+    writer.progress(move |_| Instant::now() < deadline);
     writer.write_all(pack)?;
     writer.commit()?;
+    if Instant::now() >= deadline {
+        bail!("assignment bundle indexing deadline expired");
+    }
     let object = repo.find_commit(commit)?;
     if object.parent_count() != 0 {
         bail!("assignment bundle must be a self-contained snapshot");
@@ -223,6 +229,133 @@ pub(crate) fn fetch_bundle(repo: &Repository, bytes: &[u8]) -> Result<Oid> {
     repo.reference("refs/heads/assignment", commit, false, "assignment bundle")?;
     repo.set_head("refs/heads/assignment")?;
     Ok(commit)
+}
+
+/// Measure every stream before libgit2 can allocate from its headers. A delta
+/// stream has a separate decoded result size, which also counts against the cap.
+fn validate_pack_resources(pack: &[u8], deadline: Instant) -> Result<()> {
+    let header = pack
+        .get(..12)
+        .context("assignment bundle pack header missing")?;
+    if &header[..4] != b"PACK" || !matches!(u32::from_be_bytes(header[4..8].try_into()?), 2 | 3) {
+        bail!("unsupported assignment bundle pack header");
+    }
+    let count = u32::from_be_bytes(header[8..12].try_into()?) as usize;
+    if count == 0 || count > 2 * MAX_REPOSITORY_ENTRIES + 2 {
+        bail!("assignment bundle pack exceeds object count bound");
+    }
+    let end = pack
+        .len()
+        .checked_sub(20)
+        .context("Git pack checksum missing")?;
+    let mut objects = pack
+        .get(12..end)
+        .context("Git pack object streams missing")?;
+    let mut decoded = 0;
+    for _ in 0..count {
+        let first = read_pack_byte(&mut objects)?;
+        let kind = (first >> 4) & 7;
+        let declared = read_pack_size(&mut objects, first, 4)?;
+        charge_pack_bytes(&mut decoded, declared)?;
+        match kind {
+            1..=4 => {}
+            6 => {
+                // A backward offset uses one bounded continuation sequence.
+                let mut complete = false;
+                for _ in 0..10 {
+                    if read_pack_byte(&mut objects)? & 0x80 == 0 {
+                        complete = true;
+                        break;
+                    }
+                }
+                if !complete {
+                    bail!("Git pack delta offset exceeds its encoding bound");
+                }
+            }
+            7 => objects = objects.get(20..).context("Git pack delta base missing")?,
+            _ => bail!("unsupported Git pack object kind"),
+        }
+
+        let mut decoder = Decompress::new(true);
+        let mut buffer = [0; 8192];
+        let mut delta_header = [0; 20];
+        let mut header_len = 0;
+        loop {
+            if Instant::now() >= deadline {
+                bail!("assignment bundle validation deadline expired");
+            }
+            let before_in = decoder.total_in();
+            let before_out = decoder.total_out();
+            let status = decoder.decompress(objects, &mut buffer, FlushDecompress::None)?;
+            let consumed = usize::try_from(decoder.total_in() - before_in)?;
+            let produced = usize::try_from(decoder.total_out() - before_out)?;
+            objects = objects
+                .get(consumed..)
+                .context("invalid Git pack stream length")?;
+            if decoder.total_out() > declared as u64 {
+                bail!("Git pack object exceeds its declared decoded size");
+            }
+            if kind >= 6 {
+                let keep = produced.min(delta_header.len() - header_len);
+                delta_header[header_len..header_len + keep].copy_from_slice(&buffer[..keep]);
+                header_len += keep;
+            }
+            if status == Status::StreamEnd {
+                if decoder.total_out() != declared as u64 {
+                    bail!("Git pack object differs from its declared decoded size");
+                }
+                break;
+            }
+            if consumed == 0 && produced == 0 {
+                bail!("incomplete Git pack object stream");
+            }
+        }
+        if kind >= 6 {
+            let mut sizes = &delta_header[..header_len];
+            let first = read_pack_byte(&mut sizes)?;
+            let base = read_pack_size(&mut sizes, first, 7)?;
+            let first = read_pack_byte(&mut sizes)?;
+            let result = read_pack_size(&mut sizes, first, 7)?;
+            if base > MAX_PACK_OBJECT_BYTES {
+                bail!("Git pack delta base exceeds decoded object limit");
+            }
+            charge_pack_bytes(&mut decoded, result)?;
+        }
+    }
+    if !objects.is_empty() {
+        bail!("trailing bytes in assignment bundle pack objects");
+    }
+    Ok(())
+}
+
+fn read_pack_byte(bytes: &mut &[u8]) -> Result<u8> {
+    let (&byte, rest) = bytes
+        .split_first()
+        .context("truncated Git pack object header")?;
+    *bytes = rest;
+    Ok(byte)
+}
+
+fn read_pack_size(bytes: &mut &[u8], mut byte: u8, mut shift: u32) -> Result<usize> {
+    let mut size = usize::from(byte) & ((1 << shift) - 1);
+    while byte & 0x80 != 0 {
+        byte = read_pack_byte(bytes)?;
+        let part = usize::from(byte & 0x7f);
+        if shift >= usize::BITS || part > usize::MAX >> shift {
+            bail!("Git pack object size overflows");
+        }
+        size |= part << shift;
+        shift += 7;
+    }
+    Ok(size)
+}
+
+fn charge_pack_bytes(total: &mut usize, size: usize) -> Result<()> {
+    if size > MAX_PACK_OBJECT_BYTES || size > MAX_PACK_DECODED_BYTES - *total {
+        bail!("assignment bundle pack exceeds decoded object or aggregate limit");
+    }
+    *total += size;
+    Ok(())
 }
 
 pub(crate) fn validate_tree(repo: &Repository, tree: &git2::Tree<'_>) -> Result<()> {
@@ -329,6 +462,17 @@ pub(crate) fn materialize(repo: &Repository, tree: &git2::Tree<'_>, root: &Path)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_resource_accounting_enforces_each_budget_without_charging_refusals() -> Result<()> {
+        let mut total = MAX_PACK_DECODED_BYTES - MAX_PACK_OBJECT_BYTES;
+        assert!(charge_pack_bytes(&mut total, MAX_PACK_OBJECT_BYTES + 1).is_err());
+        assert_eq!(total, MAX_PACK_DECODED_BYTES - MAX_PACK_OBJECT_BYTES);
+        charge_pack_bytes(&mut total, MAX_PACK_OBJECT_BYTES)?;
+        assert!(charge_pack_bytes(&mut total, 1).is_err());
+        assert_eq!(total, MAX_PACK_DECODED_BYTES);
+        Ok(())
+    }
     use std::{
         fs,
         os::unix::fs::{symlink, PermissionsExt},

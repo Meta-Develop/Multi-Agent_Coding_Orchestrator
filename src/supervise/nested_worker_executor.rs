@@ -624,7 +624,7 @@ fn execute_nested_worker_dispatch(
                     },
                 ),
                 context.external_runner,
-                &|identity| reservation.claim_before_ssh_launch(identity, placed_runtime),
+                &|quota_attempt| reservation.claim_before_ssh_launch(quota_attempt, placed_runtime),
             )
         })) {
             Ok(Err(error)) if remote_execution::terminal_cleanup_confirmed(&error) => {

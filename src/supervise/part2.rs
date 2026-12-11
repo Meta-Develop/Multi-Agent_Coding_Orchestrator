@@ -253,7 +253,7 @@ impl DispatchBudgetReservation<'_> {
 
     fn claim_before_ssh_launch(
         &self,
-        identity: &remote_execution::SshDispatchIdentity,
+        attempt: crate::peer_quota::authority::QuotaAttempt,
         placed_runtime: Option<&str>,
     ) -> Result<()> {
         let DispatchBudgetReservationState::Invoked(runtime) = self.state else {
@@ -268,16 +268,12 @@ impl DispatchBudgetReservation<'_> {
         }
         let required = placed_runtime.is_some();
         let admission = match &self.ledger.shared_account {
-            Some(shared) => {
-                let attempt =
-                    crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(identity)?);
-                shared.reserve_and_claim_for_ssh(
-                    self.reservation.id.get(),
-                    runtime,
-                    attempt,
-                    required,
-                )
-            }
+            Some(shared) => shared.reserve_and_claim_for_ssh(
+                self.reservation.id.get(),
+                runtime,
+                attempt,
+                required,
+            ),
             None if required => Err(crate::peer_quota::PeerQuotaError::LedgerUnavailable),
             None => Ok(()),
         };

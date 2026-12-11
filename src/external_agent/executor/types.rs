@@ -954,7 +954,10 @@ pub struct StageTransportRequest {
 pub struct ConfirmedStageDiscardRequest {
     pub target: SshTargetConfig,
     pub stage_key: IdempotencyKey,
-    pub staged: SubmittedLaunchIdentity,
+    pub assignment: AssignmentIdentity,
+    pub session_id: SessionId,
+    pub workspace_id: WorkspaceId,
+    pub launch_key: IdempotencyKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

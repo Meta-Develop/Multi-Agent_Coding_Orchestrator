@@ -2,7 +2,7 @@ use super::*;
 use crate::supervise::*;
 
 #[cfg(unix)]
-fn fixture(
+pub(in crate::supervise) fn fixture(
     limit: u64,
 ) -> (
     tempfile::TempDir,
@@ -111,17 +111,7 @@ fn ssh_metadata(worker_id: Option<&str>) -> AssignmentMetadata {
 }
 
 #[cfg(unix)]
-fn ssh_identity(worker_id: Option<&str>) -> remote_execution::SshDispatchIdentity {
-    remote_execution::SshDispatchIdentity {
-        run_id: "fixture".into(),
-        assignment_id: "assignment".into(),
-        worker_id: worker_id.map(str::to_string),
-        attempt: std::num::NonZeroU32::new(1).unwrap(),
-    }
-}
-
-#[cfg(unix)]
-fn prepare_ssh_budget<'a>(
+pub(in crate::supervise) fn prepare_ssh_budget<'a>(
     ledger: &'a RunBudgetLedger,
     command: &ExternalAgentCommand,
     metadata: &AssignmentMetadata,
@@ -292,14 +282,14 @@ fn placed_model_dispatch_requires_authority_for_the_exact_runtime() {
             &ssh_metadata(None),
             None,
         );
-        let identity = ssh_identity(None);
+        let key = [1; 32];
         assert!(held
-            .claim_before_ssh_launch(&identity, Some("fake"))
+            .claim_before_ssh_launch(key, Some("fake"))
             .unwrap_err()
             .to_string()
             .contains("runtime does not match"));
         let error = held
-            .claim_before_ssh_launch(&identity, Some("codex"))
+            .claim_before_ssh_launch(key, Some("codex"))
             .unwrap_err();
         assert_eq!(
             error.downcast_ref::<PeerQuotaError>(),
@@ -318,8 +308,7 @@ fn direct_ssh_reserves_shared_quota_only_at_the_launch_hook() {
     let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
     let metadata = ssh_metadata(None);
     let command = command(directory.path());
-    let identity = ssh_identity(None);
-    let key = crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(&identity).unwrap());
+    let key = [1; 32];
     let mut held = prepare_ssh_budget(&ledger, &command, &metadata, None);
     assert!(ledger
         .shared_account
@@ -329,48 +318,13 @@ fn direct_ssh_reserves_shared_quota_only_at_the_launch_hook() {
         .unwrap()
         .is_empty());
     assert_eq!(store.claimed_attempt(1, 11, key).unwrap(), None);
-    held.claim_before_ssh_launch(&identity, None).unwrap();
+    held.claim_before_ssh_launch(key, None).unwrap();
     assert!(store.claimed_attempt(1, 11, key).unwrap().is_some());
     held.settle_invoked_without_usage().unwrap();
     assert_eq!(
         store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
         Err(PeerQuotaError::QuotaExhausted)
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn direct_ssh_can_prepare_recovery_with_exhausted_quota() {
-    for worker_id in [None, Some("worker")] {
-        let (directory, store, mut route) = fixture(10);
-        route.runtime = "codex".into();
-        let _guard = bind_shared_account_routes(vec![route]).unwrap();
-        let command = command(directory.path());
-        let metadata = ssh_metadata(worker_id);
-        let first = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
-        let identity = ssh_identity(worker_id);
-        let key =
-            crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(&identity).unwrap());
-        let mut held = prepare_ssh_budget(&first, &command, &metadata, worker_id);
-        held.claim_before_ssh_launch(&identity, None).unwrap();
-        let claim = store.claimed_attempt(1, 11, key).unwrap().unwrap();
-        held.settle_invoked_without_usage().unwrap();
-
-        let restarted = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
-        let mut recovery = prepare_ssh_budget(&restarted, &command, &metadata, worker_id);
-        recovery.settle_invoked_without_usage().unwrap();
-        assert_eq!(store.claimed_attempt(1, 11, key).unwrap(), Some(claim));
-
-        let mut fresh = prepare_ssh_budget(&restarted, &command, &metadata, worker_id);
-        let mut next = identity;
-        next.attempt = std::num::NonZeroU32::new(2).unwrap();
-        let error = fresh.claim_before_ssh_launch(&next, None).unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<PeerQuotaError>(),
-            Some(&PeerQuotaError::QuotaExhausted)
-        );
-        fresh.settle_not_started().unwrap();
-    }
 }
 
 #[cfg(unix)]
@@ -383,112 +337,8 @@ fn direct_ssh_can_launch_without_a_shared_route_for_its_runtime() {
         let _guard = bind_shared_account_routes(routes).unwrap();
         let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
         let mut held = prepare_ssh_budget(&ledger, &command, &metadata, None);
-        held.claim_before_ssh_launch(&ssh_identity(None), None)
-            .unwrap();
+        held.claim_before_ssh_launch([1; 32], None).unwrap();
         held.settle_invoked_without_usage().unwrap();
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn placed_ssh_prepares_recovery_with_exhausted_quota_and_refuses_a_new_launch() {
-    use crate::peer_placement::{OperatorPeerAdmission, OperatorPeerQualification};
-
-    const TEST_HOST_KEY: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
-
-    for worker_id in [None, Some("worker")] {
-        let (directory, store, mut route) = fixture(10);
-        route.runtime = "codex".into();
-        let _guard = bind_shared_account_routes(vec![route]).unwrap();
-        let repo = directory.path().join("repo");
-        Repository::init(&repo).unwrap();
-        let command = command(&repo);
-        let mut metadata = ssh_metadata(worker_id);
-        let selection = metadata.executor("assignment", worker_id);
-        let role_category = AgentRole::Worker.authority_category();
-        let host = remote_execution::cleaned_failure_host(selection, false)
-            .with_peer_admission(OperatorPeerAdmission {
-                host_key: TEST_HOST_KEY.into(),
-                key_generation: 1,
-                advertised_at: 0,
-                expires_at: 0,
-                effective_capacity: 0,
-                runtimes: Vec::new(),
-                role_categories: Vec::new(),
-                qualifications: vec![OperatorPeerQualification {
-                    runtime: "codex".into(),
-                    role_category,
-                    qualified_at: 0,
-                    expires_at: 0,
-                }],
-            })
-            .with_peer_capacity_probe(|_, _| panic!("recovery queried capacity for a new launch"))
-            .bind_peer_assignment(remote_execution::PeerAssignmentRequest {
-                peer_id: "test-host".into(),
-                runtime: "codex".into(),
-                role_category,
-                assignment_id: "assignment".into(),
-                worker_id: worker_id.map(str::to_string),
-            })
-            .unwrap();
-        metadata.ssh_hosts.push(host);
-        let placed_runtime = metadata.placed_ssh_runtime("assignment", worker_id);
-        assert_eq!(placed_runtime, Some("codex"));
-        let first = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
-        let restarted = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
-        let identity = ssh_identity(worker_id);
-        let key =
-            crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(&identity).unwrap());
-        let mut held = prepare_ssh_budget(&first, &command, &metadata, worker_id);
-        assert!(first
-            .shared_account
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .is_empty());
-        held.claim_before_ssh_launch(&identity, placed_runtime)
-            .unwrap();
-        let claim = store.claimed_attempt(1, 11, key).unwrap().unwrap();
-        held.settle_invoked_without_usage().unwrap();
-        drop(held);
-
-        let mut recovery = prepare_ssh_budget(&restarted, &command, &metadata, worker_id);
-        let error = assignment_executor::dispatch_assignment_external(
-            &metadata,
-            &repo,
-            &RunId::new("fixture").unwrap(),
-            "assignment",
-            worker_id,
-            1,
-            &[],
-            &command,
-            &ProcessCancellation::new(),
-            None,
-            &|_, _, _| panic!("placed SSH must not invoke the local runner"),
-            &|_| panic!("recovery reached new launch admission"),
-        )
-        .unwrap_err();
-        assert!(
-            remote_execution::terminal_cleanup_confirmed(&error),
-            "{error:#}"
-        );
-        recovery.settle_invoked_without_usage().unwrap();
-        drop(recovery);
-
-        let mut fresh = prepare_ssh_budget(&restarted, &command, &metadata, worker_id);
-        let mut next = identity;
-        next.attempt = std::num::NonZeroU32::new(2).unwrap();
-        let refusal = fresh
-            .claim_before_ssh_launch(&next, placed_runtime)
-            .unwrap_err();
-        assert_eq!(
-            refusal.downcast_ref::<PeerQuotaError>(),
-            Some(&PeerQuotaError::QuotaExhausted)
-        );
-        fresh.settle_not_started().unwrap();
-        assert_eq!(store.claimed_attempt(1, 11, key).unwrap(), Some(claim));
     }
 }
 
@@ -505,10 +355,8 @@ fn placed_ssh_rollback_after_claim_keeps_authority_hold_without_observation() {
         &ssh_metadata(None),
         None,
     );
-    let identity = ssh_identity(None);
-    let key = crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(&identity).unwrap());
-    held.claim_before_ssh_launch(&identity, Some("codex"))
-        .unwrap();
+    let key = [1; 32];
+    held.claim_before_ssh_launch(key, Some("codex")).unwrap();
     held.settle_not_started().unwrap();
     drop(held);
     assert_eq!(ledger.report().unwrap().active_reservations, 0);

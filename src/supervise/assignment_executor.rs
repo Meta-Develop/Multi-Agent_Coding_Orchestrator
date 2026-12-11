@@ -192,7 +192,7 @@ pub(super) fn dispatch_assignment_external(
     cancellation: &ProcessCancellation,
     review: Option<ExternalPreActionReviewRuntime<'_>>,
     local: &CancellableExternalRunner<'_>,
-    before_ssh_launch: &dyn Fn(&remote_execution::SshDispatchIdentity) -> Result<()>,
+    before_ssh_launch: &dyn Fn(crate::peer_quota::authority::QuotaAttempt) -> Result<()>,
 ) -> Result<ExternalAgentRun> {
     let selection = metadata.executor(assignment_id, worker_id);
     if selection == ExecutorSelection::Local {
@@ -213,10 +213,10 @@ pub(super) fn dispatch_assignment_external(
     };
     host.dispatch_with_launch_admission(
         repo,
-        identity.clone(),
+        identity,
         assigned_paths,
         command,
         cancellation,
-        &|| before_ssh_launch(&identity),
+        before_ssh_launch,
     )
 }

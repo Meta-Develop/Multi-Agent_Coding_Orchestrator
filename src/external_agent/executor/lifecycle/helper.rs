@@ -386,16 +386,20 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             discard_unlaunched_stage(&dir, receipt)
         }
         Request::DiscardConfirmedStage(request) => {
-            let dir = session(root, request.staged.session_id())?;
+            let dir = session(root, &request.session_id)?;
             let state: StageState = read(&dir.join("stage.json"))?;
+            let expected = submitted(&state);
             if state.request.target != request.target
                 || request.stage_key != *state.request.stage.key()
                 || request.stage_key != *state.receipt.key()
-                || request.stage_key.as_str() != request.staged.session_id().as_str()
+                || request.stage_key.as_str() != request.session_id.as_str()
                 || state.receipt.protocol_version() != EXECUTOR_PROTOCOL_VERSION
-                || state.receipt.identity() != request.staged.assignment()
+                || state.receipt.identity() != &request.assignment
                 || state.receipt.staged_digest() != state.request.stage.manifest().digest()
-                || request.staged != submitted(&state)
+                || &request.assignment != expected.assignment()
+                || &request.session_id != expected.session_id()
+                || &request.workspace_id != expected.workspace_id()
+                || &request.launch_key != expected.launch_key()
             {
                 bail!("confirmed stage cleanup refuses mismatched assignment");
             }
@@ -404,7 +408,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 DiscardStageReceipt {
                     protocol_version: EXECUTOR_PROTOCOL_VERSION,
                     stage_key: request.stage_key,
-                    identity: request.staged.assignment().clone(),
+                    identity: request.assignment,
                     workspace_removed: true,
                 },
             )
@@ -1315,10 +1319,14 @@ mod bound_tests {
         dispatch(&root, Request::Stage(request.clone()))?;
         let dir = root.join(request.stage.key().as_str());
         let state: StageState = read(&dir.join("stage.json"))?;
+        let staged = submitted(&state);
         let discard = ConfirmedStageDiscardRequest {
             target: request.target.clone(),
             stage_key: request.stage.key().clone(),
-            staged: submitted(&state),
+            assignment: staged.assignment().clone(),
+            session_id: staged.session_id().clone(),
+            workspace_id: staged.workspace_id().clone(),
+            launch_key: staged.launch_key().clone(),
         };
         let mismatched = ConfirmedStageDiscardRequest {
             stage_key: IdempotencyKey::new(Digest::for_bytes(b"different-stage").as_str())?,
