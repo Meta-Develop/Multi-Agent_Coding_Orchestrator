@@ -1209,7 +1209,7 @@ impl SystemdUnit {
             if self.environment_published && !self.environment_released {
                 self.check_attach_launcher_budget(child, deadline, cancellation)?;
                 timings.enter("environment_release", Instant::now());
-                match signal_systemd_fifo(&self.environment_fifo_path, b"environment\n") {
+                match signal_systemd_fifo(&self.environment_fifo_path, b"environment\n", deadline) {
                     Ok(()) => {
                         self.environment_released = true;
                         timings.enter("ready_wait", Instant::now());
@@ -1378,7 +1378,7 @@ impl SystemdUnit {
                     "systemd containment start-gate release was cancelled",
                 ));
             }
-            match signal_systemd_fifo(&self.start_fifo_path, b"start\n") {
+            match signal_systemd_fifo(&self.start_fifo_path, b"start\n", deadline) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
                 Err(error) => return Err(error),
@@ -2488,7 +2488,7 @@ fn open_systemd_owner_fifo(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-fn signal_systemd_fifo(path: &Path, token: &[u8]) -> std::io::Result<()> {
+fn signal_systemd_fifo(path: &Path, token: &[u8], deadline: Instant) -> std::io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let mut gate = OpenOptions::new()
@@ -2507,6 +2507,7 @@ fn signal_systemd_fifo(path: &Path, token: &[u8]) -> std::io::Result<()> {
             format!("systemd containment gate {} is not a FIFO", path.display()),
         ));
     }
+    enforce_total_operation_deadline(Some(deadline))?;
     gate.write_all(token)
 }
 
@@ -3409,6 +3410,10 @@ fn private_peer_start_refusal(
 impl ContainedProcessSession<'_> {
     pub(crate) fn lifecycle_process(&self) -> Option<&crate::agent_lifecycle::AgentProcessRecord> {
         self.lifecycle_process.as_ref()
+    }
+
+    pub(crate) fn operation_deadline(&self) -> Option<Instant> {
+        self.operation_deadline
     }
 
     /// Verify the kernel peer against the guardian's exact target PID, its

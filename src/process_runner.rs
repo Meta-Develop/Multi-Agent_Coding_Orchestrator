@@ -3013,7 +3013,7 @@ pub(crate) enum InteractiveProcessRead {
     Eof,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ProcessFailureEvidence {
     pub stdout: CapturedBytes,
     pub stderr: CapturedBytes,
@@ -3172,16 +3172,18 @@ impl ProcessRunError {
         profile: SideEffectConfinementProfileKind,
     ) -> Option<ProcessFailureEvidence> {
         matches!(self, Self::SetupTimeout { .. } | Self::TeeConflict { .. }).then(|| {
-            ProcessFailureEvidence {
-                stdout: CapturedBytes::default(),
-                stderr: CapturedBytes::default(),
-                process_tree: ProcessTreeEvidence::Unverified(
-                    ContainmentBackend::SystemdUserService,
-                ),
-                side_effects: SideEffectConfinementEvidence::Unverified(profile),
-                process_error: None,
-                stdin_error: None,
-            }
+            self.pre_release_rollback_evidence()
+                .cloned()
+                .unwrap_or_else(|| ProcessFailureEvidence {
+                    stdout: CapturedBytes::default(),
+                    stderr: CapturedBytes::default(),
+                    process_tree: ProcessTreeEvidence::Unverified(
+                        ContainmentBackend::SystemdUserService,
+                    ),
+                    side_effects: SideEffectConfinementEvidence::Unverified(profile),
+                    process_error: None,
+                    stdin_error: None,
+                })
         })
     }
 
@@ -3200,7 +3202,9 @@ impl ProcessRunError {
 
     pub(crate) fn pre_release_rollback_evidence(&self) -> Option<&ProcessFailureEvidence> {
         let source = match self {
-            Self::ProcessOwnership { source, .. } | Self::IoSetup { source, .. } => source,
+            Self::ProcessOwnership { source, .. }
+            | Self::IoSetup { source, .. }
+            | Self::SetupTimeout { source, .. } => source,
             _ => return None,
         };
         source
@@ -3853,13 +3857,17 @@ fn run_process_cancellable_with_interaction(
                 &spec.label,
                 "pre-start owner callback rollback",
             );
-            return Err(start_gate_rollback_failure(
-                &mut child,
-                &spec.label,
-                command_display,
-                error,
-                cleanup,
-            ));
+            return Err(ProcessRunError::IoSetup {
+                label: spec.label.clone(),
+                command: command_display,
+                source: pre_release_rollback_source(
+                    &mut child,
+                    &spec.label,
+                    "pre-start owner callback rollback",
+                    error,
+                    cleanup,
+                ),
+            });
         }
     }
     let mut lifecycle_process = None;
@@ -3871,11 +3879,28 @@ fn run_process_cancellable_with_interaction(
         ) {
             Ok(pid) => pid,
             Err(source) => {
+                let timed_out_behind_gate = source.kind() == std::io::ErrorKind::TimedOut
+                    && operation_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && attached_process_tree.start_gate_context().is_some();
                 let cleanup = attached_process_tree.cleanup(
                     &mut child,
                     &spec.label,
                     "agent lifecycle PID capture rollback",
                 );
+                if timed_out_behind_gate {
+                    return Err(ProcessRunError::SetupTimeout {
+                        label: spec.label.clone(),
+                        command: command_display,
+                        phase: "agent lifecycle PID capture",
+                        source: pre_release_rollback_source(
+                            &mut child,
+                            &spec.label,
+                            "agent lifecycle PID capture rollback",
+                            source.to_string(),
+                            cleanup,
+                        ),
+                    });
+                }
                 let cleanup_error = append_error(
                     cleanup.error,
                     wait_for_child_cleanup(
@@ -5015,14 +5040,14 @@ fn terminate_unowned_child(child: &mut Child, label: &str) -> Option<String> {
     error
 }
 
-fn start_gate_rollback_failure(
+fn pre_release_rollback_source(
     child: &mut Child,
     label: &str,
-    command: String,
+    phase: &str,
     error: String,
     cleanup: TreeCleanup,
-) -> ProcessRunError {
-    let wait_error = wait_for_child_cleanup(child, label, "pre-start owner callback rollback");
+) -> std::io::Error {
+    let wait_error = wait_for_child_cleanup(child, label, phase);
     let reaped = child.try_wait().ok().flatten().is_some();
     #[cfg(all(test, target_os = "linux"))]
     let reaped = reaped && !START_GATE_WAIT_UNPROVEN.with(std::cell::Cell::get);
@@ -5036,22 +5061,18 @@ fn start_gate_rollback_failure(
         ) => ProcessTreeEvidence::Unverified(backend),
     };
     let cleanup_error = append_error(cleanup.error, wait_error);
-    ProcessRunError::IoSetup {
-        label: label.to_string(),
-        command,
-        source: std::io::Error::other(PreReleaseRollbackFailure {
-            message: append_error(Some(error), cleanup_error.clone())
-                .unwrap_or_else(|| "pre-start owner callback failed".to_string()),
-            evidence: ProcessFailureEvidence {
-                stdout: CapturedBytes::default(),
-                stderr: CapturedBytes::default(),
-                process_tree,
-                side_effects: cleanup.side_effects,
-                process_error: cleanup_error,
-                stdin_error: None,
-            },
-        }),
-    }
+    std::io::Error::other(PreReleaseRollbackFailure {
+        message: append_error(Some(error), cleanup_error.clone())
+            .unwrap_or_else(|| format!("{phase} failed")),
+        evidence: ProcessFailureEvidence {
+            stdout: CapturedBytes::default(),
+            stderr: CapturedBytes::default(),
+            process_tree,
+            side_effects: cleanup.side_effects,
+            process_error: cleanup_error,
+            stdin_error: None,
+        },
+    })
 }
 
 fn wait_for_child_cleanup(child: &mut Child, label: &str, context: &str) -> Option<String> {

@@ -12288,6 +12288,7 @@ fn run_read_only_terminal_app_server_process_with_auth(
     };
     let cancellation = cancellation.child_scope();
     run_codex_interactive_process(process_spec, &cancellation, auth, controls, |session| {
+        let deadline = session.operation_deadline();
         let mut transport = codex_app_server::ContainedJsonLineTransport::new(session);
         // Read-only terminal roles have no approval authority, even if a hosted reviewer exists.
         let mut approval_requested = false;
@@ -12309,7 +12310,7 @@ fn run_read_only_terminal_app_server_process_with_auth(
             let task_id = identity.task_id.as_str();
             let mut forward = |request: &serde_json::Value| {
                 launch
-                    .forward_worker_request(run_id, task_id, request, &|| {
+                    .forward_worker_request_until(run_id, task_id, request, deadline, &|| {
                         cancellation.is_cancelled() || grant.is_some_and(|grant| grant.stopped())
                     })
                     .map_err(|error| error.to_string())
