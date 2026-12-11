@@ -556,6 +556,15 @@ impl AccountAdmissionLedger {
             .state
             .lock()
             .map_err(|_| AdmissionError::LedgerPoisoned)?;
+        self.reserve_locked(&mut state, request, required)
+    }
+
+    fn reserve_locked(
+        &self,
+        state: &mut LedgerState,
+        request: ReservationRequest,
+        required: u64,
+    ) -> Result<ReservationId, AdmissionError> {
         let windows = state
             .windows
             .get(&request.key)
@@ -601,9 +610,10 @@ impl AccountAdmissionLedger {
         Ok(id)
     }
 
-    /// Reserve a fallback on this ledger for the original assignment. Candidate evidence
-    /// is a prerequisite. The shared ledger still checks current windows, outstanding
-    /// holds and the final-acceptance reserve before returning a dispatch candidate.
+    /// Reserve a fallback on this ledger for the original assignment. Register the
+    /// affected account's current weekly evidence with `update_capacity` first.
+    /// Confirmation and the alternative hold share one lock so a concurrent
+    /// refresh cannot change the affected window between them.
     pub fn reserve_weekly_fallback(
         &self,
         context: &WeeklyExhaustionContext,
@@ -612,26 +622,64 @@ impl AccountAdmissionLedger {
         units: u64,
     ) -> Result<(WeeklyExhaustionEvaluation, Option<ReservationId>), AdmissionError> {
         let required = self.required_units(context.affected.role, purpose, units)?;
+        let max_age = context
+            .max_observation_age_secs
+            .min(self.policy.max_observation_age_secs);
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AdmissionError::LedgerPoisoned)?;
+        let mut status = context
+            .trusted_observation
+            .status(context.now_secs, max_age);
+        let mut known_reset_at_secs = None;
+        if let Some(observation) = context
+            .trusted_observation
+            .observation
+            .as_ref()
+            .filter(|obs| {
+                status == CapacityStatus::Exhausted && obs.window == AllowanceWindow::Weekly
+            })
+        {
+            status = CapacityStatus::Unknown;
+            if let Some(window) = state
+                .windows
+                .get(&context.affected.shared_key)
+                .and_then(|windows| windows.get(&AllowanceWindow::Weekly))
+            {
+                status = window.status(context.now_secs, max_age);
+                if window
+                    .last_observation
+                    .as_ref()
+                    .is_some_and(|latest| observation.observed_at_secs < latest.observed_at_secs)
+                {
+                    status = CapacityStatus::Stale;
+                }
+                known_reset_at_secs = window.known_reset_at_secs;
+            }
+        }
         let (mut evaluation, reservation) =
-            evaluate_weekly_exhaustion_with(context, |candidate| {
-                let status = candidate
-                    .trusted_status
-                    .status(context.now_secs, self.policy.max_observation_age_secs);
+            evaluate_weekly_exhaustion_with(context, status, known_reset_at_secs, |candidate| {
+                let status = candidate.trusted_status.status(context.now_secs, max_age);
                 let CapacityStatus::Available { remaining_units } = status else {
                     return Ok(None);
                 };
                 if remaining_units < required {
                     return Ok(None);
                 }
-                match self.reserve(ReservationRequest {
-                    assignment: assignment.clone(),
-                    key: candidate.shared_key.clone(),
-                    role: context.affected.role,
-                    purpose,
-                    units,
-                    decision_gates_intact: context.decision_gates_intact,
-                    now_secs: context.now_secs,
-                }) {
+                match self.reserve_locked(
+                    &mut state,
+                    ReservationRequest {
+                        assignment: assignment.clone(),
+                        key: candidate.shared_key.clone(),
+                        role: context.affected.role,
+                        purpose,
+                        units,
+                        decision_gates_intact: context.decision_gates_intact,
+                        now_secs: context.now_secs,
+                    },
+                    required,
+                ) {
                     Ok(reservation) => Ok(Some(reservation)),
                     Err(
                         AdmissionError::UnknownAllowance
@@ -857,8 +905,12 @@ pub struct WeeklyExhaustionEvaluation {
 /// Find the first eligible proposal in caller policy order. Dispatch requires a reservation
 /// on the selected entitlement and a claim where the authority uses a dispatch fence.
 pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyExhaustionEvaluation {
-    match evaluate_weekly_exhaustion_with(context, |_| Ok::<_, std::convert::Infallible>(Some(())))
-    {
+    let status = context
+        .trusted_observation
+        .status(context.now_secs, context.max_observation_age_secs);
+    match evaluate_weekly_exhaustion_with(context, status, None, |_| {
+        Ok::<_, std::convert::Infallible>(Some(()))
+    }) {
         Ok((evaluation, _)) => evaluation,
         Err(impossible) => match impossible {},
     }
@@ -866,11 +918,10 @@ pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyEx
 
 fn evaluate_weekly_exhaustion_with<R, E>(
     context: &WeeklyExhaustionContext,
+    status: CapacityStatus,
+    known_reset_at_secs: Option<u64>,
     mut admit: impl FnMut(&AlternativeRoute) -> Result<Option<R>, E>,
 ) -> Result<(WeeklyExhaustionEvaluation, Option<R>), E> {
-    let status = context
-        .trusted_observation
-        .status(context.now_secs, context.max_observation_age_secs);
     let weekly = context
         .trusted_observation
         .observation
@@ -885,11 +936,13 @@ fn evaluate_weekly_exhaustion_with<R, E>(
             None,
         ));
     }
-    let reset_at_secs = context
-        .trusted_observation
-        .observation
-        .as_ref()
-        .and_then(|observation| observation.reset_at_secs);
+    let reset_at_secs = known_reset_at_secs.or_else(|| {
+        context
+            .trusted_observation
+            .observation
+            .as_ref()
+            .and_then(|observation| observation.reset_at_secs)
+    });
     let checkpoint = context
         .verified_checkpoint_id
         .as_ref()
@@ -1831,6 +1884,85 @@ mod tests {
         assert_eq!(cost.coordinator_units, 110);
         assert_eq!(cost.failed_or_rework_units, 75);
         assert_eq!(cost.total_units, 110);
+    }
+
+    #[test]
+    fn weekly_fallback_expires_at_the_retained_reset_even_when_evidence_omits_it() {
+        let ledger = AccountAdmissionLedger::new(policy(0));
+        let mut context = exhaustion(ExhaustionStage::PreLaunch);
+        let candidate = &context.candidates[0];
+        ledger
+            .update_capacity(
+                candidate.shared_key.clone(),
+                AllowanceWindow::Weekly,
+                candidate.trusted_status.clone(),
+            )
+            .unwrap();
+        let assignment = request("workspace", ExecutionTierRole::Manager, 50).assignment;
+        let reserve = |context: &WeeklyExhaustionContext| {
+            ledger
+                .reserve_weekly_fallback(context, &assignment, ReservationPurpose::Standard, 50)
+                .unwrap()
+        };
+        let assert_blocked = |context: &WeeklyExhaustionContext, status| {
+            let (evaluation, reservation) = reserve(context);
+            assert_eq!(
+                evaluation.resolution,
+                ExhaustionResolution::NotConfirmed { status }
+            );
+            assert!(evaluation.warning.is_none());
+            assert!(reservation.is_none());
+        };
+
+        let mut known = context.trusted_observation.clone();
+        known.observation.as_mut().unwrap().reset_at_secs = Some(110);
+        let observation = context.trusted_observation.observation.as_mut().unwrap();
+        observation.observed_at_secs = 105;
+        observation.reset_at_secs = None;
+        context.now_secs = 109;
+        assert_blocked(&context, CapacityStatus::Unknown);
+
+        ledger
+            .update_capacity(key(), AllowanceWindow::Weekly, known)
+            .unwrap();
+        ledger
+            .update_capacity(
+                key(),
+                AllowanceWindow::Weekly,
+                context.trusted_observation.clone(),
+            )
+            .unwrap();
+        let (before_reset, reservation) = reserve(&context);
+        assert_eq!(before_reset.warning.unwrap().reset_at_secs, Some(110));
+        ledger.reconcile(reservation.unwrap(), 0, false).unwrap();
+
+        for now in [110, 111] {
+            context.now_secs = now;
+            assert_blocked(&context, CapacityStatus::Stale);
+        }
+
+        let mut current = context.trusted_observation.clone();
+        current.observation.as_mut().unwrap().observed_at_secs = 111;
+        ledger
+            .update_capacity(key(), AllowanceWindow::Weekly, current.clone())
+            .unwrap();
+        assert_blocked(&context, CapacityStatus::Stale);
+        context.trusted_observation = current;
+        let (after_refresh, reservation) = reserve(&context);
+        assert!(after_refresh.warning.is_some());
+        ledger.reconcile(reservation.unwrap(), 0, false).unwrap();
+
+        context.max_observation_age_secs = 100;
+        context.now_secs = 132;
+        assert_blocked(&context, CapacityStatus::Stale);
+
+        context.now_secs = 111;
+        let mut withdrawn = context.trusted_observation.clone();
+        withdrawn.observation = None;
+        ledger
+            .update_capacity(key(), AllowanceWindow::Weekly, withdrawn)
+            .unwrap();
+        assert_blocked(&context, CapacityStatus::Unknown);
     }
 
     #[test]
