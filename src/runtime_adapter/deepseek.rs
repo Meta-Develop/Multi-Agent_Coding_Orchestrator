@@ -1300,6 +1300,8 @@ mod tests {
     fn completed_fixture_sums_complete_usage_and_ignores_tool_status() {
         let bytes = fixture("completed.ndjson");
         let parsed = parse_event_stream(&bytes, Some("deepseek-v4-pro")).unwrap();
+        let workspace = fixture_workspace();
+        assert_eq!(parsed.cwd.as_deref(), Some(workspace.as_path()));
         assert!(parsed.completed);
         assert_eq!(parsed.reason_kind.as_deref(), Some("completed"));
         assert!(parsed.usage_complete);
@@ -1309,7 +1311,7 @@ mod tests {
         assert!(parsed
             .successful_reads
             .iter()
-            .any(|path| path == &fixture_workspace().join("README.md")));
+            .any(|path| path == &workspace.join("README.md")));
         assert!(run_completed(&bytes, Some("deepseek-v4-pro"), Some("high")));
     }
 

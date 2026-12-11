@@ -419,6 +419,10 @@ pub(super) fn parse_dotenv_mistral_key(bytes: &[u8]) -> Result<String> {
 /// Reads the explicit operator credential source with no-follow bounded safe parsing.
 /// There is no ambient fallback: absent `MARS_VIBE_CREDENTIAL_FILE` is `Ok(None)`.
 pub(super) fn load_credential() -> Result<Option<String>> {
+    #[cfg(all(test, target_os = "linux"))]
+    if super::vibe_tests::loopback_fixture_active() {
+        return Ok(Some(super::vibe_tests::LOOPBACK_FIXTURE_KEY.to_owned()));
+    }
     let source = match std::env::var_os(CREDENTIAL_FILE_ENV) {
         Some(source) => source,
         None => return Ok(None),

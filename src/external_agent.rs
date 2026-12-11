@@ -106,6 +106,8 @@ pub use vibe::{ProviderCapacityFailure, VibeUsageCapture};
 #[doc(hidden)]
 pub mod executor;
 pub(crate) mod gemini_bridge;
+#[cfg(all(test, target_os = "linux"))]
+mod grok_acp_journal_tests;
 mod grok_identity;
 mod grok_output;
 mod grok_progress;
@@ -836,13 +838,16 @@ impl BoundWorkerJournalAppend {
         let effective_sha256 = sha256_hex(prompt);
         target.prompt = staging.stage_worker_effective_prompt(&caller.cwd, prompt)?;
         let effective = HeldWorkerPrompt::open(&target.prompt, &effective_sha256)?;
-        *argv = runtime_adapter_argv(target)?;
-        let Some(SideEffectConfinementProfile::ExternalGrok(grok)) = profile.as_ref() else {
-            bail!("Grok effective prompt requires the qualified native profile");
-        };
-        *profile = Some(SideEffectConfinementProfile::ExternalGrok(
-            grok.clone().with_visible_read_only_file(&target.prompt),
-        ));
+        // ACP sends the checked bytes over stdio and needs no prompt-file mount.
+        if !grok_acp_stdio_protocol_selected(target) {
+            *argv = runtime_adapter_argv(target)?;
+            let Some(SideEffectConfinementProfile::ExternalGrok(grok)) = profile.as_ref() else {
+                bail!("Grok effective prompt requires the qualified native profile");
+            };
+            *profile = Some(SideEffectConfinementProfile::ExternalGrok(
+                grok.clone().with_visible_read_only_file(&target.prompt),
+            ));
+        }
         Ok(BoundGrokWorkerJournalLaunch {
             append: self,
             source,
@@ -954,6 +959,19 @@ fn prepare_grok_worker_journal_launch(
         .map(Some)
 }
 
+fn grok_acp_launch_prompt(
+    prompt: &[u8],
+    #[cfg(target_os = "linux")] journal: Option<&BoundGrokWorkerJournalLaunch>,
+) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    if journal.is_some_and(|binding| sha256_hex(prompt) != binding.effective_sha256) {
+        bail!("Grok ACP stdio prompt differs from the held Worker journal prompt");
+    }
+    Ok(std::str::from_utf8(prompt)
+        .context("Grok ACP stdio prompt is not valid UTF-8")?
+        .to_owned())
+}
+
 #[cfg(target_os = "linux")]
 fn record_grok_journal_custody_failure(report: &mut ExternalAgentRun, error: &anyhow::Error) {
     // Original native spend is already retained. Refuse completion without
@@ -981,6 +999,17 @@ mod grok_worker_journal_binding_tests {
         ProtectedWorktreeControls,
         ExternalOutputStaging,
     )> {
+        fixture_for_protocol(crate::runtime_adapter::GrokInteractionProtocol::HeadlessStreamingJson)
+    }
+
+    pub(super) fn fixture_for_protocol(
+        protocol: crate::runtime_adapter::GrokInteractionProtocol,
+    ) -> Result<(
+        tempfile::TempDir,
+        ExternalAgentCommand,
+        ProtectedWorktreeControls,
+        ExternalOutputStaging,
+    )> {
         let (temp, mut spec, controls) = worker_journal_append_binding_tests::fixture();
         let run = format!(
             "grok-journal-{}",
@@ -1000,11 +1029,15 @@ mod grok_worker_journal_binding_tests {
         };
         crate::account_authority::admit_grok_run_account_binding(&run, Some(account.clone()));
         spec.program = PathBuf::from("/pinned/grok");
+        let mut adapter = RuntimeAdapterConfig::defaults(RuntimeId::Grok);
+        if protocol == crate::runtime_adapter::GrokInteractionProtocol::AcpStdio {
+            spec.program = temp.path().join("grok-acp-fixture");
+            adapter.grok_interaction_protocol = protocol;
+            adapter.argument_template = crate::runtime_adapter::grok::GROK_ACP_RUNTIME_DESCRIPTOR
+                .immutable_argument_template();
+        }
         spec = spec
-            .with_runtime_adapter(
-                RuntimeId::Grok,
-                RuntimeAdapterConfig::defaults(RuntimeId::Grok),
-            )
+            .with_runtime_adapter(RuntimeId::Grok, adapter)
             .with_model_selection(Some("grok-4.7".into()), Some("xhigh".into()))
             .with_agent_lifecycle(temp.path(), "worker", &run, "worker")
             .with_agent_parent("parent")
@@ -1049,22 +1082,23 @@ mod grok_worker_journal_binding_tests {
         Ok((temp, spec, controls, staging))
     }
 
-    fn profile(
+    pub(super) fn profile(
         spec: &ExternalAgentCommand,
         controls: &ProtectedWorktreeControls,
     ) -> Result<Option<SideEffectConfinementProfile>> {
         let journal = &controls.exact_writable_artifact_files[0];
-        Ok(Some(SideEffectConfinementProfile::ExternalGrok(
-            ExternalGrokProfile::read_write(&spec.cwd)
-                .with_hidden_root(spec.cwd.join(".mars"))
-                .with_visible_read_only_file(&spec.prompt)
-                .with_visible_read_only_file(spec.output_schema.as_ref().unwrap())
-                .with_visible_read_only_root(journal.path.parent().unwrap())
-                .with_visible_read_write_file_capability(
-                    &journal.path,
-                    std::sync::Arc::clone(&journal.held_file),
-                )?,
-        )))
+        let mut profile = ExternalGrokProfile::read_write(&spec.cwd)
+            .with_hidden_root(spec.cwd.join(".mars"))
+            .with_visible_read_only_file(spec.output_schema.as_ref().unwrap())
+            .with_visible_read_only_root(journal.path.parent().unwrap())
+            .with_visible_read_write_file_capability(
+                &journal.path,
+                std::sync::Arc::clone(&journal.held_file),
+            )?;
+        if !grok_acp_stdio_protocol_selected(spec) {
+            profile = profile.with_visible_read_only_file(&spec.prompt);
+        }
+        Ok(Some(SideEffectConfinementProfile::ExternalGrok(profile)))
     }
 
     fn nested_fixture() -> Result<(
@@ -1100,7 +1134,7 @@ mod grok_worker_journal_binding_tests {
         Ok((temp, spec, controls, staging))
     }
 
-    fn seal_profile(
+    pub(super) fn seal_profile(
         temp: &Path,
         binding: &mut BoundGrokWorkerJournalLaunch,
         profile: &mut Option<SideEffectConfinementProfile>,
@@ -1601,7 +1635,6 @@ fn bind_worker_journal_append_operation(
         spec.verified_writable_capabilities(RuntimeId::Grok)?;
         spec.verify_grok_run_account_binding(&identity.run_id)?;
         if !matches!(profile, Some(SideEffectConfinementProfile::ExternalGrok(_)))
-            || grok_acp_stdio_protocol_selected(spec)
             || &*argv != runtime_adapter_argv(spec)?.as_slice()
         {
             bail!("Grok worker journal appender requires the exact qualified native argv/profile");
@@ -8617,22 +8650,6 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     };
-    let grok_acp_prompt = if grok_acp_stdio_protocol_selected(&target_spec) {
-        match String::from_utf8(prompt.clone()) {
-            Ok(prompt) => Some(prompt),
-            Err(_) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_external_error(
-                    &mut report,
-                    "Grok ACP stdio prompt is not valid UTF-8".to_string(),
-                );
-                return report;
-            }
-        }
-    } else {
-        None
-    };
-
     if runtime == ExternalExecutionRuntime::Verified
         && spec.codex_run_account_binding.is_some()
         && program_trust != ExternalProgramTrust::TrustedSystemCodex
@@ -8959,8 +8976,8 @@ fn run_external_agent_runtime_inner(
     } else {
         None
     };
-    // Grok reads the prompt by pathname. Prepare its helper and held effective
-    // prompt before credential-profile binding and the actual sandbox preflight.
+    // Bind the exact helper and effective prompt before credential-profile
+    // binding, sandbox preflight, and the ACP prompt snapshot.
     #[cfg(target_os = "linux")]
     let (prompt, side_effect_profile, mut grok_worker_journal) = {
         let mut prompt = prompt;
@@ -9004,6 +9021,22 @@ fn run_external_agent_runtime_inner(
             report.command = command_display(&resolved_program, &argv);
         }
         (prompt, profile, binding)
+    };
+    let grok_acp_prompt = if grok_acp_stdio_protocol_selected(&target_spec) {
+        match grok_acp_launch_prompt(
+            &prompt,
+            #[cfg(target_os = "linux")]
+            grok_worker_journal.as_ref(),
+        ) {
+            Ok(prompt) => Some(prompt),
+            Err(error) => {
+                report.duration_ms = duration_millis(started.elapsed());
+                record_external_error(&mut report, error.to_string());
+                return report;
+            }
+        }
+    } else {
+        None
     };
     let mut bound_grok_credentials = None;
     let side_effect_profile = match (grok_credentials.as_ref(), side_effect_profile) {
@@ -9476,7 +9509,7 @@ fn run_external_agent_runtime_inner(
         let mut prompt = prompt;
         let mut profile = side_effect_profile;
         let bound = if spec.invocation == ExternalAgentInvocation::Grok {
-            // Already sealed with its effective pathname prompt and credential
+            // Already sealed with its effective prompt and credential
             // profile before Grok preflight. Never augment it a second time.
             Ok(None)
         } else if matches!(

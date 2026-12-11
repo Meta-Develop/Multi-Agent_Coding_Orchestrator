@@ -393,6 +393,24 @@ mod tests {
     }
 
     #[test]
+    fn gemini_release_cannot_supply_response_usage_or_identity() -> Result<()> {
+        let command = command();
+        let mut p = protocol(&command);
+        send(&mut p, event("admission", 1))?;
+        let mut forged = observation(1);
+        forged.kind = "release".into();
+        forged.released = false;
+        forged.envelope_sha256 = None;
+        assert!(send(&mut p, forged).is_err());
+        assert!(p.stopped);
+        assert!(!p.evidence.provider_released);
+        assert!(p.evidence.tokens.is_none());
+        assert!(p.evidence.complete_usage().is_none());
+        assert!(p.evidence.observed_model_for_command(&command).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn gemini_forged_terminal_and_complete_claim_without_counters_are_rejected() -> Result<()> {
         let command = command();
         let mut p = protocol(&command);

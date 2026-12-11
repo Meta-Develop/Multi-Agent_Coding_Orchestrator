@@ -1554,6 +1554,14 @@ where
         || terminal_usage
             .as_ref()
             .is_some_and(|usage| usage.usage_is_incomplete || usage.cost_is_partial);
+    // The native terminal can contradict the requested model. It cannot
+    // resolve a missing client acknowledgement or attest served effort.
+    if let Some(requested_model) = turn.requested_model.as_deref() {
+        model_tracker.ambiguous_during_prompt |= prompt_result_meta
+            .as_ref()
+            .and_then(|meta| meta.get("modelId"))
+            .is_some_and(|model| model.as_str() != Some(requested_model));
+    }
     let resolution_status =
         model_tracker.resolution_status(prompt_acknowledged, truncated, usage_incomplete);
     let client_resolved = model_tracker.client_resolved();
@@ -5067,6 +5075,32 @@ mod tests {
             Some(expected.canonical_value())
         );
         assert!(prompt.pointer("/params/_meta/jsonSchema").is_none());
+    }
+
+    #[test]
+    fn terminal_model_contradiction_refuses_identity_without_losing_usage() {
+        for model in [json!("grok-4.6"), json!({"unexpected": "grok-4.7"})] {
+            let mut messages = current_format_messages(
+                Vec::new(),
+                fixture_config_options(),
+                Vec::new(),
+                "untrusted prose",
+            );
+            let mut terminal = prompt_ack_with_structured(json!({"accepted": true}));
+            terminal["id"] = json!(5);
+            terminal["result"]["_meta"]["modelId"] = model;
+            *messages.last_mut().unwrap() = terminal;
+            let (result, _) =
+                run_requested(messages, "grok-4.7", "xhigh", Some(publication_schema()));
+            let evidence = result.expect("contradictory terminal retains evidence");
+            assert_eq!(
+                grok_acp_execution_identity_publication_status(&evidence),
+                GrokAcpIdentityPublicationStatus::ConflictingEvidence
+            );
+            let usage = evidence.terminal_usage.expect("terminal usage retained");
+            assert!(!usage.usage_is_incomplete);
+            assert!(usage.projected.is_some());
+        }
     }
 
     #[test]

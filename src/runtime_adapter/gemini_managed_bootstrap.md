@@ -50,7 +50,9 @@ actual model label, while publication fails. The response projection exposes
 no served effort. Under owner policy dated 2026-11-02 this absence alone is not
 a refusal, but the current model-only bootstrap does not render any explicit
 thinking setting. An effort request therefore remains unsupported and cannot
-qualify completion until it is bound to the actual launch configuration.
+reach account authority acquisition. Launch also requires a syntactically
+valid explicit model ID and an active command-bound live token grant for both
+workspace modes.
 Requested configuration is never reported as served effort.
 
 Supervised settlement reports complete private input/output/total usage and the
