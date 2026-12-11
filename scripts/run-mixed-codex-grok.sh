@@ -21,6 +21,20 @@ mkdir -p -- "$OUT"
 OUT=$(cd -- "$OUT" && pwd -P)
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
+# Older builds route unknown verbs to literal execution. Query only root help
+# and require both entries in its top-level command list before issuing verbs.
+if ! "$mars" --help >"$OUT/mars-help.txt" 2>"$OUT/mars-help.stderr" ||
+  ! awk '
+    in_commands && !/^  / { exit }
+    /^Commands:$/ { in_commands = 1; next }
+    in_commands && /^  plan([[:blank:]]|$)/ { plan = 1 }
+    in_commands && /^  run([[:blank:]]|$)/ { run = 1 }
+    END { exit !(plan && run) }
+  ' "$OUT/mars-help.txt"; then
+  echo 'Mixed-plan CLI preflight failed. Root --help must advertise top-level plan and run commands. Inspect mars-help.txt and mars-help.stderr, and use mars built from the reviewed checkout.' >&2
+  exit 1
+fi
+
 # Durable state binds the exact config bytes. Fail before any provider launch
 # if a reserialized copy points at an already-bound shared state domain.
 if ! "$mars" machine-global status --config "$base/machine-global.json" --json \

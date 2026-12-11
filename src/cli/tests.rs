@@ -118,6 +118,20 @@ args = sys.argv[1:]
 with open(os.environ['CALLS'], 'a') as calls:
     calls.write(json.dumps(args) + '\n')
 mode = os.environ['MODE']
+if args == ['--help']:
+    print('Multi-Agent Runtime System\n\nUsage: mars <COMMAND>\n\nCommands:')
+    print('  doctor          Report read-only host prerequisites')
+    print('  machine-global  Manage machine-global claims')
+    if mode == 'old-binary':
+        print('  supervise       Run opt-in supervisor-of-orchestrators plans')
+    else:
+        print('  plan            Validate or generate an execution plan')
+        if mode != 'missing-run':
+            print('  run             Execute an instruction, plan, or goal')
+    print('\nOptions:\n  -h, --help      Print help')
+    if mode == 'missing-run':
+        print('\n  run             An example outside the command list')
+    sys.exit(8 if mode == 'failed-help' else 0)
 def change_routing(plan, mismatch):
     policy = plan['resolved_routing_policy']
     assessment = plan['task_routing_assessment']
@@ -137,11 +151,13 @@ if args[:2] == ['machine-global', 'status']:
 if args == ['--version']:
     print('source_revision=fixture')
     sys.exit(0)
+if mode == 'old-binary' and args[0] in ('plan', 'run'):
+    sys.exit('unexpected legacy literal execution')
 assert args[0] == 'plan', args
 if args[1] == '--from-goal':
     if mode == 'bad-goal': sys.exit(10)
     plan = json.loads(pathlib.Path(os.environ['GENERATED']).read_text())
-    if mode == 'old-binary':
+    if mode == 'old-plan-shape':
         plan.pop('task_routing_assessment')
         plan['assignments'][0]['notes'] = 'old paired goal lowering'
     if mode == 'bad-binding':
@@ -188,6 +204,9 @@ sys.exit(7)
     for (mode, code, launches) in [
         ("compatible", 7, true),
         ("old-binary", 1, false),
+        ("missing-run", 1, false),
+        ("failed-help", 1, false),
+        ("old-plan-shape", 1, false),
         ("bad-binding", 1, false),
         ("captured-paired", 1, false),
         ("override", 1, false),
@@ -215,11 +234,12 @@ sys.exit(7)
     ] {
         let out = root.join(mode);
         let launch = out.join("launch.json");
+        let calls = root.join(format!("{mode}-calls.jsonl"));
         let output = std::process::Command::new("bash")
             .arg(root.join("scripts/run-mixed-codex-grok.sh"))
             .env("PATH", &path)
             .env("MODE", mode)
-            .env("CALLS", root.join(format!("{mode}-calls.jsonl")))
+            .env("CALLS", &calls)
             .env("GENERATED", root.join("generated.json"))
             .env("PAIRED_GENERATED", root.join("paired-generated.json"))
             .env("LAUNCH", &launch)
@@ -242,6 +262,14 @@ sys.exit(7)
         );
         assert_eq!(launch.exists(), launches, "{mode}");
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if matches!(mode, "old-binary" | "missing-run" | "failed-help") {
+            assert!(stderr.contains("Root --help must advertise"), "{stderr}");
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap(),
+                "[\"--help\"]\n",
+                "{mode}"
+            );
+        }
         assert!(
             !stderr.contains("too many values to unpack"),
             "{mode}: {stderr}"

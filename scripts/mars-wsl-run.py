@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plan or launch MARS through an explicit WSL2 distro; Python 3.9+, stdlib only.
 
-Plans perform no host probes. Execution, Windows path translation and version
+Plans perform no host probes. Execution, Windows path translation and guest
 probes are injectable so offline callers never need Windows, WSL or MARS.
 """
 
@@ -11,6 +11,9 @@ import os
 import re
 import subprocess
 import sys
+
+
+FLAT_COMMANDS = frozenset(('run', 'plan', 'status', 'collect', 'resume', 'feedback', 're-audit'))
 
 
 class Refusal(ValueError):
@@ -110,6 +113,20 @@ def probe_parity(distro, windows_mars, wsl_mars, run):
     return (probe_output(run, [windows_mars, '--version']),
             probe_output(run, ['wsl.exe', '--distribution', distro, '--exec',
                                wsl_mars, '--version']))
+
+
+def check_guest_command(distro, wsl_mars, name, run):
+    output = probe_output(run, ['wsl.exe', '--distribution', distro, '--exec',
+                                wsl_mars, '--help'])
+    _, _, commands = ('\n' + output.replace('\r\n', '\n')).partition('\nCommands:\n')
+    # Clap indents command rows by two spaces and description continuations further.
+    row = re.compile(r'  ' + re.escape(name) + r'(?: {2,}.*)?')
+    for line in commands.split('\n'):
+        if not line.startswith('  '):
+            break
+        if row.fullmatch(line):
+            return
+    raise Refusal(f'WSL MARS root help does not advertise {name}; install a build with this command')
 
 
 def version_identity(value):
@@ -301,6 +318,8 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
         if not matches:
             emit_warning(stderr, 'version_mismatch_allowed',
                          'Diagnostic version mismatch override is active', windows=native, wsl=guest)
+        if arguments[0] in FLAT_COMMANDS:
+            check_guest_command(args.distro, wsl_mars, arguments[0], run)
         return run(planned).returncode
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
         print(json.dumps({'schema': 1, 'level': 'error', 'error': str(error)},

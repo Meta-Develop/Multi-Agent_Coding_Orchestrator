@@ -7,13 +7,19 @@ from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 SPEC = importlib.util.spec_from_file_location(
     'mars_wsl_run', Path(__file__).resolve().parents[1] / 'mars-wsl-run.py')
 RUN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUN)
+
+
+FLAT_COMMANDS = ('run', 'plan', 'status', 'collect', 'resume', 'feedback', 're-audit')
+MODERN_HELP = ('Usage: mars [OPTIONS] <COMMAND>\n\nCommands:\n'
+               + ''.join(f'  {name:<10}  Command description\n' for name in FLAT_COMMANDS)
+               + '\nOptions:\n  -h, --help  Print help\n')
 
 
 def version_output(binary='mars', version='0.3.0', revision='a' * 40, state='clean'):
@@ -28,7 +34,7 @@ class LauncherTests(unittest.TestCase):
                                     side_effect=AssertionError('Real subprocess refused'))
         self.process_mock = self.process.start()
         self.addCleanup(self.process.stop)
-        self.run = Mock(return_value=SimpleNamespace(returncode=0))
+        self.run = Mock(return_value=SimpleNamespace(returncode=0, stdout=MODERN_HELP))
         self.translate = Mock(return_value='/mnt/c/projects/example')
         self.parity = Mock(return_value=(version_output('mars'), version_output('mars')))
 
@@ -250,6 +256,7 @@ class LauncherTests(unittest.TestCase):
             SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
             SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
             SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
+            SimpleNamespace(returncode=0, stdout=MODERN_HELP),
             SimpleNamespace(returncode=23)]
         with patch.object(RUN, 'os', SimpleNamespace(name='nt')), \
                 patch.object(RUN.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True):
@@ -264,6 +271,8 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(calls[2].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
             '--exec', 'mars', '--version'])
         self.assertEqual(calls[3].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+            '--exec', 'mars', '--help'])
+        self.assertEqual(calls[4].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
             '--cd', '/mnt/q/custom repo', '--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT,
             'mars-wsl-run', '/mnt/q/custom repo', 'mars', '--state-dir', state] + arguments)
         for call in calls:
@@ -496,6 +505,58 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('Delegate=yes', RUN.SCOPE_SCRIPT)
         self.assertIn('DBUS_SESSION_BUS_ADDRESS', RUN.SCOPE_SCRIPT)
         self.assertIn('ordinary non-root', RUN.SCOPE_SCRIPT)
+
+    def test_matching_older_builds_refuse_unadvertised_flat_commands(self):
+        identity = version_output(version='0.2.0')
+        old_help = ('Usage: mars [OPTIONS] <COMMAND>\n\nCommands:\n'
+                    '  doctor  Inspect run plan status collect resume feedback re-audit\n'
+                    '          run  Continued description\n'
+                    '  runner  A different command\n'
+                    '\nOptions:\n  run  An unrelated row\n')
+        guest = ['wsl.exe', '--distribution', 'ExampleLinux', '--exec', 'mars']
+        for name in FLAT_COMMANDS:
+            with self.subTest(command=name):
+                runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=identity),
+                                           SimpleNamespace(returncode=0, stdout=identity),
+                                           SimpleNamespace(returncode=0, stdout=old_help)])
+                code, _, errors = self.cli(arguments=[name, 'plan.json', '--runtime', 'fake'],
+                                           run=runner, parity_probe=RUN.probe_parity)
+                self.assertEqual(code, 1)
+                self.assertIn(f'root help does not advertise {name}', errors[0]['error'])
+                self.assertEqual(runner.call_args_list, [
+                    call(['mars.exe', '--version'], capture=True, timeout=10),
+                    call(guest + ['--version'], capture=True, timeout=10),
+                    call(guest + ['--help'], capture=True, timeout=10)])
+
+    def test_advertised_flat_commands_launch_with_bound_guest_and_literal_argv(self):
+        mars = '/opt/mars tools/bin/mars'
+        prefix = ['wsl.exe', '--distribution', 'ExampleLinux']
+        for name in FLAT_COMMANDS:
+            with self.subTest(command=name):
+                arguments = [name, "plans/my 'plan';$(id).json", '--runtime', 'fake']
+                runner = Mock(side_effect=[SimpleNamespace(returncode=0,
+                                                           stdout=MODERN_HELP.replace('\n', '\r\n')),
+                                           SimpleNamespace(returncode=23)])
+                code, _, errors = self.cli(arguments=arguments, extra=['--wsl-mars', mars], run=runner)
+                self.assertEqual((code, errors), (23, []))
+                repo = '/srv/projects/example'
+                scoped = ['/bin/sh', '-c', RUN.SCOPE_SCRIPT, 'mars-wsl-run', repo] if name == 'run' else []
+                self.assertEqual(runner.call_args_list, [
+                    call(prefix + ['--exec', mars, '--help'], capture=True, timeout=10),
+                    call(prefix + ['--cd', repo, '--exec'] + scoped + [mars] + arguments)])
+
+    def test_hidden_supervise_does_not_require_advertisement(self):
+        arguments = ['supervise', 'run', 'plan.json', '--runtime', 'fake']
+        self.assertEqual(self.cli(arguments=arguments)[0], 0)
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0][-len(arguments):], arguments)
+
+    def test_failed_guest_help_probe_refuses_launch(self):
+        runner = Mock(return_value=SimpleNamespace(returncode=1, stdout=MODERN_HELP))
+        code, _, errors = self.cli(arguments=['run', 'plan.json'], run=runner)
+        self.assertEqual(code, 1)
+        self.assertIn('Probe failed', errors[0]['error'])
+        runner.assert_called_once()
 
     def test_bad_forwarded_repo_or_controls_refused_before_translation(self):
         for arguments in ([], ['doctor', '--repo', '/elsewhere'],
