@@ -5299,7 +5299,7 @@ mod tests {
         );
         drop(lock);
         assert_eq!(
-            store.owner_of(".mars").expect("fixture owner").owner,
+            store.owner_of(".maco").expect("fixture owner").owner,
             Some("o1-worktree-cleanup".to_string())
         );
 
