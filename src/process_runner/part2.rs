@@ -1175,10 +1175,8 @@ impl AttachedProcessTree {
                                     cancellation,
                                     label,
                                     command,
-                                    || {
-                                        unit.revalidate_native_start_entry()?;
-                                        check_authority()
-                                    },
+                                    || unit.revalidate_native_start_entry(),
+                                    &mut check_authority,
                                     |deadlines| {
                                         unit.signal_start_gate(&mut gate, deadlines, cancellation)
                                     },

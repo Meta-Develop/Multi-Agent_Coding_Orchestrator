@@ -8640,8 +8640,17 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         released_semantic_intents,
         semantic_release_errors,
     } = planned_scheduler_resources.clone();
-    let final_primary_integrity_failed = match primary_run_baseline.as_ref() {
-        Some(baseline) => match supervisor_primary_worktree_snapshot(&repo, execution_runtime) {
+    let final_primary_snapshot = primary_run_baseline.as_ref().map(|baseline| {
+        // The bounded final integrity snapshot still needs to run after scheduler cancellation.
+        let _integrity_scope =
+            bind_worker_coordinator(current_worker_coordinator(), &ProcessCancellation::new());
+        (
+            baseline,
+            supervisor_primary_worktree_snapshot(&repo, execution_runtime),
+        )
+    });
+    let final_primary_integrity_failed = match final_primary_snapshot {
+        Some((baseline, snapshot)) => match snapshot {
             Ok(final_snapshot) => {
                 if let Some(error) = final_snapshot.inspection_problem() {
                     collected.findings.push(Finding {

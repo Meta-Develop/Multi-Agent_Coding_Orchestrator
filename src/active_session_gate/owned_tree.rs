@@ -1,8 +1,6 @@
-#[cfg(target_os = "linux")]
-use super::ensure_setup_budget;
 use super::{
-    ensure_not_cancelled, process_ownership_error, FixedProcessDeadline, ProcessCancellation,
-    ProcessDeadlines, ProcessRunError, ProcessSpec, POLL_INTERVAL,
+    ensure_not_cancelled, ensure_setup_budget, process_ownership_error, FixedProcessDeadline,
+    ProcessCancellation, ProcessDeadlines, ProcessRunError, ProcessSpec, POLL_INTERVAL,
 };
 #[cfg(target_os = "linux")]
 use crate::active_session_gate::coordinator::{ActiveSessionWorker, WorkerDirective};
@@ -102,7 +100,8 @@ impl ActiveSessionAdmission {
         cancellation: &ProcessCancellation,
         label: &str,
         command: &str,
-        mut revalidate: impl FnMut() -> io::Result<()>,
+        revalidate_entry: impl Fn() -> io::Result<()>,
+        mut validate_authority: impl FnMut() -> io::Result<()>,
         mut release: impl FnMut(&ProcessDeadlines) -> io::Result<()>,
     ) -> Result<io::Result<()>, ProcessRunError> {
         let phase = "active-session start gate";
@@ -110,7 +109,7 @@ impl ActiveSessionAdmission {
             ensure_not_cancelled(cancellation, label, command, phase)?;
             deadlines.fixed.ensure_budget(label, command, phase)?;
             ensure_setup_budget(deadlines.setup(), label, command, phase)?;
-            if let Err(error) = revalidate() {
+            if let Err(error) = revalidate_entry() {
                 return Ok(Err(error));
             }
             // A hold observed after the expensive custody check requires another
@@ -120,6 +119,11 @@ impl ActiveSessionAdmission {
                 .is_zero()
             {
                 continue;
+            }
+            // Authority can change during observation. Validate it after fresh clear
+            // evidence, outside the coordinator lock, then recheck admission at release.
+            if let Err(error) = validate_authority() {
+                return Ok(Err(error));
             }
             let mut signal = || {
                 ensure_not_cancelled(cancellation, label, command, phase)?;
@@ -149,15 +153,26 @@ impl ActiveSessionAdmission {
         deadlines: &mut ProcessDeadlines,
     ) -> Result<Duration, ProcessRunError> {
         let phase = "active-session admission";
-        let check_budget = |fixed: FixedProcessDeadline| {
-            ensure_not_cancelled(cancellation, label, command, phase)?;
-            fixed.ensure_budget(label, command, phase)
-        };
         let fixed = deadlines.fixed;
-        let interrupted = || cancellation.is_cancelled() || fixed.expired_at(Instant::now());
-        let mut held_at = None;
+        let check_budget = |elapsed| {
+            ensure_not_cancelled(cancellation, label, command, phase)?;
+            fixed.ensure_budget(label, command, phase)?;
+            ensure_setup_budget(elapsed, label, command, phase)
+        };
+        let mut held_at: Option<Instant> = None;
         loop {
-            check_budget(deadlines.fixed)?;
+            let elapsed = if held_at.is_none() {
+                deadlines.elapsed
+            } else {
+                None
+            };
+            let interrupted = || {
+                let now = Instant::now();
+                cancellation.is_cancelled()
+                    || fixed.expired_at(now)
+                    || elapsed.is_some_and(|deadline| now >= deadline)
+            };
+            check_budget(elapsed)?;
             let ready = match self {
                 Self::Supervised(coordinator) => coordinator
                     .refresh_interruptible(true, &interrupted)
@@ -173,7 +188,7 @@ impl ActiveSessionAdmission {
                     })
                 }
             };
-            check_budget(deadlines.fixed)?;
+            check_budget(elapsed)?;
             let ready = ready.map_err(|source| {
                 process_ownership_error(label.to_owned(), command.to_owned(), source)
             })?;
@@ -185,7 +200,7 @@ impl ActiveSessionAdmission {
             held_at.get_or_insert_with(Instant::now);
             let next_poll = Instant::now() + self.poll_interval();
             loop {
-                check_budget(deadlines.fixed)?;
+                check_budget(None)?;
                 let remaining = next_poll.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -221,17 +236,18 @@ fn start_gate_revalidates_authority_after_an_admission_hold() {
         FixtureTable(Mutex::new(VecDeque::from([
             "protected-fixture",
             "ordinary-fixture",
+            "ordinary-fixture",
         ]))),
     )
     .unwrap();
     let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(gate)));
     let worker = coordinator.register_worker().unwrap();
-    let admission = ActiveSessionAdmission::Supervised(coordinator);
+    let admission = ActiveSessionAdmission::Supervised(Arc::clone(&coordinator));
     let mut deadlines = ProcessDeadlines {
         elapsed: None,
         fixed: FixedProcessDeadline::default(),
     };
-    let validated = Cell::new(false);
+    let package_checks = Cell::new(0);
     let result = admission.release(
         Some(&worker),
         &mut deadlines,
@@ -239,12 +255,15 @@ fn start_gate_revalidates_authority_after_an_admission_hold() {
         "fixture",
         "fixture",
         || {
-            if validated.replace(true) {
-                return Err(io::Error::other(
-                    "fixture authority changed during the hold",
-                ));
-            }
+            package_checks.set(package_checks.get() + 1);
             Ok(())
+        },
+        || {
+            assert_eq!(package_checks.get(), 2);
+            assert!(coordinator.permits_dispatch().unwrap());
+            Err(io::Error::other(
+                "fixture authority changed during the hold",
+            ))
         },
         |_| panic!("changed authority must not release the target"),
     );
