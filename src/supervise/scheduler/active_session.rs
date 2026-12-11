@@ -1,68 +1,58 @@
-use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use super::AssignmentExecutionOutcome;
-use crate::active_session_gate::{record_event, ActiveSessionGate, GateObservation};
+use crate::active_session_gate::{
+    coordinator::{bind_worker_coordinator, ActiveSessionCoordinator},
+    EVENT_PATH,
+};
+use crate::artifacts::ArtifactFileDisposition;
 use crate::process_runner::ProcessCancellation;
+use crate::supervise::{
+    supervisor_active_session_detector, with_supervisor_artifacts, SharedSupervisorArtifacts,
+};
 
 pub(super) const ACTIVE_SESSION_CANCELLATION_POLL: Duration = Duration::from_millis(100);
 pub(super) const ACTIVE_SESSION_ADMISSION_POLL: Duration = Duration::from_millis(10);
 
-#[derive(Default)]
-struct SchedulerActiveSessionState {
-    held: bool,
-    spawn_held_recorded: bool,
-}
-
-impl SchedulerActiveSessionState {
-    fn observe(
-        &mut self,
-        run_dir: &Path,
-        observation: GateObservation,
-        active_count: usize,
-        has_pending_dispatch: bool,
-    ) -> Result<()> {
-        let record = |kind| {
-            record_event(run_dir, kind, observation.match_count, active_count)
-                .with_context(|| format!("failed to record supervisor {kind} event"))
-        };
-        if observation.permitted {
-            if self.held {
-                record("active_session_cleared")?;
-                *self = Self::default();
-            }
-        } else {
-            if !self.held {
-                record("active_session_detected")?;
-                self.held = true;
-            }
-            if has_pending_dispatch && !self.spawn_held_recorded {
-                record("spawn_held")?;
-                self.spawn_held_recorded = true;
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(super) struct SchedulerActiveSessionGate<'a> {
-    detector: ActiveSessionGate,
-    run_dir: &'a Path,
-    state: SchedulerActiveSessionState,
+pub(super) struct SchedulerActiveSessionGate<'a, 'writer> {
+    coordinator: Arc<ActiveSessionCoordinator>,
+    artifacts: &'a Mutex<SharedSupervisorArtifacts<'writer>>,
     next_check: Instant,
 }
 
-impl<'a> SchedulerActiveSessionGate<'a> {
-    pub(super) fn from_env(run_dir: &'a Path) -> Option<Self> {
+impl<'a, 'writer> SchedulerActiveSessionGate<'a, 'writer> {
+    pub(super) fn configured(
+        artifacts: &'a Mutex<SharedSupervisorArtifacts<'writer>>,
+    ) -> Option<Self> {
         Some(Self {
-            detector: ActiveSessionGate::from_env()?,
-            run_dir,
-            state: SchedulerActiveSessionState::default(),
+            coordinator: Arc::new(ActiveSessionCoordinator::new(
+                supervisor_active_session_detector()?,
+            )),
+            artifacts,
             next_check: Instant::now(),
+        })
+    }
+
+    pub(super) fn coordinator(&self) -> Arc<ActiveSessionCoordinator> {
+        Arc::clone(&self.coordinator)
+    }
+
+    pub(super) fn drain_events(&self) -> Result<()> {
+        let events = self.coordinator.take_events()?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        with_supervisor_artifacts(self.artifacts, |writer, _| {
+            for event in events {
+                writer
+                    .append_json_line(EVENT_PATH, &event, ArtifactFileDisposition::PrivateEvidence)
+                    .context("failed to persist active-session receipt")?;
+            }
+            Ok(())
         })
     }
 
@@ -70,34 +60,32 @@ impl<'a> SchedulerActiveSessionGate<'a> {
         self.next_check.saturating_duration_since(Instant::now())
     }
 
-    pub(super) fn observe(
-        &mut self,
-        active_count: usize,
-        has_pending_dispatch: bool,
-    ) -> Result<()> {
-        let observation = self.detector.check();
-        self.next_check = Instant::now() + self.detector.poll_interval();
-        self.state.observe(
-            self.run_dir,
-            observation,
-            active_count,
-            has_pending_dispatch,
-        )
+    pub(super) fn observe(&mut self, has_pending_dispatch: bool) -> Result<()> {
+        self.coordinator.refresh(has_pending_dispatch)?;
+        self.next_check = Instant::now() + self.coordinator.poll_interval();
+        self.drain_events()
     }
 
-    pub(super) fn permits_dispatch(
-        &mut self,
-        active_count: usize,
-        cancellation: &ProcessCancellation,
-    ) -> Result<bool> {
+    pub(super) fn ready_after_acknowledgements(&self) -> Result<bool> {
+        Ok(self.coordinator.permits_dispatch()?)
+    }
+
+    pub(super) fn verify_finished(&self) -> Result<()> {
+        Ok(self.coordinator.verify_finished()?)
+    }
+
+    pub(super) fn permits_dispatch(&mut self, cancellation: &ProcessCancellation) -> Result<bool> {
         Self::ensure_not_cancelled(cancellation)?;
-        // A hold can only clear on a new observation. Every new dispatch
-        // outside a hold also needs a fresh check.
-        if !self.state.held || self.time_until_check().is_zero() {
-            self.observe(active_count, true)?;
+        // While held, poll at the configured cadence. A newly opened
+        // latch still needs a fresh detector check for the next dispatch.
+        if !self.time_until_check().is_zero() && !self.coordinator.permits_dispatch()? {
+            self.coordinator.submit_spawn_held()?;
+            return Ok(false);
         }
+        self.observe(true)?;
         Self::ensure_not_cancelled(cancellation)?;
-        Ok(!self.state.held)
+        self.coordinator.submit_spawn_held()?;
+        Ok(self.coordinator.permits_dispatch()?)
     }
 
     pub(super) fn ensure_not_cancelled(cancellation: &ProcessCancellation) -> Result<()> {
@@ -131,11 +119,11 @@ impl<'a> SchedulerActiveSessionGate<'a> {
             match finished.recv_timeout(timeout) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) if cancellation.is_cancelled() => {
-                    return Ok(())
+                    return Ok(());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if self.time_until_check().is_zero() {
-                        self.observe(1, has_pending_dispatch)?;
+                        self.observe(has_pending_dispatch)?;
                     }
                 }
             }
@@ -143,91 +131,18 @@ impl<'a> SchedulerActiveSessionGate<'a> {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn active_session_gate_scheduler_rechecks_before_releasing_held_dispatch() -> Result<()> {
-    use std::fs;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-
-    use serde_json::Value;
-
-    use crate::active_session_gate::{
-        ActiveSessionGateConfig, DetectorConfig, ProcessTableProvider,
-    };
-
-    #[derive(Clone, Default)]
-    struct FixtureTable(Arc<AtomicBool>);
-
-    impl ProcessTableProvider for FixtureTable {
-        fn process_basenames(&self) -> std::io::Result<Vec<String>> {
-            let basename = if self.0.load(Ordering::SeqCst) {
-                "protected-fixture"
-            } else {
-                "ordinary-fixture"
-            };
-            Ok(vec![basename.to_owned()])
-        }
-    }
-
-    let run_dir = tempfile::tempdir()?;
-    let fixture = FixtureTable::default();
-    let detector = ActiveSessionGate::with_process_table(
-        ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
-            basenames: vec!["protected-fixture".to_owned()],
-        }),
-        fixture.clone(),
-    )?;
-    let mut gate = SchedulerActiveSessionGate {
-        detector,
-        run_dir: run_dir.path(),
-        state: SchedulerActiveSessionState::default(),
-        next_check: Instant::now(),
-    };
-    let cancellation = ProcessCancellation::new();
-
-    assert!(gate.permits_dispatch(0, &cancellation)?);
-    fixture.0.store(true, Ordering::SeqCst);
-    gate.observe(1, true)?;
-    gate.observe(1, true)?;
-    gate.next_check = Instant::now() + Duration::from_secs(60);
-    fixture.0.store(false, Ordering::SeqCst);
-    assert!(!gate.permits_dispatch(0, &cancellation)?);
-
-    let cancelled = cancellation.child_scope();
-    cancelled.cancel();
-    assert!(gate.wait_for_next_check(&cancelled).is_err());
-    assert!(gate.state.held);
-    gate.next_check = Instant::now();
-    assert!(gate.permits_dispatch(0, &cancellation)?);
-
-    let events = fs::read_to_string(run_dir.path().join("active-session-gate.jsonl"))?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<serde_json::Result<Vec<_>>>()?;
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[0]["kind"], "active_session_detected");
-    assert_eq!(events[0]["match_count"], 1);
-    assert_eq!(events[1]["kind"], "spawn_held");
-    assert_eq!(events[1]["worker_count"], 1);
-    assert_eq!(events[2]["kind"], "active_session_cleared");
-    assert_eq!(events[2]["match_count"], 0);
-    Ok(())
-}
-
 pub(super) fn execute_with_serial_active_session_monitor(
-    gate: Option<&mut SchedulerActiveSessionGate<'_>>,
+    gate: Option<&mut SchedulerActiveSessionGate<'_, '_>>,
     cancellation: &ProcessCancellation,
     has_pending_dispatch: bool,
     execute: impl FnOnce() -> Result<AssignmentExecutionOutcome>,
 ) -> Result<(AssignmentExecutionOutcome, Result<()>)> {
+    let _worker_gate = bind_worker_coordinator(gate.as_ref().map(|gate| gate.coordinator()));
     let Some(gate) = gate else {
         return Ok((execute()?, Ok(())));
     };
-    // Keep serial assignment execution on the caller's thread so its bound
-    // routing, runtime, and input context stays in scope.
+    // Keep assignment execution on the caller's thread so its previously
+    // bound routing, runtime and input context stays in scope.
     thread::scope(|scope| {
         let (finished, completion) = mpsc::channel();
         let monitor = thread::Builder::new()
@@ -241,11 +156,9 @@ pub(super) fn execute_with_serial_active_session_monitor(
             .context("failed to start supervisor active-session monitor")?;
         let outcome = execute();
         drop(finished);
-        let monitor_result = monitor.join().unwrap_or_else(|_| {
-            Err(anyhow::anyhow!(
-                "supervisor active-session monitor panicked"
-            ))
-        });
+        let monitor_result = monitor
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("supervisor active-session monitor panicked")));
         Ok((outcome?, monitor_result))
     })
 }

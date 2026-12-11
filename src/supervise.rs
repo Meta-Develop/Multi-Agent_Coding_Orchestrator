@@ -767,6 +767,41 @@ pub struct SupervisorRunOptions {
     pub machine_global_retention: Option<crate::machine_global::MachineGlobalRetentionBinding>,
 }
 
+thread_local! {
+    static SUPERVISOR_ACTIVE_SESSION_DETECTOR:
+        RefCell<Option<Arc<crate::active_session_gate::ActiveSessionGate>>> =
+        const { RefCell::new(None) };
+}
+
+/// Configure protected-session detection for synchronous supervisor calls in
+/// this scope, including their follow-up runs. An explicit detector takes
+/// precedence over environment configuration. Use
+/// `ActiveSessionGate::with_process_table` to inject an offline detector.
+pub fn with_supervisor_active_session_gate<T>(
+    detector: crate::active_session_gate::ActiveSessionGate,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Arc<crate::active_session_gate::ActiveSessionGate>>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUPERVISOR_ACTIVE_SESSION_DETECTOR.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+
+    let _restore = Restore(
+        SUPERVISOR_ACTIVE_SESSION_DETECTOR.with(|slot| slot.replace(Some(Arc::new(detector)))),
+    );
+    run()
+}
+
+fn supervisor_active_session_detector() -> Option<Arc<crate::active_session_gate::ActiveSessionGate>>
+{
+    SUPERVISOR_ACTIVE_SESSION_DETECTOR
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| crate::active_session_gate::ActiveSessionGate::from_env().map(Arc::new))
+}
+
 // Keep the CLI's placement decision through the cascade. The scheduler copies
 // the held root into its WorktreeManager before starting assignment threads.
 #[derive(Clone)]

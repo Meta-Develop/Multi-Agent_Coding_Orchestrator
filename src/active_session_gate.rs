@@ -24,6 +24,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub(crate) mod coordinator;
+
+pub(crate) const EVENT_PATH: &str = "active-session-gate.jsonl";
+
 const DEFAULT_POLL: Duration = Duration::from_secs(1);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_POLL: Duration = Duration::from_secs(60);
@@ -344,8 +348,8 @@ fn check_hook(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)
     }
 }
 
-/// Append one timestamped event from the runtime's fixed transition vocabulary.
-/// The run directory must already exist.
+/// Append one timestamped event to a standalone diagnostic directory.
+/// Artifact-managed runs must submit receipts through their coordinator.
 pub fn record_event(
     run_dir: &Path,
     kind: &str,
@@ -403,7 +407,7 @@ pub fn record_event(
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file = options.open(run_dir.join("active-session-gate.jsonl"))?;
+    let mut file = options.open(run_dir.join(EVENT_PATH))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(

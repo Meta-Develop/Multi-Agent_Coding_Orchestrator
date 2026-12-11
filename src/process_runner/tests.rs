@@ -935,6 +935,7 @@ fn private_channel_unknown_target_never_claims_exit() {
     let mut session = ContainedProcessSession {
         lifecycle_process: None,
         active_session_clock: None,
+        wall_deadline: None,
         peer_binding: Some((pid, start.clone(), temp.path().to_path_buf())),
         private_target: None,
         label: "private-channel unknown target fixture".into(),
@@ -998,6 +999,7 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
     let session = |peer_binding| ContainedProcessSession {
         lifecycle_process: None,
         active_session_clock: None,
+        wall_deadline: None,
         peer_binding,
         private_target: None,
         label: "private peer guard fixture".into(),
@@ -6927,6 +6929,68 @@ fn sandbox_property_probe_never_signals_reaped_leader_group() {
         witness_status.is_none(),
         "reaped leader's group was signalled"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn active_session_admission_expires_with_a_bound_detector() {
+    use crate::active_session_gate::{
+        coordinator::{bind_worker_coordinator, ActiveSessionCoordinator},
+        ActiveSessionGate, DetectorConfig, ProcessTableProvider,
+    };
+
+    struct ProtectedSession;
+    impl ProcessTableProvider for ProtectedSession {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            Ok(vec!["synthetic-game".into()])
+        }
+    }
+
+    let mut config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+        basenames: vec!["synthetic-game".into()],
+    });
+    config.poll_interval = Duration::from_millis(1);
+    let detector = ActiveSessionGate::with_process_table(config, ProtectedSession).unwrap();
+    let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
+    coordinator.refresh(true).unwrap();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()));
+    let now = Instant::now();
+    let earlier = now + Duration::from_millis(25);
+    let later = now + Duration::from_secs(5);
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("started");
+    let spec = ProcessSpec::shell(
+        "active-session deadline fixture",
+        Shell::UnixSh,
+        "touch started",
+        directory.path(),
+        128,
+    )
+    .with_timeout(Some(Duration::from_secs(10)))
+    .with_absolute_deadline(later)
+    .with_active_session_wall_deadline(earlier)
+    .with_active_session_wall_deadline(later);
+    let mut deadlines = ProcessDeadlines::new(&spec, now).unwrap();
+    deadlines
+        .extend_for_hold(Duration::from_secs(60), "fixture", "sh")
+        .unwrap();
+    assert_eq!(deadlines.elapsed, Some(now + Duration::from_secs(70)));
+    assert_eq!(deadlines.setup(), Some(earlier));
+
+    let result = run_process(spec);
+    assert!(
+        matches!(
+            result,
+            Err(ProcessRunError::SetupTimeout {
+                phase: "active-session admission",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(Instant::now() < later);
+    assert!(!marker.exists());
+    coordinator.verify_finished().unwrap();
 }
 
 #[cfg(target_os = "linux")]

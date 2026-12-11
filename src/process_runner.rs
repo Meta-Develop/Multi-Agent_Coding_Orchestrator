@@ -56,7 +56,7 @@ use crate::pinned_exec;
 use crate::pinned_exec::PINNED_EXEC_DESCRIPTOR_NAME;
 
 use crate::{
-    active_session_gate::ActiveSessionGateConfig,
+    active_session_gate::{coordinator::ActiveSessionWorker, ActiveSessionGateConfig},
     agent_lifecycle::{
         authorize_process_launch_before_spawn, AgentLaunchMetadata, AgentRegistry, MARS_RUN_ID_ENV,
         MARS_TASK_ID_ENV,
@@ -2493,6 +2493,7 @@ pub struct ProcessSpec {
     pub timeout: Option<Duration>,
     /// An enclosing operation may already have spent part of its budget preparing this spec.
     absolute_deadline: Option<Instant>,
+    active_session_wall_deadline: Option<Instant>,
     active_session_gate_config: Option<ActiveSessionGateConfig>,
     active_session_gate_run_dir: Option<PathBuf>,
     pub stdout: StreamCapture,
@@ -2584,6 +2585,7 @@ impl ProcessSpec {
             pinned_direct: None,
             timeout: None,
             absolute_deadline: None,
+            active_session_wall_deadline: None,
             active_session_gate_config: None,
             active_session_gate_run_dir: None,
             stdout: StreamCapture::bounded(capture_limit_bytes),
@@ -2628,6 +2630,7 @@ impl ProcessSpec {
             pinned_direct: None,
             timeout: None,
             absolute_deadline: None,
+            active_session_wall_deadline: None,
             active_session_gate_config: None,
             active_session_gate_run_dir: None,
             stdout: StreamCapture::bounded(capture_limit_bytes),
@@ -2812,9 +2815,17 @@ impl ProcessSpec {
         self
     }
 
-    fn operation_deadline(&self, started: Instant) -> Result<Option<Instant>, ProcessRunError> {
-        let relative = self
-            .timeout
+    /// Enforces a fixed provider or transport cutoff even while the owned tree is held.
+    pub fn with_active_session_wall_deadline(mut self, deadline: Instant) -> Self {
+        self.active_session_wall_deadline = Some(
+            self.active_session_wall_deadline
+                .map_or(deadline, |previous| previous.min(deadline)),
+        );
+        self
+    }
+
+    fn elapsed_deadline(&self, started: Instant) -> Result<Option<Instant>, ProcessRunError> {
+        self.timeout
             .map(|timeout| {
                 started.checked_add(timeout).ok_or_else(|| {
                     setup_timeout_error(
@@ -2825,11 +2836,19 @@ impl ProcessSpec {
                     )
                 })
             })
-            .transpose()?;
-        Ok(match (relative, self.absolute_deadline) {
-            (Some(relative), Some(absolute)) => Some(relative.min(absolute)),
-            (relative, absolute) => relative.or(absolute),
-        })
+            .transpose()
+    }
+
+    fn wall_deadline(&self) -> Option<Instant> {
+        earliest_deadline(self.absolute_deadline, self.active_session_wall_deadline)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn operation_deadline(&self, started: Instant) -> Result<Option<Instant>, ProcessRunError> {
+        Ok(earliest_deadline(
+            self.elapsed_deadline(started)?,
+            self.wall_deadline(),
+        ))
     }
 
     pub fn with_stdout(mut self, stdout: StreamCapture) -> Self {
@@ -2850,7 +2869,7 @@ impl ProcessSpec {
     }
 
     /// Places active-session receipts in an existing standalone run artifact directory.
-    /// Supervised launches normally resolve this directory from their lifecycle identity.
+    /// A bound supervisor records receipts through its own artifact writer.
     pub fn with_active_session_gate_run_dir(mut self, run_dir: impl Into<PathBuf>) -> Self {
         self.active_session_gate_run_dir = Some(run_dir.into());
         self
@@ -3593,9 +3612,14 @@ fn run_process_cancellable_with_interaction(
             ),
         });
     }
-    let admission_hold = active_session.as_ref().map_or(Ok(Duration::ZERO), |gate| {
-        gate.wait(cancellation, &spec.label, &command_display)
-    })?;
+    let mut deadlines = ProcessDeadlines::new(&spec, started)?;
+    await_active_session_admission(
+        active_session.as_ref(),
+        cancellation,
+        &spec,
+        &command_display,
+        &mut deadlines,
+    )?;
     let reserved_mechanical_executor = match spec.take_mechanical_executor_proof() {
         Some(proof) => {
             Some(
@@ -3644,13 +3668,7 @@ fn run_process_cancellable_with_interaction(
         }
     }
     ensure_not_cancelled(cancellation, &spec.label, &command_display, "initial setup")?;
-    let mut operation_deadline = spec.operation_deadline(started)?;
-    extend_active_session_deadline(
-        &mut operation_deadline,
-        admission_hold,
-        &spec.label,
-        &command_display,
-    )?;
+    let operation_deadline = deadlines.setup();
     let mut timings = PhaseTimings::new(
         started,
         operation_deadline,
@@ -3780,8 +3798,9 @@ fn run_process_cancellable_with_interaction(
         cancellation,
         &spec,
         &command_display,
-        &mut operation_deadline,
+        &mut deadlines,
     )?;
+    let operation_deadline = deadlines.setup();
     timings.deadline = operation_deadline;
     timings.enter("spawn", Instant::now());
     ensure_setup_budget(
@@ -3791,12 +3810,57 @@ fn run_process_cancellable_with_interaction(
         "child spawn gate",
     )
     .map_err(|error| timings.timeout_context(error))?;
-    let mut child = command.spawn().map_err(|source| ProcessRunError::Spawn {
-        label: spec.label.clone(),
-        command: command_display.clone(),
-        current_dir: spec.current_dir.clone(),
-        source: with_phase_diagnostics(source, timings.snapshot(Instant::now())),
-    })?;
+    #[cfg(target_os = "linux")]
+    let group_worker = if prepared_process_tree.launches_active_session_group() {
+        register_active_session_worker(active_session.as_ref(), &spec.label, &command_display)?
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let group_worker = None;
+    let mut spawn = || {
+        command.spawn().map_err(|source| ProcessRunError::Spawn {
+            label: spec.label.clone(),
+            command: command_display.clone(),
+            current_dir: spec.current_dir.clone(),
+            source: with_phase_diagnostics(source, timings.snapshot(Instant::now())),
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let spawn_result = match (active_session.as_ref(), group_worker.as_deref()) {
+        // The private group and its inherited containment filter are installed in
+        // pre_exec. Publish the token and start the workload in one release.
+        (Some(admission), Some(worker)) => admission
+            .release(
+                worker,
+                &mut deadlines,
+                cancellation,
+                &spec.label,
+                &command_display,
+                |_| spawn(),
+            )
+            .and_then(|result| result),
+        _ => spawn(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let spawn_result = spawn();
+    let mut child = match spawn_result {
+        Ok(child) => child,
+        Err(error) => {
+            #[cfg(target_os = "linux")]
+            // A failed spawn never executed the workload.
+            if let Some(worker) = group_worker {
+                return Err(append_process_run_error_cleanup(
+                    error,
+                    retire_active_session_worker(worker)
+                        .err()
+                        .map(|source| source.to_string()),
+                ));
+            }
+            return Err(error);
+        }
+    };
+    let operation_deadline = deadlines.setup();
     #[cfg(test)]
     if let Some(marker) = env::var_os("MARS_TEST_AFTER_CHILD_SPAWN_MARKER") {
         if let Err(source) = fs::write(marker, b"spawned") {
@@ -3826,6 +3890,7 @@ fn run_process_cancellable_with_interaction(
             return Err(append_process_run_error_cleanup(error, cleanup));
         }
     };
+    attached_process_tree.active_session_worker = group_worker;
     if cancellation.is_cancelled() {
         return Err(cancel_attached_process(
             &mut attached_process_tree,
@@ -3895,17 +3960,32 @@ fn run_process_cancellable_with_interaction(
         ));
     }
     if let Some(prepare) = start_gate.as_mut() {
-        let context =
-            attached_process_tree
-                .start_gate_context()
-                .ok_or_else(|| ProcessRunError::IoSetup {
-                    label: spec.label.clone(),
-                    command: command_display.clone(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "pre-start owner callback requires strict Linux systemd containment",
+        let Some(context) = attached_process_tree.start_gate_context() else {
+            let cleanup = attached_process_tree.cleanup(
+                &mut child,
+                &spec.label,
+                "unsupported pre-start owner callback rollback",
+            );
+            let error = ProcessRunError::IoSetup {
+                label: spec.label.clone(),
+                command: command_display.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "pre-start owner callback requires strict Linux systemd containment",
+                ),
+            };
+            return Err(append_process_run_error_cleanup(
+                error,
+                append_error(
+                    cleanup.error,
+                    wait_for_child_cleanup(
+                        &mut child,
+                        &spec.label,
+                        "unsupported pre-start owner callback rollback",
                     ),
-                })?;
+                ),
+            ));
+        };
         if let Err(error) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(&context)))
                 .unwrap_or_else(|_| {
@@ -4052,14 +4132,20 @@ fn run_process_cancellable_with_interaction(
             cancellation,
             &spec,
             &command_display,
-            &mut operation_deadline,
+            &mut deadlines,
         )
         .and_then(|()| {
             attached_process_tree
-                .bind_active_session_tree(&mut child, operation_deadline, cancellation)
+                .bind_active_session_tree(&mut child, deadlines.setup(), cancellation)
                 .map_err(|source| {
                     process_ownership_error(spec.label.clone(), command_display.clone(), source)
-                })
+                })?;
+            attached_process_tree.active_session_worker = register_active_session_worker(
+                active_session.as_ref(),
+                &spec.label,
+                &command_display,
+            )?;
+            Ok(())
         });
         if let Err(error) = admission {
             if error.is_cancelled() || cancellation.is_cancelled() {
@@ -4085,8 +4171,9 @@ fn run_process_cancellable_with_interaction(
         &mut child,
         &spec.label,
         &command_display,
-        operation_deadline,
+        &mut deadlines,
         cancellation,
+        active_session.as_ref(),
     ) {
         Ok(process_tree) => process_tree,
         Err(error) => {
@@ -4096,7 +4183,8 @@ fn run_process_cancellable_with_interaction(
     };
     #[cfg(target_os = "linux")]
     if let Some(active_session) = active_session {
-        if let Err(source) = process_tree.start_active_session_monitor(active_session, cancellation)
+        if let Err(source) =
+            process_tree.start_active_session_monitor(active_session, cancellation, deadlines.wall)
         {
             let error =
                 process_ownership_error(spec.label.clone(), command_display.clone(), source);
@@ -4126,24 +4214,37 @@ fn run_process_cancellable_with_interaction(
     let (stdout_tee, stderr_tee) = prepared_tees.commit();
     let (mut input_writer, mut output_drainers) = match interaction {
         Some(handler) => {
-            let mut session = prepared_io
-                .start_interactive(
-                    &spec.label,
-                    cancellation,
-                    operation_deadline,
-                    spec.max_stdin_bytes,
-                    spec.stdout.max_bytes,
-                    spec.stderr.max_bytes,
-                    stdout_tee,
-                    stderr_tee,
-                )
-                .map_err(|source| ProcessRunError::IoSetup {
-                    label: spec.label.clone(),
-                    command: command_display.clone(),
-                    source,
-                })?;
+            let mut session = match prepared_io.start_interactive(
+                &spec.label,
+                cancellation,
+                deadlines.elapsed,
+                spec.max_stdin_bytes,
+                spec.stdout.max_bytes,
+                spec.stderr.max_bytes,
+                stdout_tee,
+                stderr_tee,
+            ) {
+                Ok(session) => session,
+                Err(source) => {
+                    let phase = "interactive I/O setup rollback";
+                    let cleanup = process_tree.cleanup(&mut child, false, &spec.label, phase);
+                    let error = ProcessRunError::IoSetup {
+                        label: spec.label.clone(),
+                        command: command_display.clone(),
+                        source,
+                    };
+                    return Err(append_process_run_error_cleanup(
+                        error,
+                        append_error(
+                            cleanup.error,
+                            wait_for_child_cleanup(&mut child, &spec.label, phase),
+                        ),
+                    ));
+                }
+            };
             session.lifecycle_process = lifecycle_process;
             session.active_session_clock = active_session_clock.clone();
+            session.wall_deadline = deadlines.wall;
             #[cfg(target_os = "linux")]
             if matches!(
                 spec.side_effects.kind(),
@@ -4216,9 +4317,13 @@ fn run_process_cancellable_with_interaction(
         let observed_at = Instant::now();
         #[cfg(test)]
         let observed_at = test_observed_at.unwrap_or(observed_at);
-        if active_session_clock
-            .as_ref()
-            .is_some_and(ActiveSessionClock::failed)
+        let wall_expired = deadlines
+            .wall
+            .is_some_and(|deadline| observed_at >= deadline);
+        if !wall_expired
+            && active_session_clock
+                .as_ref()
+                .is_some_and(ActiveSessionClock::failed)
         {
             let evidence = cleanup_after_wait_error(
                 &mut child,
@@ -4242,9 +4347,14 @@ fn run_process_cancellable_with_interaction(
         let loop_decision = process_loop_decision(
             status.is_some(),
             cancellation.is_cancelled(),
-            operation_deadline,
+            deadlines.elapsed,
             observed_at,
         );
+        let loop_decision = if wall_expired && loop_decision != ProcessLoopDecision::Cancel {
+            ProcessLoopDecision::Timeout
+        } else {
+            loop_decision
+        };
 
         if loop_decision == ProcessLoopDecision::Cancel {
             let cleanup =
@@ -4432,32 +4542,53 @@ fn await_active_session_admission(
     cancellation: &ProcessCancellation,
     spec: &ProcessSpec,
     command: &str,
-    deadline: &mut Option<Instant>,
+    deadlines: &mut ProcessDeadlines,
 ) -> Result<(), ProcessRunError> {
     if let Some(admission) = admission {
-        let held = admission.wait(cancellation, &spec.label, command)?;
-        extend_active_session_deadline(deadline, held, &spec.label, command)?;
+        admission.wait(cancellation, &spec.label, command, deadlines)?;
     }
     Ok(())
 }
 
-fn extend_active_session_deadline(
-    deadline: &mut Option<Instant>,
-    held: Duration,
-    label: &str,
-    command: &str,
-) -> Result<(), ProcessRunError> {
-    if let Some(previous) = deadline {
-        *previous = previous.checked_add(held).ok_or_else(|| {
-            setup_timeout_error(
-                label,
-                command,
-                "active-session admission",
-                "admission hold exceeds the platform Instant range",
-            )
-        })?;
+fn earliest_deadline(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
+    left.into_iter().chain(right).min()
+}
+
+struct ProcessDeadlines {
+    elapsed: Option<Instant>,
+    wall: Option<Instant>,
+}
+
+impl ProcessDeadlines {
+    fn new(spec: &ProcessSpec, started: Instant) -> Result<Self, ProcessRunError> {
+        Ok(Self {
+            elapsed: spec.elapsed_deadline(started)?,
+            wall: spec.wall_deadline(),
+        })
     }
-    Ok(())
+
+    fn setup(&self) -> Option<Instant> {
+        earliest_deadline(self.elapsed, self.wall)
+    }
+
+    fn extend_for_hold(
+        &mut self,
+        held: Duration,
+        label: &str,
+        command: &str,
+    ) -> Result<(), ProcessRunError> {
+        if let Some(previous) = &mut self.elapsed {
+            *previous = previous.checked_add(held).ok_or_else(|| {
+                setup_timeout_error(
+                    label,
+                    command,
+                    "active-session admission",
+                    "admission hold exceeds the platform Instant range",
+                )
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

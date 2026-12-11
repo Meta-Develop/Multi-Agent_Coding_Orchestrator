@@ -7337,6 +7337,7 @@ struct GrokVerifiedAccountSession {
 struct ClaudeVerifiedAccountSession {
     authority: crate::account_authority::ClaudeLaunchAuthority,
     deadline_unix_millis: u64,
+    wall_deadline: Instant,
     helper_registration_nonce: String,
     containment_owner: ClaudeContainmentOwnerBinding,
 }
@@ -7391,6 +7392,9 @@ fn prepare_verified_claude_account_session(
     lifecycle: &mut Option<LaunchLifecycleHandle>,
 ) -> Result<ClaudeVerifiedAccountSession> {
     let deadline_unix_millis = unix_deadline_millis(remaining)?;
+    let wall_deadline = deadline.min(active_session_deadline_from_unix_millis(
+        deadline_unix_millis,
+    ));
     let frozen = spec.claude_run_account_binding.as_ref();
     let authority = with_provider_launch_admission(spec, deadline, lifecycle, |admission| {
         crate::account_authority::claude::acquire_claude_launch_authority(
@@ -7413,9 +7417,23 @@ fn prepare_verified_claude_account_session(
     Ok(ClaudeVerifiedAccountSession {
         authority,
         deadline_unix_millis,
+        wall_deadline,
         helper_registration_nonce: private_parent_nonce()?,
         containment_owner: ClaudeContainmentOwnerBinding::new(),
     })
+}
+
+#[cfg(target_os = "linux")]
+fn active_session_deadline_from_unix_millis(deadline: u64) -> Instant {
+    // Sample the monotonic clock first so the projection cannot add sampling time to the lease.
+    let monotonic_now = Instant::now();
+    let wall_now = std::time::SystemTime::now();
+    let remaining = std::time::UNIX_EPOCH
+        .checked_add(Duration::from_millis(deadline))
+        .and_then(|deadline| deadline.duration_since(wall_now).ok());
+    remaining
+        .and_then(|remaining| monotonic_now.checked_add(remaining))
+        .unwrap_or(monotonic_now)
 }
 
 #[cfg(target_os = "linux")]
@@ -9206,6 +9224,8 @@ fn run_external_agent_runtime_inner(
             .apply_launch_environment(&mut external_environment);
     }
     #[cfg(target_os = "linux")]
+    let mut cursor_transport_wall_deadline = None;
+    #[cfg(target_os = "linux")]
     if let Some(session) = cursor_session.as_ref() {
         session
             .authority
@@ -9231,6 +9251,7 @@ fn run_external_agent_runtime_inner(
                     return report;
                 }
             };
+        cursor_transport_wall_deadline = Some(active_session_deadline_from_unix_millis(deadline));
         external_environment.insert(
             "MARS_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS".to_string(),
             deadline.to_string(),
@@ -9895,6 +9916,12 @@ fn run_external_agent_runtime_inner(
         // The runner carries this same admission deadline through containment
         // setup and the paused start gate, including time spent before dispatch.
         process_spec.with_absolute_deadline(started.checked_add(spec.timeout).unwrap_or(started))
+    } else {
+        process_spec
+    };
+    #[cfg(target_os = "linux")]
+    let process_spec = if let Some(session) = claude_session.as_ref() {
+        process_spec.with_active_session_wall_deadline(session.wall_deadline)
     } else {
         process_spec
     };
@@ -10624,8 +10651,12 @@ fn run_external_agent_runtime_inner(
                 return report;
             };
             let mut parent = None;
+            let wall_deadline = cursor_transport_wall_deadline
+                .map_or(cursor_operation_deadline, |deadline| {
+                    deadline.min(cursor_operation_deadline)
+                });
             let interactive = run_cursor_managed_process(
-                process_spec,
+                process_spec.with_active_session_wall_deadline(wall_deadline),
                 cancellation,
                 CursorManagedStart {
                     workspace: &target_spec.cwd,

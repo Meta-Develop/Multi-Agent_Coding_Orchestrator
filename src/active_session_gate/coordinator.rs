@@ -1,0 +1,328 @@
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    io,
+    marker::PhantomData,
+    rc::Rc,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, SystemTime},
+};
+
+use serde::Serialize;
+
+use super::{ActiveSessionGate, GateObservation};
+
+thread_local! {
+    static WORKER_COORDINATOR: RefCell<Option<Arc<ActiveSessionCoordinator>>> =
+        const { RefCell::new(None) };
+}
+
+/// Capture this on the assignment thread before creating runner or monitor
+/// threads. Forward the Arc explicitly across those thread boundaries.
+pub(crate) fn current_worker_coordinator() -> Option<Arc<ActiveSessionCoordinator>> {
+    WORKER_COORDINATOR.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) struct WorkerCoordinatorBinding {
+    previous: Option<Arc<ActiveSessionCoordinator>>,
+    thread_affine: PhantomData<Rc<()>>,
+}
+
+impl Drop for WorkerCoordinatorBinding {
+    fn drop(&mut self) {
+        WORKER_COORDINATOR.with(|slot| slot.replace(self.previous.take()));
+    }
+}
+
+pub(crate) fn bind_worker_coordinator(
+    coordinator: Option<Arc<ActiveSessionCoordinator>>,
+) -> WorkerCoordinatorBinding {
+    WorkerCoordinatorBinding {
+        previous: WORKER_COORDINATOR.with(|slot| slot.replace(coordinator)),
+        thread_affine: PhantomData,
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ActiveSessionEventKind {
+    ActiveSessionDetected,
+    ActiveSessionCleared,
+    SpawnHeld,
+    WorkersPaused,
+    WorkersResumed,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ActiveSessionEvent {
+    schema_version: u32,
+    timestamp: String,
+    kind: ActiveSessionEventKind,
+    match_count: usize,
+    worker_count: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerState {
+    Registered,
+    Running,
+    StopRequired,
+    Stopped,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkerDirective {
+    Run,
+    Stop,
+    Hold,
+    Resume,
+}
+
+#[derive(Default)]
+struct State {
+    observation: Option<GateObservation>,
+    spawn_held_recorded: bool,
+    workers: BTreeMap<u64, WorkerState>,
+    next_worker: u64,
+    unverified_cleanup: bool,
+    events: Vec<ActiveSessionEvent>,
+}
+
+impl State {
+    fn is_clear(&self) -> bool {
+        self.observation
+            .is_some_and(|observation| observation.permitted)
+    }
+
+    fn permits_dispatch(&self) -> bool {
+        self.is_clear()
+            && !self
+                .workers
+                .values()
+                .any(|state| matches!(state, WorkerState::StopRequired | WorkerState::Stopped))
+    }
+
+    fn event(&mut self, kind: ActiveSessionEventKind, worker_count: usize) -> io::Result<()> {
+        let timestamp = crate::orchestration_event::format_rfc3339_utc(SystemTime::now())
+            .map_err(io::Error::other)?;
+        self.events.push(ActiveSessionEvent {
+            schema_version: 1,
+            timestamp,
+            kind,
+            match_count: self
+                .observation
+                .map_or(0, |observation| observation.match_count),
+            worker_count,
+        });
+        Ok(())
+    }
+
+    fn released_worker_count(&self) -> usize {
+        self.workers
+            .values()
+            .filter(|&&state| state != WorkerState::Registered)
+            .count()
+    }
+
+    fn record_held_dispatch(&mut self) -> io::Result<()> {
+        if !self.permits_dispatch() && !self.spawn_held_recorded {
+            self.event(
+                ActiveSessionEventKind::SpawnHeld,
+                self.released_worker_count(),
+            )?;
+            self.spawn_held_recorded = true;
+        }
+        Ok(())
+    }
+
+    fn reset_held_dispatch(&mut self) {
+        if self.permits_dispatch() {
+            self.spawn_held_recorded = false;
+        }
+    }
+}
+
+/// One detector, hold latch and redacted receipt queue per supervisor run.
+/// Every released tree owes a verified stop and resume once a hold is observed.
+pub(crate) struct ActiveSessionCoordinator {
+    detector: Arc<ActiveSessionGate>,
+    state: Mutex<State>,
+}
+
+impl ActiveSessionCoordinator {
+    pub(crate) fn new(detector: Arc<ActiveSessionGate>) -> Self {
+        Self {
+            detector,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    fn state(&self) -> io::Result<MutexGuard<'_, State>> {
+        self.state
+            .lock()
+            .map_err(|_| io::Error::other("active-session coordinator state unavailable"))
+    }
+
+    fn operational_state(&self) -> io::Result<MutexGuard<'_, State>> {
+        let state = self.state()?;
+        if state.unverified_cleanup {
+            return Err(io::Error::other(
+                "active-session worker cleanup is unverified",
+            ));
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn poll_interval(&self) -> Duration {
+        self.detector.poll_interval()
+    }
+
+    /// Publish fresh evidence. An idle observation permits a verified thaw
+    /// but leaves dispatch closed until all stop/resume obligations resolve.
+    pub(crate) fn refresh(&self, has_pending_dispatch: bool) -> io::Result<GateObservation> {
+        let mut state = self.operational_state()?;
+        let observation = self.detector.check();
+        let was_blocked = state.observation.is_some_and(|old| !old.permitted);
+        state.observation = Some(observation);
+        if !observation.permitted {
+            for worker in state.workers.values_mut() {
+                if *worker == WorkerState::Running {
+                    *worker = WorkerState::StopRequired;
+                }
+            }
+            if !was_blocked {
+                let count = state.released_worker_count();
+                state.event(ActiveSessionEventKind::ActiveSessionDetected, count)?;
+            }
+        } else if was_blocked {
+            let count = state.released_worker_count();
+            state.event(ActiveSessionEventKind::ActiveSessionCleared, count)?;
+        }
+        state.reset_held_dispatch();
+        if has_pending_dispatch {
+            state.record_held_dispatch()?;
+        }
+        Ok(observation)
+    }
+
+    pub(crate) fn permits_dispatch(&self) -> io::Result<bool> {
+        Ok(self.operational_state()?.permits_dispatch())
+    }
+
+    /// Register while a contained tree still waits behind its start gate.
+    pub(crate) fn register_worker(self: &Arc<Self>) -> io::Result<ActiveSessionWorker> {
+        let mut state = self.operational_state()?;
+        let id = state.next_worker;
+        state.next_worker = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("active-session worker identity exhausted"))?;
+        state.workers.insert(id, WorkerState::Registered);
+        Ok(ActiveSessionWorker {
+            coordinator: Arc::clone(self),
+            id,
+        })
+    }
+
+    /// Buffer a redacted spawn-held receipt once per hold if admission is
+    /// closed. Stop and resume acknowledgements buffer their own receipts.
+    pub(crate) fn submit_spawn_held(&self) -> io::Result<()> {
+        self.operational_state()?.record_held_dispatch()
+    }
+
+    pub(crate) fn take_events(&self) -> io::Result<Vec<ActiveSessionEvent>> {
+        Ok(std::mem::take(&mut self.state()?.events))
+    }
+
+    pub(crate) fn verify_finished(&self) -> io::Result<()> {
+        if !self.operational_state()?.workers.is_empty() {
+            return Err(io::Error::other("active-session workers remain registered"));
+        }
+        Ok(())
+    }
+}
+
+/// Keep this token until the runner verifies that its tree has exited or
+/// completed cleanup. A dropped live token permanently closes dispatch.
+pub(crate) struct ActiveSessionWorker {
+    coordinator: Arc<ActiveSessionCoordinator>,
+    id: u64,
+}
+
+impl ActiveSessionWorker {
+    /// Invoke the bounded start-gate release only if dispatch still permits it.
+    /// The callback must not call the coordinator. On any callback failure,
+    /// retain the token through verified cleanup.
+    pub(crate) fn try_release<T>(&self, release: impl FnOnce() -> T) -> io::Result<Option<T>> {
+        let mut state = self.coordinator.operational_state()?;
+        if state.workers.get(&self.id) != Some(&WorkerState::Registered) {
+            return Err(io::Error::other("active-session worker already released"));
+        }
+        if !state.permits_dispatch() {
+            state.record_held_dispatch()?;
+            return Ok(None);
+        }
+        state.workers.insert(self.id, WorkerState::Running);
+        Ok(Some(release()))
+    }
+
+    pub(crate) fn directive(&self) -> io::Result<WorkerDirective> {
+        let state = self.coordinator.operational_state()?;
+        Ok(match state.workers.get(&self.id) {
+            Some(WorkerState::Running) => WorkerDirective::Run,
+            Some(WorkerState::StopRequired) => WorkerDirective::Stop,
+            Some(WorkerState::Stopped) if state.is_clear() => WorkerDirective::Resume,
+            Some(WorkerState::Stopped) => WorkerDirective::Hold,
+            _ => {
+                return Err(io::Error::other(
+                    "active-session worker has not been released",
+                ))
+            }
+        })
+    }
+
+    /// Call only after verifying the entire owned tree is stopped.
+    pub(crate) fn acknowledge_stopped(&self) -> io::Result<()> {
+        let mut state = self.coordinator.operational_state()?;
+        if state.workers.get(&self.id) != Some(&WorkerState::StopRequired) {
+            return Err(io::Error::other(
+                "active-session worker has no outstanding stop",
+            ));
+        }
+        state.workers.insert(self.id, WorkerState::Stopped);
+        state.event(ActiveSessionEventKind::WorkersPaused, 1)
+    }
+
+    /// Recheck the shared clear state, verify tree identity and thaw under the
+    /// same lock that publishes observations. The bounded callback must not
+    /// call the coordinator. A failed thaw leaves the obligation outstanding.
+    pub(crate) fn try_resume(&self, thaw: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+        let mut state = self.coordinator.operational_state()?;
+        if state.workers.get(&self.id) != Some(&WorkerState::Stopped) || !state.is_clear() {
+            return Ok(false);
+        }
+        thaw()?;
+        state.workers.insert(self.id, WorkerState::Running);
+        state.event(ActiveSessionEventKind::WorkersResumed, 1)?;
+        state.reset_held_dispatch();
+        Ok(true)
+    }
+
+    /// Retire the token after verified tree exit or cancellation/failure
+    /// cleanup. An unreleased token can also simply be dropped.
+    pub(crate) fn finish(self) -> io::Result<()> {
+        let mut state = self.coordinator.state()?;
+        state.workers.remove(&self.id);
+        state.reset_held_dispatch();
+        Ok(())
+    }
+}
+
+impl Drop for ActiveSessionWorker {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.coordinator.state() {
+            if let Some(worker) = state.workers.remove(&self.id) {
+                state.unverified_cleanup |= worker != WorkerState::Registered;
+            }
+        }
+    }
+}

@@ -24,6 +24,7 @@ mod authored_check_admission;
 mod preclaim;
 #[cfg(all(test, target_os = "linux"))]
 mod quarantine_tests;
+use crate::active_session_gate::coordinator::{bind_worker_coordinator, ActiveSessionCoordinator};
 use active_session::{
     execute_with_serial_active_session_monitor, SchedulerActiveSessionGate,
     ACTIVE_SESSION_ADMISSION_POLL, ACTIVE_SESSION_CANCELLATION_POLL,
@@ -2015,7 +2016,24 @@ fn run_serial_assignment_schedule(
     cancellation: &ProcessCancellation,
     serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
 ) -> Result<()> {
-    let mut active_session = SchedulerActiveSessionGate::from_env(context.run_dir);
+    let mut active_session = SchedulerActiveSessionGate::configured(context.artifacts);
+    let result = run_serial_assignment_schedule_with_gate(
+        context,
+        progress,
+        cancellation,
+        serial_semantic_warn_intents,
+        active_session.as_mut(),
+    );
+    finish_active_session_schedule(active_session.as_ref(), result)
+}
+
+fn run_serial_assignment_schedule_with_gate(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress,
+    cancellation: &ProcessCancellation,
+    serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
+    mut active_session: Option<&mut SchedulerActiveSessionGate<'_, '_>>,
+) -> Result<()> {
     let fallback_preclaim_evidence = progress
         .prepared_preclaim_decisions
         .is_none()
@@ -2057,8 +2075,8 @@ fn run_serial_assignment_schedule(
         let Some(index) = next else {
             bail!("supervisor scheduler could not select a hierarchy-ready pending assignment");
         };
-        if let Some(gate) = active_session.as_mut() {
-            if !gate.permits_dispatch(0, cancellation)? {
+        if let Some(gate) = active_session.as_deref_mut() {
+            if !gate.permits_dispatch(cancellation)? {
                 gate.wait_for_next_check(cancellation)?;
                 continue;
             }
@@ -2098,6 +2116,8 @@ fn run_serial_assignment_schedule(
                 .extend(pending.iter().copied());
             break;
         };
+        let worker_gate = active_session.as_ref().map(|gate| gate.coordinator());
+        let external_runner = bind_assignment_runner(context.external_runner, worker_gate);
         let execution = AssignmentExecutionContext {
             index,
             concurrent_mode: false,
@@ -2135,10 +2155,10 @@ fn run_serial_assignment_schedule(
             admission_commit: None,
             runtime_model_catalog: context.runtime_model_catalog,
             cancellation: cancellation.child_scope(),
-            external_runner: context.external_runner,
+            external_runner: &external_runner,
         };
         let (outcome, monitor_result) = execute_with_serial_active_session_monitor(
-            active_session.as_mut(),
+            active_session.as_deref_mut(),
             cancellation,
             pending.len() > 1,
             || {
@@ -2536,7 +2556,7 @@ fn run_concurrent_assignment_schedule(
     cancellation: &ProcessCancellation,
     semantic_block_gate: &SemanticBlockGate,
 ) -> Result<()> {
-    let mut active_session = SchedulerActiveSessionGate::from_env(context.run_dir);
+    let mut active_session = SchedulerActiveSessionGate::configured(context.artifacts);
     // This guard stays armed through the scope's implicit joins on unwind.
     let mut post_join_cleanup =
         ConcurrentOwnerCleanupGuard::new(context.budget_ledger, context.plan, cancellation);
@@ -2578,7 +2598,7 @@ fn run_concurrent_assignment_schedule(
                     && !cancellation.is_cancelled()
                     && gate.time_until_check().is_zero()
                 {
-                    gate.observe(active.len(), !stop_scheduling && !pending.is_empty())?;
+                    gate.observe(!stop_scheduling && !pending.is_empty())?;
                 }
             }
             poll_concurrent_admission_commit(context, &mut pending_admission, None)?;
@@ -2643,7 +2663,13 @@ fn run_concurrent_assignment_schedule(
                         break;
                     }
                     if let Some(gate) = active_session.as_mut() {
-                        if !gate.permits_dispatch(active.len(), cancellation)? {
+                        if !gate.permits_dispatch(cancellation)? {
+                            #[cfg(test)]
+                            observe_budget_admission_for_test(
+                                context.options.run_id.as_str(),
+                                "active_session_dispatch_held",
+                                &assignment.id,
+                            );
                             dispatch_held = true;
                             break;
                         }
@@ -2721,6 +2747,9 @@ fn run_concurrent_assignment_schedule(
                     let selected_authorizations =
                         crate::selection::routing_policy::captured_selected_authorizations();
                     let runtime_binding = super::runtime_executables::captured_binding();
+                    let worker_gate = active_session
+                        .as_ref()
+                        .map(SchedulerActiveSessionGate::coordinator);
                     #[cfg(all(test, target_os = "linux"))]
                     let cam_observe_fixture = captured_cam_observe_test_harness();
                     let spawn_result = thread::Builder::new().spawn_scoped(scope, move || {
@@ -2743,6 +2772,9 @@ fn run_concurrent_assignment_schedule(
                         );
                         let _runtime_binding_guard =
                             super::runtime_executables::install_captured(runtime_binding);
+                        let _worker_gate = bind_worker_coordinator(worker_gate.clone());
+                        let external_runner =
+                            bind_assignment_runner(context.external_runner, worker_gate);
                         let _completion = CompletionSignal {
                             index,
                             sender: completion_sender,
@@ -2752,6 +2784,12 @@ fn run_concurrent_assignment_schedule(
                         if take_abort_admission_commit_on_spawn(&context.options.run_id) {
                             panic!("injected admission-commit abort before notify");
                         }
+                        #[cfg(test)]
+                        observe_budget_admission_for_test(
+                            context.options.run_id.as_str(),
+                            "assignment_dispatching",
+                            &assignment.id,
+                        );
                         execute_supervisor_assignment(AssignmentExecutionContext {
                             index,
                             concurrent_mode: true,
@@ -2794,7 +2832,7 @@ fn run_concurrent_assignment_schedule(
                             admission_commit: Some(admission_commit),
                             runtime_model_catalog: context.runtime_model_catalog,
                             cancellation: assignment_cancellation,
-                            external_runner: context.external_runner,
+                            external_runner: &external_runner,
                         })
                     });
                     match spawn_result {
@@ -2901,7 +2939,10 @@ fn run_concurrent_assignment_schedule(
                 match completion_receiver.recv_timeout(gate.time_until_check().min(poll_cap)) {
                     Ok(index) => break index,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if gate.time_until_check().is_zero() || cancellation.is_cancelled() {
+                        if gate.time_until_check().is_zero()
+                            || cancellation.is_cancelled()
+                            || (dispatch_held && gate.ready_after_acknowledgements()?)
+                        {
                             continue 'schedule;
                         }
                         if pending_admission.is_some() {
@@ -3023,7 +3064,39 @@ fn run_concurrent_assignment_schedule(
     if result.is_ok() {
         post_join_cleanup.armed = false;
     }
-    result
+    finish_active_session_schedule(active_session.as_ref(), result)
+}
+
+fn finish_active_session_schedule(
+    gate: Option<&SchedulerActiveSessionGate<'_, '_>>,
+    result: Result<()>,
+) -> Result<()> {
+    match gate {
+        Some(gate) => {
+            let receipts = gate.drain_events();
+            result.and(receipts).and_then(|()| gate.verify_finished())
+        }
+        None => result,
+    }
+}
+
+fn bind_assignment_runner<'a>(
+    runner: &'a CancellableExternalRunner<'a>,
+    gate: Option<Arc<ActiveSessionCoordinator>>,
+) -> impl for<'review> Fn(
+    &ExternalAgentCommand,
+    &ProcessCancellation,
+    Option<ExternalPreActionReviewRuntime<'review>>,
+) -> ExternalAgentRun
+       + Send
+       + Sync
+       + 'a {
+    // Nested batches can invoke the runner on a different thread from the
+    // assignment. Bind again at the runner boundary for those invocations.
+    move |command, cancellation, review| {
+        let _worker_gate = bind_worker_coordinator(gate.clone());
+        runner(command, cancellation, review)
+    }
 }
 
 pub(super) fn cancel_aborted_concurrent_assignment(
@@ -10416,6 +10489,223 @@ mod selection_policy_tests {
             budget_max_duration_seconds: None,
             machine_global_retention: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_session_gate_holds_concurrent_dispatch_until_every_tree_resumes() -> Result<()> {
+        use crate::active_session_gate::{
+            coordinator::{current_worker_coordinator, WorkerDirective},
+            ActiveSessionGate, ActiveSessionGateConfig, DetectorConfig, ProcessTableProvider,
+            EVENT_PATH,
+        };
+
+        struct FixtureTable(Arc<AtomicBool>);
+
+        impl ProcessTableProvider for FixtureTable {
+            fn process_basenames(&self) -> std::io::Result<Vec<String>> {
+                let name = if self.0.load(Ordering::SeqCst) {
+                    "protected-fixture"
+                } else {
+                    "ordinary-fixture"
+                };
+                Ok(vec![name.to_owned()])
+            }
+        }
+
+        let (temporary, repo) = initialized_repository();
+        let mut options = predispatch_options(&repo, temporary.path(), "active-session-scheduler");
+        options.runtime = SupervisorRuntime::Fake;
+        let mut plan = test_plan();
+        plan.max_child_assignments = 2;
+        plan.assignments = [("first", SELECTOR_TEST_TARGET), ("second", "README.md")]
+            .into_iter()
+            .map(|(id, path)| OrchestratorAssignment {
+                role: AgentRole::ChildOrchestrator,
+                assigned_paths: vec![PathBuf::from(path)],
+                ..terminal_worker_assignment(id)
+            })
+            .collect();
+        let schedule = plan
+            .assignments
+            .iter()
+            .enumerate()
+            .map(|(flattened_index, assignment)| AssignmentScheduleEntry {
+                flattened_index,
+                assignment_id: assignment.id.clone(),
+                parent_assignment_id: None,
+                depth: MIN_SUPERVISOR_DEPTH,
+            })
+            .collect::<Vec<_>>();
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            options.run_id.clone(),
+            "active-session-test",
+        )?;
+        let run_dir = writer.run_dir().to_path_buf();
+        let dirs = RunDirs::for_writer(&writer);
+        let mut journal = initialize_orchestration_event_journal(
+            &repo,
+            &options.run_id,
+            options.parent_node.as_deref(),
+        );
+        let mut kpis = AutonomyKpiCollector::default();
+        let mut progress = SchedulerProgress::new(2, 2);
+        let protected = Arc::new(AtomicBool::new(false));
+        let mut config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+            basenames: vec!["protected-fixture".to_owned()],
+        });
+        config.poll_interval = Duration::from_millis(1);
+        let detector =
+            ActiveSessionGate::with_process_table(config, FixtureTable(protected.clone()))?;
+        let deferred_attempts = Arc::new(AtomicUsize::new(0));
+        let _hook = install_budget_admission_test_hook(options.run_id.as_str(), {
+            let deferred_attempts = deferred_attempts.clone();
+            let in_flight = Mutex::new(None);
+            Arc::new(move |stage, owner| match (stage, owner) {
+                ("assignment_dispatching", "first") => {
+                    let coordinator = current_worker_coordinator().expect("worker run binding");
+                    let first = coordinator.register_worker().unwrap();
+                    let second = coordinator.register_worker().unwrap();
+                    assert!(first.try_release(|| ()).unwrap().is_some());
+                    assert!(second.try_release(|| ()).unwrap().is_some());
+                    protected.store(true, Ordering::SeqCst);
+                    coordinator.refresh(true).unwrap();
+                    *in_flight.lock().unwrap() = Some((coordinator, first, second));
+                }
+                ("active_session_dispatch_held", "second") => {
+                    let mut in_flight = in_flight.lock().unwrap();
+                    match deferred_attempts.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            let (coordinator, first, second) = in_flight.as_ref().unwrap();
+                            protected.store(false, Ordering::SeqCst);
+                            assert!(coordinator.refresh(true).unwrap().permitted);
+                            assert_eq!(first.directive().unwrap(), WorkerDirective::Stop);
+                            assert_eq!(second.directive().unwrap(), WorkerDirective::Stop);
+                            first.acknowledge_stopped().unwrap();
+                            assert!(first
+                                .try_resume(|| Err(std::io::Error::other("fixture thaw failure")))
+                                .is_err());
+                            assert!(!coordinator.permits_dispatch().unwrap());
+                            assert!(first.try_resume(|| Ok(())).unwrap());
+                        }
+                        1 => {
+                            let (_, first, second) = in_flight.take().unwrap();
+                            second.acknowledge_stopped().unwrap();
+                            assert!(second.try_resume(|| Ok(())).unwrap());
+                            first.finish().unwrap();
+                            second.finish().unwrap();
+                        }
+                        _ => panic!("dispatch stayed closed after both acknowledgements"),
+                    }
+                }
+                ("assignment_dispatching", "second") => {
+                    assert_eq!(deferred_attempts.load(Ordering::SeqCst), 2);
+                    assert!(in_flight.lock().unwrap().is_none());
+                }
+                _ => {}
+            })
+        });
+        {
+            let artifacts = Mutex::new(SharedSupervisorArtifacts {
+                writer: &mut writer,
+                journal: &mut journal,
+                autonomy_kpis: &mut kpis,
+                checkpoint: None,
+            });
+            let budget_config = SupervisorBudgetConfig::default();
+            let budget_ledger = RunBudgetLedger::new(budget_config.limits)?;
+            let runner = |_: &ExternalAgentCommand,
+                          _: &ProcessCancellation,
+                          _: Option<ExternalPreActionReviewRuntime<'_>>|
+             -> ExternalAgentRun {
+                panic!("fixture must use the deterministic fake runtime")
+            };
+            let context = AssignmentSchedulerContext {
+                plan: &plan,
+                requested_plan: &plan,
+                budget_config: &budget_config,
+                consultant: &SupervisorConsultantPlan::default(),
+                assignment_metadata: &AssignmentMetadata::new(),
+                evidence_only_reaudit: None,
+                options: &options,
+                repo: &repo,
+                run_dir: &run_dir,
+                dirs: &dirs,
+                execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
+                execution_target: None,
+                worktree_creation: SupervisorWorktreeCreation::TestOnly,
+                manager: &WorktreeManager::new(&repo),
+                existing_ids: &BTreeSet::new(),
+                sync_store: &SyncStore::open(&repo)?,
+                semantic_store: &SemanticIntentStore::open(&repo)?,
+                prepared_semantic_assignments: &[
+                    PreparedSemanticAssignment::default(),
+                    PreparedSemanticAssignment::default(),
+                ],
+                assignment_schedule: &schedule,
+                field_guide: &SupervisorFieldGuidePrompt::empty()?,
+                artifacts: &artifacts,
+                budget_ledger: &budget_ledger,
+                runtime_model_catalog: &RuntimeModelCatalog::LocalDeterministicFake,
+                external_runner: &runner,
+                release_per_assignment: true,
+            };
+            with_supervisor_active_session_gate(detector, || {
+                run_concurrent_assignment_schedule(
+                    &context,
+                    &mut progress,
+                    &ProcessCancellation::new(),
+                    &SemanticBlockGate::default(),
+                )
+            })?;
+        }
+        assert_eq!(deferred_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(progress.concurrency.finish().started_assignment_count, 2);
+        assert!(progress.indexed_outcomes.iter().all(|outcome| outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.fatal_error.is_none() && !outcome.assignment_failed)));
+
+        let report_path = RunArtifactFamily::Supervise.final_report_relative_path();
+        writer.write_json(
+            &report_path,
+            &json!({}),
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(report_path, false)?;
+        let reader = ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &options.run_id)?;
+        let receipt = reader.read(EVENT_PATH)?;
+        let receipt = std::str::from_utf8(&receipt)?;
+        let events = receipt
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let kinds = events
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                "active_session_detected",
+                "spawn_held",
+                "active_session_cleared",
+                "workers_paused",
+                "workers_resumed",
+                "workers_paused",
+                "workers_resumed",
+            ]
+        );
+        assert_eq!(events[0]["worker_count"], 2);
+        assert!(!receipt.contains("protected-fixture"));
+        assert!(reader
+            .finalization()
+            .files
+            .iter()
+            .any(|file| file.path == Path::new(EVENT_PATH)
+                && file.disposition == ArtifactFileDisposition::PrivateEvidence));
+        Ok(())
     }
 
     #[test]

@@ -1328,12 +1328,12 @@ impl SystemdUnit {
         check_attach_budget(deadline, cancellation)
     }
 
-    fn release_start_gate(
+    fn prepare_start_gate_release(
         &mut self,
         child: &mut Child,
         operation_deadline: Option<Instant>,
         cancellation: &ProcessCancellation,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<File> {
         // Immutable-entry authenticity revalidation is required before FIFO release, but it
         // must not consume the 3s platform start-gate grace. Enforce the original total
         // operation deadline around that work, then start platform grace after it returns.
@@ -1388,8 +1388,9 @@ impl SystemdUnit {
                     "systemd containment start-gate release was cancelled",
                 ));
             }
-            match signal_systemd_fifo(&self.start_fifo_path, b"start\n") {
-                Ok(()) => return Ok(()),
+            enforce_total_operation_deadline(operation_deadline)?;
+            match open_systemd_fifo_writer(&self.start_fifo_path) {
+                Ok(gate) => return Ok(gate),
                 Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
                 Err(error) => return Err(error),
             }
@@ -1414,6 +1415,28 @@ impl SystemdUnit {
             }
             thread::sleep(IO_CANCEL_POLL_INTERVAL);
         }
+    }
+
+    fn signal_start_gate(
+        &self,
+        gate: &mut File,
+        operation_deadline: Option<Instant>,
+        cancellation: &ProcessCancellation,
+    ) -> io::Result<()> {
+        if let Some(tree) = &self.active_session_tree {
+            if let Some(entry) = &self.prepared_native_entry {
+                entry.revalidate()?;
+            }
+            tree.verify_release()?;
+        }
+        if cancellation.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "systemd containment start-gate release was cancelled",
+            ));
+        }
+        enforce_total_operation_deadline(operation_deadline)?;
+        gate.write_all(b"start\n")
     }
 
     fn target_pid(
@@ -1680,8 +1703,8 @@ impl SystemdUnit {
             let deadline = Instant::now() + SYSTEMD_OPERATION_GRACE;
             loop {
                 match tree.populated()? {
-                    None => return Ok(()),
-                    Some(false) if !tree.still_at_path()? => return Ok(()),
+                    None => return tree.finish_owner_death(),
+                    Some(false) if !tree.still_at_path()? => return tree.finish_owner_death(),
                     Some(_) if Instant::now() >= deadline => {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -2516,9 +2539,14 @@ fn open_systemd_owner_fifo(path: &Path) -> std::io::Result<File> {
 
 #[cfg(target_os = "linux")]
 fn signal_systemd_fifo(path: &Path, token: &[u8]) -> std::io::Result<()> {
+    open_systemd_fifo_writer(path)?.write_all(token)
+}
+
+#[cfg(target_os = "linux")]
+fn open_systemd_fifo_writer(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
-    let mut gate = OpenOptions::new()
+    let gate = OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
@@ -2534,7 +2562,7 @@ fn signal_systemd_fifo(path: &Path, token: &[u8]) -> std::io::Result<()> {
             format!("systemd containment gate {} is not a FIFO", path.display()),
         ));
     }
-    gate.write_all(token)
+    Ok(gate)
 }
 
 #[cfg(target_os = "linux")]
@@ -3285,6 +3313,7 @@ impl PreparedChildIo {
         Ok(ContainedProcessSession {
             lifecycle_process: None,
             active_session_clock: None,
+            wall_deadline: None,
             #[cfg(target_os = "linux")]
             peer_binding: None,
             #[cfg(target_os = "linux")]
@@ -3339,6 +3368,7 @@ impl ContainedProcessStartGate<'_> {
 pub(crate) struct ContainedProcessSession<'a> {
     lifecycle_process: Option<crate::agent_lifecycle::AgentProcessRecord>,
     active_session_clock: Option<ActiveSessionClock>,
+    wall_deadline: Option<Instant>,
     #[cfg(target_os = "linux")]
     peer_binding: Option<(u32, String, PathBuf)>,
     #[cfg(target_os = "linux")]
@@ -3520,6 +3550,9 @@ impl ContainedProcessSession<'_> {
         if max_line_bytes == 0 || max_line_bytes > MAX_REQUIRED_STREAM_BYTES {
             return self.fail_io("interactive line bound is zero or exceeds the hard ceiling");
         }
+        if self.wall_deadline.is_some() {
+            self.ensure_interactive_live()?;
+        }
         if let Some(line) = self.take_pending_line(max_line_bytes)? {
             destination.extend_from_slice(&line);
             return Ok(InteractiveProcessRead::Line);
@@ -3545,7 +3578,8 @@ impl ContainedProcessSession<'_> {
             }
             self.output_drainers.stderr.drain_ready(&self.label);
             let remaining = deadline.saturating_duration_since(now);
-            let read_wait = if self.active_session_clock.is_some() {
+            let poll = self.active_session_clock.is_some() || self.wall_deadline.is_some();
+            let read_wait = if poll {
                 remaining.min(POLL_INTERVAL)
             } else {
                 remaining
@@ -3562,7 +3596,7 @@ impl ContainedProcessSession<'_> {
                         return Ok(InteractiveProcessRead::Line);
                     }
                 }
-                InteractivePipeRead::Timeout if self.active_session_clock.is_some() => continue,
+                InteractivePipeRead::Timeout if poll => continue,
                 InteractivePipeRead::Timeout => return Ok(InteractiveProcessRead::Timeout),
                 InteractivePipeRead::Eof => {
                     self.stdout_eof = true;
@@ -3651,18 +3685,27 @@ impl ContainedProcessSession<'_> {
     }
 
     fn ensure_interactive_live(&mut self) -> Result<(), String> {
-        while let Some(clock) = &self.active_session_clock {
+        loop {
+            if self.cancellation.is_cancelled() {
+                return self.fail_io("contained interactive session was cancelled");
+            }
+            if self
+                .wall_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return self.fail_io("contained interactive session reached its wall deadline");
+            }
+            let Some(clock) = &self.active_session_clock else {
+                break;
+            };
             if clock.failed() {
                 return self
                     .fail_io("active-session control lost verified containment or suspension");
             }
-            if self.cancellation.is_cancelled() || !clock.is_held() {
+            if !clock.is_held() {
                 break;
             }
             thread::sleep(POLL_INTERVAL);
-        }
-        if self.cancellation.is_cancelled() {
-            return self.fail_io("contained interactive session was cancelled");
         }
         if self
             .operation_deadline

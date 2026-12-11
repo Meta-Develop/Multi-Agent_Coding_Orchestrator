@@ -740,7 +740,14 @@
         let prepared = PreparedChildIo::take(&mut child, &StdinMode::Null)
             .expect("prepare evidence child I/O");
         let mut process_tree = attached_tree
-            .release(&mut child, "evidence child", "sh", None, &cancellation)
+            .release(
+                &mut child,
+                "evidence child",
+                "sh",
+                &mut ProcessDeadlines::new(&spec, Instant::now()).unwrap(),
+                &cancellation,
+                None,
+            )
             .expect("release evidence child");
         let (input_writer, mut output_drainers) =
             prepared.start("evidence child", StdinMode::Null, 1024, 1024, None, None);

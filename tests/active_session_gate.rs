@@ -2,8 +2,8 @@
 
 use multi_agent_runtime_system::active_session_gate::{ActiveSessionGateConfig, DetectorConfig};
 use multi_agent_runtime_system::process_runner::{
-    run_process, ContainmentBackend, ContainmentPolicy, EnvironmentMode, ProcessSpec,
-    ProcessTreeEvidence, SideEffectConfinementEvidence, SideEffectConfinementProfile,
+    run_process, ContainmentBackend, ContainmentPolicy, EnvironmentMode, ProcessRunError,
+    ProcessSpec, ProcessTreeEvidence, SideEffectConfinementEvidence, SideEffectConfinementProfile,
     SideEffectConfinementProfileKind, StdinMode, StrictOfflineWorkspaceProfile,
 };
 use serde_json::Value;
@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::thread;
@@ -23,6 +25,7 @@ const PARENT: &str = "MARS_TEST_ACTIVE_SESSION_PARENT";
 const GROUP_HOOK: &str = "MARS_TEST_ACTIVE_SESSION_GROUP_HOOK";
 const RUN_BUDGET: Duration = Duration::from_secs(8);
 const WAIT_LIMIT: Duration = Duration::from_secs(15);
+const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -42,7 +45,7 @@ esac
 #[derive(Clone, Copy)]
 enum FixtureBackend {
     StrictCgroup,
-    TrustedGroup,
+    TrustedGroup { expect_refusal: bool },
 }
 
 #[test]
@@ -54,7 +57,7 @@ fn active_session_gate_holds_in_flight_tree_and_defers_new_launch() {
     {
         return;
     }
-    exercise_active_session_gate(FixtureBackend::StrictCgroup);
+    exercise_cgroup_hold();
 }
 
 #[cfg(all(
@@ -62,11 +65,7 @@ fn active_session_gate_holds_in_flight_tree_and_defers_new_launch() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn active_session_gate_holds_trusted_group_and_defers_new_launch() {
-    exercise_active_session_gate(FixtureBackend::TrustedGroup);
-}
-
-fn exercise_active_session_gate(backend: FixtureBackend) {
+fn active_session_gate_refuses_unverifiable_group_hold_and_defers_admission() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let first_dir = root.join("first");
@@ -75,33 +74,81 @@ fn exercise_active_session_gate(backend: FixtureBackend) {
     let deferred_hook = root.join("deferred-hook");
 
     set_state(root, "idle");
-    let mut first = FixtureRunner::start(&first_dir, &first_hook, backend);
+    let mut first = FixtureRunner::start(
+        &first_dir,
+        &first_hook,
+        FixtureBackend::TrustedGroup {
+            expect_refusal: true,
+        },
+    );
+    let running = capture_running_workers(&mut first, &first_dir);
+
+    set_state(root, "active");
+    let mut deferred = FixtureRunner::start(
+        &deferred_dir,
+        &deferred_hook,
+        FixtureBackend::TrustedGroup {
+            expect_refusal: false,
+        },
+    );
+    let cleanup_deadline = Instant::now() + CLEANUP_LIMIT;
+    first.wait_success_until(cleanup_deadline);
+    wait_until_deadline(
+        "trusted group's fixture workers to exit",
+        cleanup_deadline,
+        || running.iter().all(FixtureProcess::exited),
+    );
+    // An exact receipt list also excludes workers_paused and workers_resumed.
+    assert_events(&first_dir, &[("active_session_detected", 1, 0)]);
+    wait_until("programmatic group hook holds admission", || {
+        deferred.assert_running();
+        fs::read_to_string(deferred_hook.with_extension("observations"))
+            .is_ok_and(|log| log.lines().filter(|&state| state == "active").count() >= 2)
+            && has_event(&deferred_dir, "spawn_held")
+    });
+    assert!(!deferred_dir.join("worker-started").try_exists().unwrap());
+
+    set_state(root, "idle");
+    wait_until("programmatic group hook admits work after clear", || {
+        deferred.assert_running();
+        progress(&deferred_dir).iter().all(|count| *count >= 2)
+    });
+    fs::write(deferred_dir.join("finish"), b"").unwrap();
+    deferred.wait_success();
+    assert_events(
+        &deferred_dir,
+        &[
+            ("active_session_detected", 1, 0),
+            ("spawn_held", 1, 0),
+            ("active_session_cleared", 0, 0),
+        ],
+    );
+}
+
+fn exercise_cgroup_hold() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let first_dir = root.join("first");
+    let deferred_dir = root.join("deferred");
+    let first_hook = root.join("first-hook");
+    let deferred_hook = root.join("deferred-hook");
+
+    set_state(root, "idle");
+    let mut first = FixtureRunner::start(&first_dir, &first_hook, FixtureBackend::StrictCgroup);
     wait_until("running leader and descendant", || {
         first.assert_running();
         progress(&first_dir).iter().all(|count| *count >= 2)
     });
 
     set_state(root, "active");
-    let mut deferred = FixtureRunner::start(&deferred_dir, &deferred_hook, backend);
+    let mut deferred =
+        FixtureRunner::start(&deferred_dir, &deferred_hook, FixtureBackend::StrictCgroup);
     wait_until("verified freeze and deferred admission", || {
         first.assert_running();
         deferred.assert_running();
         has_event(&first_dir, "workers_paused") && has_event(&deferred_dir, "spawn_held")
     });
 
-    if let FixtureBackend::TrustedGroup = backend {
-        // The group signal has reached the leader when the receipt is written. Give the
-        // descendant time to finish a write already in flight before taking the baseline.
-        let mut previous = progress(&first_dir);
-        wait_until("trusted group stops making progress", || {
-            thread::sleep(POLL_INTERVAL);
-            first.assert_running();
-            let current = progress(&first_dir);
-            let stopped = current == previous;
-            previous = current;
-            stopped
-        });
-    }
     // Even after the normal run budget would have expired, both processes must still be frozen.
     let stopped_progress = progress(&first_dir);
     thread::sleep(RUN_BUDGET + TICK);
@@ -154,13 +201,94 @@ fn exercise_active_session_gate(backend: FixtureBackend) {
 }
 
 #[test]
+fn active_session_gate_owner_death_collects_frozen_cgroup() {
+    if multi_agent_runtime_system::containment_probe::skip_if_unavailable(
+        "active_session_gate_owner_death_collects_frozen_cgroup",
+    )
+    .unwrap()
+    {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let worker_dir = root.join("worker");
+    let outside_dir = root.join("outside");
+    fs::create_dir(&outside_dir).unwrap();
+    let mut outside = FixtureRunner::spawn(&outside_dir, fixture_command("descendant"));
+
+    set_state(root, "idle");
+    let mut runner = FixtureRunner::start(
+        &worker_dir,
+        &root.join("hook"),
+        FixtureBackend::StrictCgroup,
+    );
+    let workers = capture_running_workers(&mut runner, &worker_dir);
+    wait_until("outside fixture process makes progress", || {
+        outside.assert_running();
+        progress(&outside_dir)[1] >= 2
+    });
+
+    set_state(root, "active");
+    wait_until("strict fixture confirms freeze", || {
+        runner.assert_running();
+        has_event(&worker_dir, "workers_paused")
+    });
+    let frozen_progress = progress(&worker_dir);
+    let outside_progress = progress(&outside_dir)[1];
+    wait_until("outside fixture runs while the cgroup is frozen", || {
+        outside.assert_running();
+        progress(&outside_dir)[1] > outside_progress
+    });
+    assert_eq!(progress(&worker_dir), frozen_progress);
+    assert!(workers.iter().all(|worker| !worker.exited()));
+    let outside_progress = progress(&outside_dir)[1];
+    let cleanup_deadline = Instant::now() + CLEANUP_LIMIT;
+    runner.child.kill().unwrap();
+    wait_until_deadline(
+        "fixture owner to be reaped after SIGKILL",
+        cleanup_deadline,
+        || {
+            runner.child.try_wait().unwrap().is_some_and(|status| {
+                assert_eq!(
+                    status.signal(),
+                    Some(libc::SIGKILL),
+                    "{}",
+                    runner.diagnostics()
+                );
+                true
+            })
+        },
+    );
+    wait_until_deadline(
+        "frozen fixture workers to be reaped",
+        cleanup_deadline,
+        || workers.iter().all(FixtureProcess::reaped),
+    );
+    wait_until_deadline("outside fixture to continue", cleanup_deadline, || {
+        outside.assert_running();
+        progress(&outside_dir)[1] > outside_progress
+    });
+    assert_events(
+        &worker_dir,
+        &[("active_session_detected", 1, 0), ("workers_paused", 1, 1)],
+    );
+    fs::write(outside_dir.join("finish"), b"").unwrap();
+    outside.wait_success();
+}
+
+#[test]
 fn active_session_gate_fixture_process() {
     let Some(mode) = std::env::var_os(MODE) else {
         return;
     };
     match mode.to_str().unwrap() {
         "cgroup-runner" => run_fixture_worker(FixtureBackend::StrictCgroup),
-        "group-runner" => run_fixture_worker(FixtureBackend::TrustedGroup),
+        "group-runner" => run_fixture_worker(FixtureBackend::TrustedGroup {
+            expect_refusal: false,
+        }),
+        "group-refusal-runner" => run_fixture_worker(FixtureBackend::TrustedGroup {
+            expect_refusal: true,
+        }),
         "leader" => {
             let mut command = fixture_command("descendant");
             if std::env::var_os(PARENT).is_some() {
@@ -205,7 +333,7 @@ fn run_fixture_worker(backend: FixtureBackend) {
                 profile,
             ))
         }
-        FixtureBackend::TrustedGroup => {
+        FixtureBackend::TrustedGroup { .. } => {
             environment.insert(PARENT.to_owned(), process::id().to_string());
             let mut config = ActiveSessionGateConfig::new(DetectorConfig::Hook {
                 argv: vec!["/bin/sh".into(), std::env::var_os(GROUP_HOOK).unwrap()],
@@ -215,8 +343,27 @@ fn run_fixture_worker(backend: FixtureBackend) {
                 .with_active_session_gate_config(config)
         }
     };
-    let output = run_process(spec.with_environment(EnvironmentMode::ClearAndSet(environment)))
-        .expect("fixture runner succeeds");
+    let result = run_process(spec.with_environment(EnvironmentMode::ClearAndSet(environment)));
+    if let FixtureBackend::TrustedGroup {
+        expect_refusal: true,
+    } = backend
+    {
+        let error = result.expect_err("trusted group must refuse a tree-wide hold");
+        let ProcessRunError::Wait {
+            source, evidence, ..
+        } = error
+        else {
+            panic!("expected a wait error from the refused transition, got {error:?}");
+        };
+        assert_eq!(
+            source.to_string(),
+            "active-session control lost verified containment or suspension"
+        );
+        assert!(evidence.process_error.is_none(), "{evidence:?}");
+        assert_trusted_group_evidence(evidence.process_tree, evidence.side_effects);
+        return;
+    }
+    let output = result.expect("fixture runner succeeds");
     assert!(!output.timed_out, "{output:?}");
     assert!(output.process_error.is_none(), "{output:?}");
     assert!(
@@ -231,19 +378,26 @@ fn run_fixture_worker(backend: FixtureBackend) {
             );
             assert!(output.safety_evidence_verified(), "{output:?}");
         }
-        FixtureBackend::TrustedGroup => {
-            assert_eq!(
-                output.process_tree,
-                ProcessTreeEvidence::TrustedBestEffort(ContainmentBackend::UnixProcessGroup)
-            );
-            assert_eq!(
-                output.side_effects,
-                SideEffectConfinementEvidence::TrustedBestEffort(
-                    SideEffectConfinementProfileKind::TrustedCompatibility
-                )
-            );
+        FixtureBackend::TrustedGroup { .. } => {
+            assert_trusted_group_evidence(output.process_tree, output.side_effects);
         }
     }
+}
+
+fn assert_trusted_group_evidence(
+    process_tree: ProcessTreeEvidence,
+    side_effects: SideEffectConfinementEvidence,
+) {
+    assert_eq!(
+        process_tree,
+        ProcessTreeEvidence::TrustedBestEffort(ContainmentBackend::UnixProcessGroup)
+    );
+    assert_eq!(
+        side_effects,
+        SideEffectConfinementEvidence::TrustedBestEffort(
+            SideEffectConfinementProfileKind::TrustedCompatibility
+        )
+    );
 }
 
 fn bind_to_fixture_parent() {
@@ -257,6 +411,12 @@ fn bind_to_fixture_parent() {
 }
 
 fn write_progress(name: &str) {
+    let pid = process::id();
+    fs::write(
+        format!("{name}.identity"),
+        format!("{pid} {}", fixture_start_ticks(pid).unwrap()),
+    )
+    .unwrap();
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -296,7 +456,7 @@ impl FixtureRunner {
     fn start(directory: &Path, hook: &Path, backend: FixtureBackend) -> Self {
         fs::create_dir(directory).unwrap();
         fs::write(hook, HOOK).unwrap();
-        let mut command = match backend {
+        let command = match backend {
             FixtureBackend::StrictCgroup => {
                 let mut command = fixture_command("cgroup-runner");
                 let hook_command = serde_json::to_string(&("/bin/sh", hook)).unwrap();
@@ -305,12 +465,20 @@ impl FixtureRunner {
                     .env("MARS_ACTIVE_SESSION_POLL_MS", "50");
                 command
             }
-            FixtureBackend::TrustedGroup => {
-                let mut command = fixture_command("group-runner");
+            FixtureBackend::TrustedGroup { expect_refusal } => {
+                let mut command = fixture_command(if expect_refusal {
+                    "group-refusal-runner"
+                } else {
+                    "group-runner"
+                });
                 command.env(GROUP_HOOK, hook);
                 command
             }
         };
+        Self::spawn(directory, command)
+    }
+
+    fn spawn(directory: &Path, mut command: Command) -> Self {
         let output = directory.join("runner-output");
         let log = File::create(&output).unwrap();
         let child = command
@@ -334,12 +502,18 @@ impl FixtureRunner {
     }
 
     fn wait_success(&mut self) {
-        wait_until("runner cleanup", || match self.child.try_wait().unwrap() {
-            Some(status) => {
-                assert!(status.success(), "{}", self.diagnostics());
-                true
+        self.wait_success_until(Instant::now() + WAIT_LIMIT);
+    }
+
+    fn wait_success_until(&mut self, deadline: Instant) {
+        wait_until_deadline("runner cleanup", deadline, || {
+            match self.child.try_wait().unwrap() {
+                Some(status) => {
+                    assert!(status.success(), "{}", self.diagnostics());
+                    true
+                }
+                None => false,
             }
-            None => false,
         });
     }
 
@@ -360,8 +534,112 @@ impl Drop for FixtureRunner {
     }
 }
 
-fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT_LIMIT;
+fn capture_running_workers(runner: &mut FixtureRunner, directory: &Path) -> [FixtureProcess; 2] {
+    wait_until("running leader and descendant", || {
+        runner.assert_running();
+        progress(directory).iter().all(|count| *count >= 2)
+    });
+    ["leader-progress", "descendant-progress"]
+        .map(|name| FixtureProcess::capture(&directory.join(format!("{name}.identity"))))
+}
+
+struct FixtureProcess {
+    pid: libc::pid_t,
+    start_ticks: u64,
+    pidfd: OwnedFd,
+}
+
+impl FixtureProcess {
+    fn capture(identity: &Path) -> Self {
+        let identity = fs::read_to_string(identity).unwrap();
+        let (pid, start_ticks) = identity.split_once(' ').unwrap();
+        let pid = pid.parse::<libc::pid_t>().unwrap();
+        let start_ticks = start_ticks.parse::<u64>().unwrap();
+        assert!(pid > 0);
+        // SAFETY: pidfd_open takes this positive PID and zero flags, with no pointer arguments.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+        assert!(
+            fd >= 0,
+            "opening fixture pidfd: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: successful pidfd_open returned a new descriptor owned by the fixture.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(i32::try_from(fd).unwrap()) };
+        assert_eq!(
+            fixture_start_ticks(u32::try_from(pid).unwrap()).unwrap(),
+            start_ticks
+        );
+        let process = Self {
+            pid,
+            start_ticks,
+            pidfd,
+        };
+        assert!(
+            !process.exited(),
+            "fixture worker exited before the test transition"
+        );
+        process
+    }
+
+    fn exited(&self) -> bool {
+        let mut watched = libc::pollfd {
+            fd: self.pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives one valid pollfd and returns immediately.
+        let result = unsafe { libc::poll(&mut watched, 1, 0) };
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+            return false;
+        }
+        assert_eq!(watched.revents & (libc::POLLERR | libc::POLLNVAL), 0);
+        watched.revents & (libc::POLLIN | libc::POLLHUP) != 0
+    }
+
+    fn reaped(&self) -> bool {
+        if !self.exited() {
+            return false;
+        }
+        match fixture_start_ticks(u32::try_from(self.pid).unwrap()) {
+            Ok(start_ticks) => start_ticks != self.start_ticks,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => panic!("checking fixture reap: {error}"),
+        }
+    }
+}
+
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        // Assertion-failure cleanup uses the same verified fixture instance, even if its
+        // PID has since been recycled. Normal tests observe exit before reaching this guard.
+        // SAFETY: the owned pidfd is bound to the fixture and a null siginfo requests SIGKILL.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            );
+        }
+    }
+}
+
+fn fixture_start_ticks(pid: u32) -> io::Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    stat.rsplit_once(") ")
+        .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(19))
+        .and_then(|ticks| ticks.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing fixture start time"))
+}
+
+fn wait_until(description: &str, ready: impl FnMut() -> bool) {
+    wait_until_deadline(description, Instant::now() + WAIT_LIMIT, ready);
+}
+
+fn wait_until_deadline(description: &str, deadline: Instant, mut ready: impl FnMut() -> bool) {
     while !ready() {
         assert!(
             Instant::now() < deadline,
