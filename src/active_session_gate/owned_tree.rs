@@ -109,7 +109,7 @@ impl ActiveSessionAdmission {
         command: &str,
         revalidate_entry: impl Fn() -> io::Result<()>,
         mut validate_authority: Option<impl FnMut() -> io::Result<()>>,
-        mut release: impl FnMut(&ProcessDeadlines, Instant) -> io::Result<()>,
+        mut release: impl FnMut(&ProcessDeadlines, Instant) -> io::Result<bool>,
     ) -> Result<io::Result<()>, ProcessRunError> {
         let phase = "active-session start gate";
         loop {
@@ -125,6 +125,7 @@ impl ActiveSessionAdmission {
             if !clearance.held.is_zero() {
                 continue;
             }
+            let mut release_window = SYSTEMD_OPERATION_GRACE;
             if let Some(validate) = validate_authority.as_mut() {
                 if let Err(error) = validate() {
                     return Ok(Err(error));
@@ -139,23 +140,29 @@ impl ActiveSessionAdmission {
                 if let Err(error) = validate() {
                     return Ok(Err(error));
                 }
+                release_window += coding_agent_manager_lib::account_authority::REQUEST_IO_DEADLINE;
             }
-            // The cadence controls repeat observations. The bounded Systemd
-            // start handshake has its own window for final custody and authority
-            // checks, enforced again immediately before writing the gate.
-            let clear_until = clearance.observed_at + SYSTEMD_OPERATION_GRACE;
-            let mut signal = || {
+            // Polling cadence is independent of the bounded custody and
+            // authority checks that can follow the last clear observation.
+            let clear_until = clearance.observed_at + release_window;
+            let mut check_and_signal = || {
                 ensure_not_cancelled(cancellation, label, command, phase)?;
                 ensure_setup_budget(deadlines.setup(), label, command, phase)?;
                 deadlines.fixed.ensure_budget(label, command, phase)?;
                 Ok(release(deadlines, clear_until))
             };
-            let Some(worker) = worker else {
-                return signal();
+            let mut signal = || match check_and_signal() {
+                Ok(Ok(false)) => None,
+                Ok(Ok(true)) => Some(Ok(Ok(()))),
+                Ok(Err(error)) => Some(Ok(Err(error))),
+                Err(error) => Some(Err(error)),
             };
-            let attempt = worker.try_release(signal).map_err(|source| {
-                process_ownership_error(label.to_owned(), command.to_owned(), source)
-            })?;
+            let attempt = match worker {
+                Some(worker) => worker.try_release(signal).map_err(|source| {
+                    process_ownership_error(label.to_owned(), command.to_owned(), source)
+                })?,
+                None => signal(),
+            };
             if let Some(result) = attempt {
                 return result;
             }

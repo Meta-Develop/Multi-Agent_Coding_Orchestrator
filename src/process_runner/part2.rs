@@ -1189,6 +1189,7 @@ impl AttachedProcessTree {
                                 ),
                                 _ => Ok(check_authority().and_then(|()| {
                                     unit.signal_start_gate(&mut gate, deadlines, cancellation, None)
+                                        .map(|_| ())
                                 })),
                             }
                         }

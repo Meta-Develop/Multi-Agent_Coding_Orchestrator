@@ -1465,7 +1465,7 @@ impl SystemdUnit {
         deadlines: &ProcessDeadlines,
         cancellation: &ProcessCancellation,
         clear_until: Option<Instant>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if let Some(tree) = &self.active_session_tree {
             tree.verify_release()?;
         }
@@ -1482,12 +1482,10 @@ impl SystemdUnit {
             ));
         }
         if clear_until.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "active-session clearance expired before the containment gate could release",
-            ));
+            return Ok(false);
         }
-        gate.write_all(b"start\n")
+        gate.write_all(b"start\n")?;
+        Ok(true)
     }
 
     fn target_pid(

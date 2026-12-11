@@ -3934,15 +3934,15 @@ fn systemd_start_gate_does_not_write_after_clearance_expires() {
         elapsed: None,
         fixed: FixedProcessDeadline::default(),
     };
-    let error = unit
+    let released = unit
         .signal_start_gate(
             &mut gate,
             &deadlines,
             &ProcessCancellation::new(),
             Some(Instant::now()),
         )
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        .unwrap();
+    assert!(!released);
     assert_eq!(fs::metadata(gate_path).unwrap().len(), 0);
 }
 

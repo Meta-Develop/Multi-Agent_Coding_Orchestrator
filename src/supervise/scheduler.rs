@@ -10586,7 +10586,7 @@ mod selection_policy_tests {
                     let first = coordinator.register_worker().unwrap();
                     let second = coordinator.register_worker().unwrap();
                     for worker in [&first, &second] {
-                        while worker.try_release(|| ()).unwrap().is_none() {
+                        while worker.try_release(|| Some(())).unwrap().is_none() {
                             assert!(coordinator.refresh(false).unwrap().permitted);
                         }
                     }

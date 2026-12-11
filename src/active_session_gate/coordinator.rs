@@ -305,9 +305,12 @@ pub(crate) struct ActiveSessionWorker {
 
 impl ActiveSessionWorker {
     /// Invoke the bounded start-gate release only if dispatch still permits it.
-    /// The callback must not call the coordinator. On any callback failure,
-    /// retain the token through verified cleanup.
-    pub(crate) fn try_release<T>(&self, release: impl FnOnce() -> T) -> io::Result<Option<T>> {
+    /// The callback must not call the coordinator. Returning None leaves the
+    /// worker registered behind its gate while the caller renews clearance.
+    pub(crate) fn try_release<T>(
+        &self,
+        release: impl FnOnce() -> Option<T>,
+    ) -> io::Result<Option<T>> {
         let mut state = self.coordinator.operational_state()?;
         if state.workers.get(&self.id) != Some(&WorkerState::Registered) {
             return Err(io::Error::other("active-session worker already released"));
@@ -316,8 +319,11 @@ impl ActiveSessionWorker {
             state.record_held_dispatch()?;
             return Ok(None);
         }
-        state.workers.insert(self.id, WorkerState::Running);
-        Ok(Some(release()))
+        let result = release();
+        if result.is_some() {
+            state.workers.insert(self.id, WorkerState::Running);
+        }
+        Ok(result)
     }
 
     pub(crate) fn directive(&self) -> io::Result<WorkerDirective> {
@@ -461,8 +467,8 @@ mod tests {
 
         let stopping = coordinator.register_worker().unwrap();
         let stopped = coordinator.register_worker().unwrap();
-        assert_eq!(stopping.try_release(|| ()).unwrap(), Some(()));
-        assert_eq!(stopped.try_release(|| ()).unwrap(), Some(()));
+        assert_eq!(stopping.try_release(|| Some(())).unwrap(), Some(()));
+        assert_eq!(stopped.try_release(|| Some(())).unwrap(), Some(()));
         assert!(!coordinator.refresh(false).unwrap().permitted);
         stopped.acknowledge_stopped().unwrap();
         assert!(coordinator.refresh(false).unwrap().permitted);
@@ -496,14 +502,15 @@ mod tests {
             stopping.finish().unwrap();
             stopped.finish().unwrap();
             assert!(!coordinator.permits_dispatch().unwrap());
-            assert_eq!(waiting.try_release(|| ()).unwrap(), None);
+            assert_eq!(waiting.try_release(|| Some(())).unwrap(), None);
 
             allow_publish.send(()).unwrap();
             assert!(refresh.join().unwrap().unwrap().permitted);
         });
 
         assert!(coordinator.permits_dispatch().unwrap());
-        assert_eq!(waiting.try_release(|| ()).unwrap(), Some(()));
+        assert_eq!(waiting.try_release(|| None::<()>).unwrap(), None);
+        assert_eq!(waiting.try_release(|| Some(())).unwrap(), Some(()));
         waiting.finish().unwrap();
         coordinator.verify_finished().unwrap();
     }
@@ -528,8 +535,8 @@ mod tests {
         assert!(coordinator.refresh(false).unwrap().permitted);
         let stopping = coordinator.register_worker().unwrap();
         let resuming = coordinator.register_worker().unwrap();
-        assert_eq!(stopping.try_release(|| ()).unwrap(), Some(()));
-        assert_eq!(resuming.try_release(|| ()).unwrap(), Some(()));
+        assert_eq!(stopping.try_release(|| Some(())).unwrap(), Some(()));
+        assert_eq!(resuming.try_release(|| Some(())).unwrap(), Some(()));
         assert!(!coordinator.refresh(false).unwrap().permitted);
         resuming.acknowledge_stopped().unwrap();
         assert!(coordinator.refresh(false).unwrap().permitted);
