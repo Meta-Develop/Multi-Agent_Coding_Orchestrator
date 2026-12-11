@@ -97,11 +97,15 @@ pub(super) fn run(
         read_only: None,
     };
     let message = result.expect_err("fixture callback unexpectedly admitted a target");
-    Err(start_gate_rollback_failure(
-        &mut child.0,
-        &spec.label,
-        spec.command_display(),
-        message,
-        cleanup,
-    ))
+    Err(ProcessRunError::IoSetup {
+        label: spec.label.clone(),
+        command: spec.command_display(),
+        source: pre_release_rollback_source(
+            &mut child.0,
+            &spec.label,
+            "pre-start owner callback rollback",
+            message,
+            cleanup,
+        ),
+    })
 }

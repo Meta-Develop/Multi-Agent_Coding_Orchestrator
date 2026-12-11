@@ -1754,13 +1754,24 @@ fn bind_worker_journal_append_operation(
             inner_controls
                 .exact_read_only_input_files
                 .push(binding.helper_path.clone());
+            let mut codex_profile = codex_profile
+                .clone()
+                .with_visible_read_only_file(&binding.helper_path);
+            // The held MARS image can live outside the store while its ELF
+            // interpreter and runtime libraries still resolve through it.
+            if let Some(nix_store) = verified_codex_journal_nix_store().filter(|store| {
+                !inner_controls.worker_read_only_roots.contains(store)
+                    && validate_worker_read_only_roots(spec, controls, Some(store.as_os_str()))
+                        .is_ok_and(|roots| !roots.is_empty())
+            }) {
+                inner_controls
+                    .worker_read_only_roots
+                    .push(nix_store.clone());
+                codex_profile = codex_profile.with_visible_read_only_root(nix_store);
+            }
             argv[codex_rule.context("Codex inner rule missing")?] =
                 OsString::from(codex_filesystem_permissions(spec, &inner_controls));
-            SideEffectConfinementProfile::ExternalCodex(
-                codex_profile
-                    .clone()
-                    .with_visible_read_only_file(&binding.helper_path),
-            )
+            SideEffectConfinementProfile::ExternalCodex(codex_profile)
         }
         Some(SideEffectConfinementProfile::ExternalGrok(grok_profile)) if grok => {
             // Required MARS outer containment stays unchanged. Only this exact
@@ -1775,6 +1786,54 @@ fn bind_worker_journal_append_operation(
     });
     prompt.extend_from_slice(appendix.as_bytes());
     Ok(Some(binding))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct NixDirectoryMetadata {
+    is_directory: bool,
+    uid: u32,
+    mode: u32,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static NIX_STORE_TEST_METADATA: std::cell::RefCell<
+        Option<(PathBuf, NixDirectoryMetadata, NixDirectoryMetadata)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn verified_codex_journal_nix_store() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let inspect = |path: &Path| {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        Some(NixDirectoryMetadata {
+            is_directory: metadata.is_dir(),
+            uid: metadata.uid(),
+            mode: metadata.mode(),
+        })
+    };
+    let read_host_store = || {
+        let parent = Path::new("/nix");
+        let store = parent.join("store");
+        Some((store.clone(), inspect(parent)?, inspect(&store)?))
+    };
+    #[cfg(test)]
+    let observed = NIX_STORE_TEST_METADATA.with(|slot| slot.borrow().clone());
+    #[cfg(not(test))]
+    let observed = None;
+    let (path, parent, store) = observed.or_else(read_host_store)?;
+    // A multi-user Nix installation can use a sticky nixbld group.
+    (parent.is_directory
+        && parent.uid == 0
+        && parent.mode & 0o022 == 0
+        && store.is_directory
+        && store.uid == 0
+        && store.mode & 0o6002 == 0
+        && (store.mode & 0o020 == 0 || store.mode & 0o1000 != 0))
+        .then_some(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1837,6 +1896,19 @@ impl ExternalAgentCommand {
         should_use_read_only_terminal_app_server(self, ExternalExecutionRuntime::Verified)
             || managed_worker_app_server_shape(self, ExternalExecutionRuntime::Verified)
             || should_use_duplex_review(self, ExternalExecutionRuntime::Verified, true)
+    }
+
+    pub(crate) fn codex_consultant_app_server_shape(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.invocation == ExternalAgentInvocation::CodexConsultant
+            && self.workspace_access == WorkspaceAccess::ReadOnly
+            && matches!(
+                self.assignment_process_launch_kind,
+                Some(
+                    AssignmentProcessLaunchKind::ConsultCodex
+                        | AssignmentProcessLaunchKind::InboxIndependentAuditor
+                )
+            )
     }
 
     pub(crate) fn uses_live_claude_managed_worker_budget(&self) -> bool {
@@ -2340,25 +2412,91 @@ mod worker_journal_append_binding_tests {
         Ok(())
     }
 
+    fn synthetic_nix_store(temp: &tempfile::TempDir) -> PathBuf {
+        let store = temp.path().canonicalize().unwrap().join("nix/store");
+        fs::create_dir_all(&store).unwrap();
+        store
+    }
+
+    fn with_nix_store_metadata<T>(store: &Path, run: impl FnOnce() -> T) -> T {
+        let parent_metadata = NixDirectoryMetadata {
+            is_directory: true,
+            uid: 0,
+            mode: 0o755,
+        };
+        let store_metadata = NixDirectoryMetadata {
+            mode: 0o1775,
+            ..parent_metadata
+        };
+        NIX_STORE_TEST_METADATA.with(|slot| {
+            let previous =
+                slot.replace(Some((store.to_path_buf(), parent_metadata, store_metadata)));
+            let result = run();
+            slot.replace(previous);
+            result
+        })
+    }
+
     #[test]
-    fn worker_append_production_binding_preserves_native_flags_and_mounts_only_current_executable()
-    {
-        let (_temp, spec, controls) = fixture();
+    fn journal_nix_store_projection_refuses_a_protected_overlap() {
+        let (temp, spec, mut controls) = fixture();
+        let nix_store = synthetic_nix_store(&temp);
+        controls
+            .control_hidden_roots
+            .push(nix_store.join("protected"));
+        let mut mounted = profile(&spec);
+        let Some(SideEffectConfinementProfile::ExternalCodex(original)) = mounted.clone() else {
+            panic!("Codex profile expected");
+        };
+        let mut argv = codex_app_server_argv(&spec, &controls);
+        let mut prompt = b"original prompt".to_vec();
+        let binding = with_nix_store_metadata(&nix_store, || {
+            bind_worker_journal_append_operation(
+                &spec,
+                &controls,
+                ExternalExecutionRuntime::Verified,
+                ExternalProgramTrust::TrustedSystemCodex,
+                &mut prompt,
+                &mut mounted,
+                &mut argv,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            mounted,
+            Some(SideEffectConfinementProfile::ExternalCodex(
+                original.with_visible_read_only_file(&binding.helper_path)
+            ))
+        );
+        let store_rule = format!("{}=", toml_basic_string(nix_store.to_str().unwrap()));
+        assert!(!argv
+            .iter()
+            .filter_map(|argument| argument.to_str())
+            .any(|argument| argument.contains(&store_rule)));
+    }
+
+    #[test]
+    fn worker_append_production_binding_preserves_flags_and_read_only_nix_dependencies() {
+        let (temp, spec, controls) = fixture();
+        let nix_store = synthetic_nix_store(&temp);
         let original_profile = profile(&spec);
         let mut mounted = original_profile.clone();
         let mut prompt = b"original prompt".to_vec();
-        let original_argv = codex_supervisor_argv(&spec, &controls, None);
+        let original_argv = codex_app_server_argv(&spec, &controls);
         let mut argv = original_argv.clone();
         let original_digest = argv_digest(&argv).unwrap();
-        let binding = bind_worker_journal_append_operation(
-            &spec,
-            &controls,
-            ExternalExecutionRuntime::Verified,
-            ExternalProgramTrust::TrustedSystemCodex,
-            &mut prompt,
-            &mut mounted,
-            &mut argv,
-        )
+        let binding = with_nix_store_metadata(&nix_store, || {
+            bind_worker_journal_append_operation(
+                &spec,
+                &controls,
+                ExternalExecutionRuntime::Verified,
+                ExternalProgramTrust::TrustedSystemCodex,
+                &mut prompt,
+                &mut mounted,
+                &mut argv,
+            )
+        })
         .unwrap()
         .unwrap();
         assert_eq!(binding.helper_path, env::current_exe().unwrap());
@@ -2407,10 +2545,13 @@ mod worker_journal_append_binding_tests {
         let Some(SideEffectConfinementProfile::ExternalCodex(original)) = original_profile else {
             panic!("Codex profile expected");
         };
+        let expected_profile = original
+            .with_visible_read_only_file(&binding.helper_path)
+            .with_visible_read_only_root(&nix_store);
         assert_eq!(
             mounted,
             Some(SideEffectConfinementProfile::ExternalCodex(
-                original.with_visible_read_only_file(&binding.helper_path),
+                expected_profile
             ))
         );
         let before_permissions = OsString::from(codex_filesystem_permissions(&spec, &controls));
@@ -2418,6 +2559,9 @@ mod worker_journal_append_binding_tests {
         expected_controls
             .exact_read_only_input_files
             .push(binding.helper_path.clone());
+        expected_controls
+            .worker_read_only_roots
+            .push(nix_store.clone());
         let after_permissions =
             OsString::from(codex_filesystem_permissions(&spec, &expected_controls));
         for (before, after) in original_argv.iter().zip(&argv) {
@@ -2432,7 +2576,29 @@ mod worker_journal_append_binding_tests {
         }
         assert_eq!(argv.len(), original_argv.len());
         assert_ne!(argv_digest(&argv).unwrap(), original_digest);
-        assert!(after_permissions.to_str().unwrap().contains(&format!(
+        let after_permissions = argv
+            .iter()
+            .filter_map(|argument| argument.to_str())
+            .find(|argument| argument.starts_with("permissions.mars_external_codex.filesystem="))
+            .unwrap();
+        assert!(after_permissions.contains("\":minimal\"=\"read\""));
+        assert!(after_permissions.contains(&format!(
+            "{}=\"read\"",
+            toml_basic_string(nix_store.to_str().unwrap())
+        )));
+        assert!(!after_permissions.contains(&format!(
+            "{}=",
+            toml_basic_string(nix_store.parent().unwrap().to_str().unwrap())
+        )));
+        assert_eq!(
+            after_permissions.matches("=\"write\"").count(),
+            before_permissions
+                .to_str()
+                .unwrap()
+                .matches("=\"write\"")
+                .count()
+        );
+        assert!(after_permissions.contains(&format!(
             "{}=\"read\"",
             toml_basic_string(binding.helper_path.to_str().unwrap())
         )));
@@ -5393,6 +5559,12 @@ impl ExternalAgentRun {
         self.stdout.run_metadata.codex_app_server_usage_complete
     }
 
+    pub(crate) fn observed_weekly_allowance_exhaustion(
+        &self,
+    ) -> Option<crate::account_admission::WeeklyAllowanceExhausted> {
+        self.stdout.run_metadata.weekly_allowance_exhaustion
+    }
+
     pub(crate) fn authenticated_codex_usage_complete(&self) -> bool {
         if self.authenticated_app_server_evidence().is_some() {
             self.authenticated_app_server_usage_complete()
@@ -6230,6 +6402,7 @@ struct ExternalAgentRunMetadata {
     budget_interruption: Option<codex_app_server::BudgetInterruption>,
     live_budget_invocation: Option<crate::supervise_budget::BudgetDispatchInvocation>,
     codex_app_server_parent_evidence: Option<CodexParentEvidence>,
+    weekly_allowance_exhaustion: Option<crate::account_admission::WeeklyAllowanceExhausted>,
     codex_app_server_usage_complete: bool,
     /// Parent launch role only; never serialized or restored from public reports.
     codex_auditor_effort_required: bool,
@@ -8136,8 +8309,6 @@ fn run_external_agent_runtime_inner(
             );
         }
     };
-    let app_server_required =
-        duplex_review_required || read_only_codex_app_server || managed_worker_app_server;
     if spec.workspace_access == WorkspaceAccess::ReadWrite
         && spec.writable_launch_target == WritableLaunchTarget::PrimaryWorktree
     {
@@ -8247,6 +8418,12 @@ fn run_external_agent_runtime_inner(
         }
     };
     let program_trust = external_program_trust_for_resolved_executable(spec, &resolved_program);
+    #[cfg(target_os = "linux")]
+    let consultant_refresh_app_server = runtime == ExternalExecutionRuntime::Verified
+        && program_trust == ExternalProgramTrust::TrustedSystemCodex
+        && spec.codex_consultant_app_server_shape();
+    let app_server_required =
+        duplex_review_required || read_only_codex_app_server || managed_worker_app_server;
     if (read_only_codex_app_server || managed_worker_app_server)
         && program_trust != ExternalProgramTrust::TrustedSystemCodex
     {
@@ -8374,12 +8551,43 @@ fn run_external_agent_runtime_inner(
     };
     let mut target_controls = protected_controls.clone();
     target_controls.writable_artifact_root = Some(staged_artifact_root);
-    // Supervisor launches keep their Codex session state in a parent-owned home below the
-    // staging root so model, effort, and usage evidence survives unit teardown. Consultants
-    // stay on `--ephemeral` and the RuntimeDirectory home: they intentionally yield no rollout.
-    let staged_codex_home = if spec.invocation == ExternalAgentInvocation::CodexSupervisor {
+    // Both Codex paths use a parent-owned home for late auth staging.
+    // The app-server driver also starts an ephemeral thread for consult.
+    let stage_codex_home = spec.invocation == ExternalAgentInvocation::CodexSupervisor
+        || (cfg!(target_os = "linux")
+            && runtime == ExternalExecutionRuntime::Verified
+            && spec.invocation == ExternalAgentInvocation::CodexConsultant);
+    let staged_codex_home = if stage_codex_home {
         match output_staging.stage_codex_home() {
-            Ok(path) => Some(path.to_path_buf()),
+            Ok(path) => {
+                #[cfg(target_os = "linux")]
+                if runtime == ExternalExecutionRuntime::Verified {
+                    // The outer unit needs the home. Codex tool subprocesses
+                    // must not inherit readable credentials through the artifact root.
+                    let private_path =
+                        if spec.invocation == ExternalAgentInvocation::CodexConsultant {
+                            path.to_path_buf()
+                        } else {
+                            path.join("auth.json")
+                        };
+                    let Some(literal_path) = private_path
+                        .to_str()
+                        .filter(|path| !path.contains(['*', '?', '[', ']', '{', '}']))
+                    else {
+                        return failed_external_environment_run(
+                            spec,
+                            started,
+                            command_display(&resolved_program, &[]),
+                            false,
+                            EnvironmentFailureCategory::SandboxUnavailable,
+                            Some(external_sandbox_requirement(spec.invocation)),
+                            "cannot express the private Codex credential path as an exact sandbox denial".to_string(),
+                        );
+                    };
+                    target_controls.codex_private_credential_path = Some(literal_path.to_string());
+                }
+                Some(path.to_path_buf())
+            }
             Err(error) => {
                 return failed_external_run(
                     spec,
@@ -8680,47 +8888,81 @@ fn run_external_agent_runtime_inner(
         );
         return report;
     }
-    let codex_auth = if runtime == ExternalExecutionRuntime::Verified
-        && program_trust == ExternalProgramTrust::TrustedSystemCodex
-    {
-        match ValidatedCodexAuth::load_for_command_with_admission(
+    let launch_deadline = started.checked_add(spec.timeout).unwrap_or(started);
+    let trusted_codex_auth = runtime == ExternalExecutionRuntime::Verified
+        && program_trust == ExternalProgramTrust::TrustedSystemCodex;
+    #[cfg(target_os = "linux")]
+    let auth_result = if trusted_codex_auth {
+        admit_codex_launch_auth(
             spec,
-            started.checked_add(spec.timeout).unwrap_or(started),
-            #[cfg(target_os = "linux")]
+            staged_codex_home.as_deref(),
+            app_server_required || consultant_refresh_app_server,
+            launch_deadline,
+            cancellation,
             &mut report.stdout.run_metadata.launch_lifecycle_handle,
-        ) {
-            Ok(auth) => auth,
-            Err(error) => {
-                let auth_failure = sanitized_codex_auth_validation_summary(&error);
-                report.duration_ms = duration_millis(started.elapsed());
-                report.error = Some(format!(
-                    "failed to validate Codex auth source: {auth_failure}"
-                ));
-                let requirement =
-                    EnvironmentRequirement::configuration(EnvironmentConfiguration::CodexAuthFile);
-                report
-                    .stdout
-                    .run_metadata
-                    .environment_preflight_results
-                    .push(EnvironmentPreflightResult {
-                        requirement: requirement.clone(),
-                        status: EnvironmentPreflightStatus::Blocked,
-                        observation: None,
-                    });
-                report
-                    .stdout
-                    .run_metadata
-                    .environment_failures
-                    .push(environment_failure(
-                        EnvironmentFailureCategory::ProbeFailed,
-                        Some(requirement),
-                        format!("Codex credential/config presence probe failed: {auth_failure}"),
-                    ));
-                return report;
-            }
-        }
+        )
     } else {
-        None
+        Ok((None, None))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let auth_result = if trusted_codex_auth {
+        ValidatedCodexAuth::load_for_command_with_admission(spec, launch_deadline)
+            .map(|auth| (auth, ()))
+    } else {
+        Ok((None, ()))
+    };
+    let (codex_auth, codex_auth_lease) = match auth_result {
+        Ok(admission) => admission,
+        Err(error) => {
+            #[cfg(target_os = "linux")]
+            {
+                use codex_auth_writeback::{CodexAuthAdmissionInterruption, CodexAuthLeaseFailure};
+                if let Some(interruption) = error.downcast_ref::<CodexAuthAdmissionInterruption>() {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    report.timed_out = *interruption == CodexAuthAdmissionInterruption::TimedOut;
+                    record_external_error(&mut report, interruption.to_string());
+                    return report;
+                }
+                if let Some(failure) = error.downcast_ref::<CodexAuthLeaseFailure>() {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::ProbeFailed,
+                        Some(EnvironmentRequirement::configuration(
+                            EnvironmentConfiguration::CodexAuthFile,
+                        )),
+                        failure.to_string(),
+                    );
+                    return report;
+                }
+            }
+            let auth_failure = sanitized_codex_auth_validation_summary(&error);
+            report.duration_ms = duration_millis(started.elapsed());
+            report.error = Some(format!(
+                "failed to validate Codex auth source: {auth_failure}"
+            ));
+            let requirement =
+                EnvironmentRequirement::configuration(EnvironmentConfiguration::CodexAuthFile);
+            report
+                .stdout
+                .run_metadata
+                .environment_preflight_results
+                .push(EnvironmentPreflightResult {
+                    requirement: requirement.clone(),
+                    status: EnvironmentPreflightStatus::Blocked,
+                    observation: None,
+                });
+            report
+                .stdout
+                .run_metadata
+                .environment_failures
+                .push(environment_failure(
+                    EnvironmentFailureCategory::ProbeFailed,
+                    Some(requirement),
+                    format!("Codex credential/config presence probe failed: {auth_failure}"),
+                ));
+            return report;
+        }
     };
 
     #[cfg(target_os = "linux")]
@@ -8731,22 +8973,15 @@ fn run_external_agent_runtime_inner(
         report.stdout.run_metadata.managed_codex_selection = Some(authority.selection_evidence());
     }
 
-    // A lone launch whose ChatGPT token is due claims the proactive refresh (#1039).
     #[cfg(target_os = "linux")]
-    let (codex_auth_lease, codex_auth_refresh) = match codex_auth.as_ref() {
-        Some(auth) => {
-            let (lease, refresh) = codex_auth_writeback::CodexAuthLease::enter_claiming_refresh(
-                &auth.path,
-                &auth.bytes,
-                staged_codex_home.as_deref(),
-                std::time::SystemTime::now(),
-            );
-            (Some(lease), refresh)
-        }
-        None => (None, false),
-    };
+    let codex_auth_refresh = codex_auth_lease
+        .as_ref()
+        .is_some_and(|lease| lease.refresh_account);
     #[cfg(not(target_os = "linux"))]
-    let codex_auth_refresh = false;
+    let codex_auth_refresh = {
+        let () = codex_auth_lease;
+        false
+    };
 
     #[cfg(target_os = "linux")]
     let grok_session = if runtime == ExternalExecutionRuntime::Verified
@@ -8993,6 +9228,20 @@ fn run_external_agent_runtime_inner(
         }
     } else {
         None
+    };
+    #[cfg(target_os = "linux")]
+    let side_effect_profile = match (side_effect_profile, &codex_auth, &codex_auth_lease) {
+        (Some(SideEffectConfinementProfile::ExternalCodex(profile)), Some(auth), Some(_)) => {
+            // Mask the source even when a visible workspace or extra root would expose it.
+            let source_home = auth
+                .path
+                .parent()
+                .expect("validated Codex auth file has a parent");
+            Some(SideEffectConfinementProfile::ExternalCodex(
+                profile.with_hidden_root(source_home),
+            ))
+        }
+        (profile, _, _) => profile,
     };
     // Bind the exact helper and effective prompt before credential-profile
     // binding, sandbox preflight, and the ACP prompt snapshot.
@@ -9487,6 +9736,39 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     }
+    #[cfg(target_os = "linux")]
+    let (codex_auth_lease, codex_auth_refresh, app_server_required, read_only_codex_app_server) = {
+        let mut lease = codex_auth_lease;
+        let mut refresh = codex_auth_refresh;
+        let mut consultant_app_server = false;
+        if let (true, Some(auth), Some(lease)) = (
+            consultant_refresh_app_server && refresh,
+            &codex_auth,
+            &mut lease,
+        ) {
+            consultant_app_server = codex_version
+                .is_some_and(|version| CODEX_DUPLEX_AUDITED_VERSIONS.contains(&version));
+            if !consultant_app_server {
+                if let Err(error) = lease.defer_refresh(auth, launch_deadline) {
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::VersionMismatch,
+                        Some(codex_environment_requirement()),
+                        error.to_string(),
+                    );
+                    report.duration_ms = duration_millis(started.elapsed());
+                    return report;
+                }
+                refresh = false;
+            }
+        }
+        (
+            lease,
+            refresh,
+            app_server_required || consultant_app_server,
+            read_only_codex_app_server || consultant_app_server,
+        )
+    };
     if app_server_required {
         let Some(version) =
             codex_version.map(|(major, minor, patch)| EnvironmentVersion::new(major, minor, patch))
@@ -9946,13 +10228,14 @@ fn run_external_agent_runtime_inner(
     .with_stdin_limit(MAX_PROMPT_BYTES)
     .with_timeout(Some(timeout))
     .with_stdout(StreamCapture::bounded(OUTPUT_TEE_LIMIT_BYTES));
-    let process_spec = if target_spec.invocation == ExternalAgentInvocation::Grok {
-        // The runner carries this same admission deadline through containment
-        // setup and the paused start gate, including time spent before dispatch.
-        process_spec.with_absolute_deadline(started.checked_add(spec.timeout).unwrap_or(started))
-    } else {
-        process_spec
-    };
+    let process_spec =
+        if trusted_codex_auth || target_spec.invocation == ExternalAgentInvocation::Grok {
+            // Apply the admission deadline to containment and execution so time
+            // spent preparing the target cannot extend its credential validity window.
+            process_spec.with_absolute_deadline(launch_deadline)
+        } else {
+            process_spec
+        };
     #[cfg(target_os = "linux")]
     let process_spec = if let Some(session) = claude_session.as_ref() {
         process_spec
@@ -9983,7 +10266,6 @@ fn run_external_agent_runtime_inner(
                 external_environment,
                 side_effect_profile,
                 target_spec.invocation,
-                codex_auth.as_ref(),
                 agent_lifecycle.as_ref(),
                 staged_codex_home.as_deref(),
             )
@@ -10269,6 +10551,39 @@ fn run_external_agent_runtime_inner(
             );
             return report;
         }
+    };
+    #[cfg(target_os = "linux")]
+    let (process_spec, codex_auth_lease) = if let Some(auth) = &codex_auth {
+        use codex_auth_writeback::{access_only_codex_auth_for_deadline, CodexAuthLeaseFailure};
+
+        let staged_home = staged_codex_home.as_deref();
+        let handoff = match (codex_auth_lease, staged_home) {
+            (Some(lease), Some(_)) => lease.prepare_target(auth, launch_deadline, |bytes| {
+                // The runner publishes this owner-private file before opening the start gate.
+                Ok(process_spec.with_staged_codex_home_file("auth.json", bytes))
+            }),
+            (Some(_), None) => Err(CodexAuthLeaseFailure::MissingCustody.into()),
+            (None, _) => {
+                access_only_codex_auth_for_deadline(&auth.bytes, launch_deadline).map(|bytes| {
+                    (
+                        with_codex_runtime_auth_file(process_spec, bytes, staged_home),
+                        None,
+                    )
+                })
+            }
+        };
+        match handoff {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                record_external_error(
+                    &mut report,
+                    format!("failed to establish Codex credential custody: {error:#}"),
+                );
+                return report;
+            }
+        }
+    } else {
+        (process_spec, None)
     };
     // The shell directories must survive every return/panic while the target may live.
     if !output_staging.shell_directories.is_empty() || output_staging.vibe.is_some() {
@@ -10900,6 +11215,10 @@ fn run_external_agent_runtime_inner(
             }
         })
     };
+    #[cfg(target_os = "linux")]
+    let codex_target_may_have_run = !process_result
+        .as_ref()
+        .is_err_and(process_run_error_definitely_before_process_start);
     match process_result {
         Ok(()) => {}
         Err(error) => {
@@ -11102,9 +11421,10 @@ fn run_external_agent_runtime_inner(
             report.publishable = false;
         }
     }
-    // The lease remains owned until target reap, protocol drain and staging cleanup finish.
+    // Refresh custody remains owned through target reap, protocol drain and staging cleanup.
     if let Some(auth) = &codex_auth {
-        if auth.verify_source_unchanged().is_err() {
+        let auth_unchanged = auth.verify_source_unchanged().is_ok();
+        if !auth_unchanged {
             report.error = append_external_error(
                 report.error.take(),
                 Some(
@@ -11114,10 +11434,21 @@ fn run_external_agent_runtime_inner(
             );
             report.publishable = false;
         }
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(lease) = codex_auth_lease {
-        lease.finish(staged_codex_auth);
+        #[cfg(target_os = "linux")]
+        if auth_unchanged {
+            if let Some(lease) = codex_auth_lease {
+                if let Err(error) = lease.finish(auth, staged_codex_auth, codex_target_may_have_run)
+                {
+                    report.error = append_external_error(
+                        report.error.take(),
+                        Some(format!(
+                            "Codex credential refresh settlement failed closed: {error:#}"
+                        )),
+                    );
+                    report.publishable = false;
+                }
+            }
+        }
     }
     report.stdout.run_metadata.gate_denials = retained_gate_denials;
     report.stdout.run_metadata.pre_action_review_metrics = retained_review_metrics;
@@ -11145,6 +11476,88 @@ fn run_external_agent_runtime_inner(
     }
     grok_progress::record_launch_policy(&mut report, spec, runtime);
     report
+}
+
+fn configured_codex_auth_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = INJECTED_CODEX_AUTH_HOME.with(|injected| injected.borrow().clone()) {
+        return Some(home);
+    }
+    env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| {
+        env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join(".codex"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn codex_runtime_model_catalog_auth(
+    cam_managed: bool,
+    timeout: Duration,
+) -> Result<Option<ValidatedCodexAuth>> {
+    use codex_auth_writeback::{has_refresh_token, LockedCodexAuthSource};
+
+    if cam_managed {
+        return Ok(None);
+    }
+    let home =
+        configured_codex_auth_home().context(CodexAuthValidationFailureCause::AuthFileMissing)?;
+    let now = Instant::now();
+    let deadline = now.checked_add(timeout).unwrap_or(now);
+    let source = LockedCodexAuthSource::enter(&home, deadline, &ProcessCancellation::new())
+        .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?
+        .context(CodexAuthValidationFailureCause::AuthFileMissing)?;
+    let auth = ValidatedCodexAuth::load_from_home(&home)
+        .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?
+        .context(CodexAuthValidationFailureCause::AuthFileMissing)?;
+    source
+        .verify_auth(&auth)
+        .context(CodexRuntimeModelCatalogFailureCause::AuthRevalidationFailed)?;
+    source
+        .recover_pending_refresh(&auth)
+        .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?;
+    // The catalog already runs without account credentials on the CAM path.
+    // Its disposable runtime directory has no custody for a rotated refresh token.
+    Ok((!has_refresh_token(&auth.bytes)).then_some(auth))
+}
+
+#[cfg(target_os = "linux")]
+fn admit_codex_launch_auth(
+    spec: &ExternalAgentCommand,
+    staged_home: Option<&Path>,
+    proactive_refresh_supported: bool,
+    deadline: Instant,
+    cancellation: &ProcessCancellation,
+    lifecycle: &mut Option<LaunchLifecycleHandle>,
+) -> Result<(
+    Option<ValidatedCodexAuth>,
+    Option<codex_auth_writeback::CodexAuthLease>,
+)> {
+    use codex_auth_writeback::{CodexAuthLease, LockedCodexAuthSource};
+
+    let mut source = None;
+    let auth =
+        ValidatedCodexAuth::load_for_command_with_admission(spec, deadline, lifecycle, |home| {
+            source = LockedCodexAuthSource::enter(home, deadline, cancellation)?;
+            Ok(source.is_some())
+        })?;
+    let lease = match &auth {
+        Some(auth) => CodexAuthLease::bind(
+            source,
+            auth,
+            staged_home,
+            proactive_refresh_supported,
+            deadline,
+            cancellation,
+        )?,
+        None => {
+            if let Some(source) = source {
+                source.require_settled()?;
+            }
+            None
+        }
+    };
+    Ok((auth, lease))
 }
 
 fn should_use_read_only_terminal_app_server(
@@ -11780,9 +12193,7 @@ fn run_codex_batch_process(
     controls: &ProtectedWorktreeControls,
 ) -> Result<(ProcessOutput, Option<ReadOnlyFilesystemEvidence>), ProcessRunError> {
     #[cfg(target_os = "linux")]
-    if auth.is_some_and(|auth| auth.managed_authority.is_some())
-        || controls.managed_git_view.is_some()
-    {
+    if auth.is_some() || controls.managed_git_view.is_some() {
         return run_managed_batch_process(
             spec,
             cancellation,
@@ -11858,9 +12269,7 @@ where
         .as_ref()
         .map(ManagedChildGitView::begin_use);
     #[cfg(target_os = "linux")]
-    if auth.is_some_and(|auth| auth.managed_authority.is_some())
-        || controls.managed_git_view.is_some()
-    {
+    if auth.is_some() || controls.managed_git_view.is_some() {
         let result = executor::launch_lifecycle::execute(
             auth.and_then(|auth| auth.managed_authority.as_ref())
                 .map(|authority| authority.launch.custody())
@@ -11965,7 +12374,11 @@ fn run_read_only_terminal_app_server_process_with_auth(
     let turn = codex_app_server::AppServerTurn {
         cwd: spec.cwd.to_string_lossy().into_owned(),
         permission_profile: "mars_external_codex".to_string(),
-        approval_policy: codex_app_server::AppServerApprovalPolicy::OnRequest,
+        approval_policy: if spec.codex_consultant_app_server_shape() {
+            codex_app_server::AppServerApprovalPolicy::Never
+        } else {
+            codex_app_server::AppServerApprovalPolicy::OnRequest
+        },
         prompt,
         model: spec.model.clone(),
         minimum_effort: spec
@@ -11978,6 +12391,7 @@ fn run_read_only_terminal_app_server_process_with_auth(
     };
     let cancellation = cancellation.child_scope();
     run_codex_interactive_process(process_spec, &cancellation, auth, controls, |session| {
+        let deadline = session.operation_deadline();
         let mut transport = codex_app_server::ContainedJsonLineTransport::new(session);
         // Read-only terminal roles have no approval authority, even if a hosted reviewer exists.
         let mut approval_requested = false;
@@ -11999,7 +12413,7 @@ fn run_read_only_terminal_app_server_process_with_auth(
             let task_id = identity.task_id.as_str();
             let mut forward = |request: &serde_json::Value| {
                 launch
-                    .forward_worker_request(run_id, task_id, request, &|| {
+                    .forward_worker_request_until(run_id, task_id, request, deadline, &|| {
                         cancellation.is_cancelled() || grant.is_some_and(|grant| grant.stopped())
                     })
                     .map_err(|error| error.to_string())
@@ -12715,6 +13129,8 @@ fn record_completed_app_server_target(
     let mut final_message_error = None;
     if let Ok(outcome) = &protocol {
         report.retain_codex_command_execution_evidence(outcome);
+        report.stdout.run_metadata.weekly_allowance_exhaustion =
+            outcome.weekly_allowance_exhaustion;
         if let Some(error) = &outcome.protocol_error {
             report.error = append_external_error(
                 report.error.take(),
@@ -13980,10 +14396,11 @@ impl EnvironmentPreflightProcessEvidence {
 
     fn record_error(&mut self, error: &ProcessRunError) {
         if let Some(evidence) = error.pre_release_rollback_evidence() {
-            let verified = evidence.process_tree.is_verified_empty()
-                && evidence.side_effects.is_verified()
-                && evidence.process_error.is_none()
-                && evidence.stdin_error.is_none();
+            let verified = evidence.rollback_verified();
+            if error.setup_timeout_definitely_before_process_start() {
+                self.record_containment(evidence.process_tree, evidence.side_effects, verified);
+                return;
+            }
             self.record(
                 if verified {
                     evidence.process_tree
@@ -14025,8 +14442,8 @@ impl EnvironmentPreflightProcessEvidence {
                 false,
             ),
             ProcessRunError::SetupTimeout { .. } | ProcessRunError::TeeConflict { .. } => {
-                // Preserve the attempted containment in reports without implying
-                // that this pre-release refusal created a possibly live child.
+                self.unconfirmed_child |= matches!(error, ProcessRunError::SetupTimeout { .. })
+                    && !error.setup_timeout_definitely_before_process_start();
                 self.record_containment(
                     ProcessTreeEvidence::Unverified(ContainmentBackend::SystemdUserService),
                     SideEffectConfinementEvidence::Unverified(
@@ -14077,10 +14494,17 @@ impl EnvironmentPreflightProcessEvidence {
 }
 
 fn process_run_error_definitely_before_process_start(error: &ProcessRunError) -> bool {
+    if matches!(error, ProcessRunError::SetupTimeout { .. }) {
+        return error.setup_timeout_definitely_before_process_start();
+    }
+    if matches!(error, ProcessRunError::IoSetup { .. }) {
+        return error
+            .pre_release_rollback_evidence()
+            .is_some_and(crate::process_runner::ProcessFailureEvidence::rollback_verified);
+    }
     matches!(
         error,
         ProcessRunError::Cancelled { evidence: None, .. }
-            | ProcessRunError::SetupTimeout { .. }
             | ProcessRunError::TeeConflict { .. }
             | ProcessRunError::Spawn { .. }
             | ProcessRunError::ContainmentUnavailable { .. }
@@ -14124,10 +14548,17 @@ fn retain_pre_release_refusal_evidence(
     profile: SideEffectConfinementProfileKind,
 ) {
     if let Some(evidence) = error.pre_release_refusal_evidence(profile) {
-        report.process_tree = Some(evidence.process_tree);
+        let definitely_before_start = process_run_error_definitely_before_process_start(error);
+        report.process_tree = Some(match evidence.process_tree {
+            // An empty tree alone cannot establish quiescence when launcher cleanup failed.
+            ProcessTreeEvidence::VerifiedEmpty(backend) if !definitely_before_start => {
+                ProcessTreeEvidence::Unverified(backend)
+            }
+            tree => tree,
+        });
         report.side_effects = Some(evidence.side_effects);
         report.timed_out = matches!(error, ProcessRunError::SetupTimeout { .. });
-        report.stdout.target_launch_attempted = false;
+        report.stdout.target_launch_attempted = !definitely_before_start;
     }
 }
 
@@ -14331,7 +14762,6 @@ fn run_grok_environment_preflight(
         environment.clone(),
         profile.clone(),
         ExternalAgentInvocation::Grok,
-        None,
         lifecycle,
         None,
     );
@@ -14964,6 +15394,52 @@ mod preflight_quiescence_regression {
             "text is not rollback proof"
         );
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn target_setup_timeout_requires_rollback_before_reusing_preflight_quiescence() {
+        use crate::process_runner::ProcessFailureEvidence;
+
+        let command = ExternalAgentCommand::codex(
+            "codex",
+            ".",
+            "prompt",
+            "log",
+            "output",
+            Duration::from_secs(1),
+        );
+        let backend = ContainmentBackend::SystemdUserService;
+        let profile = SideEffectConfinementProfileKind::ExternalCodex;
+        let mut preflight = EnvironmentPreflightProcessEvidence::default();
+        preflight.record(
+            ProcessTreeEvidence::VerifiedEmpty(backend),
+            SideEffectConfinementEvidence::Verified(profile),
+            true,
+        );
+        for (process_tree, cleanup_failed, quiescent) in [
+            (ProcessTreeEvidence::VerifiedEmpty(backend), false, true),
+            (ProcessTreeEvidence::Unverified(backend), false, false),
+            (ProcessTreeEvidence::VerifiedEmpty(backend), true, false),
+        ] {
+            let error =
+                ProcessRunError::pre_release_setup_timeout_for_test(ProcessFailureEvidence {
+                    stdout: Default::default(),
+                    stderr: Default::default(),
+                    process_tree,
+                    side_effects: SideEffectConfinementEvidence::Verified(profile),
+                    process_error: cleanup_failed
+                        .then(|| "fixture launcher cleanup failure".into()),
+                    stdin_error: None,
+                });
+            let mut report = explicit_custom_policy_refusal(&command);
+            retain_environment_preflight_process_evidence(&mut report, &preflight);
+            report.stdout.target_launch_attempted = true;
+            retain_pre_release_refusal_evidence(&mut report, &error, profile);
+            assert!(report.timed_out);
+            assert_eq!(report.stdout.target_launch_attempted, !quiescent);
+            assert_eq!(report.scratch_quiescence_verified(), quiescent);
+        }
     }
 
     #[test]

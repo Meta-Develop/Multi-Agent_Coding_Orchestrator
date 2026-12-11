@@ -8,7 +8,12 @@ pub(super) fn write_plan_snapshot(
     assignment_metadata: &AssignmentMetadata,
     plan_metadata: &SupervisorPlanMetadata,
 ) -> Result<()> {
-    let value = supervisor_plan_value(plan, consultant, assignment_metadata, plan_metadata)?;
+    let value = super::plan_api::supervisor_plan_report_value(
+        plan,
+        consultant,
+        assignment_metadata,
+        plan_metadata,
+    )?;
     if plan_metadata.operator_pricing.is_some() {
         write_schema(
             writer,

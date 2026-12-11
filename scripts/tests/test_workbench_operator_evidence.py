@@ -31,6 +31,18 @@ def denial(run_id, cause="integrity_failure"):
             "next_safe_operation": "inspect_authenticated_checkpoint"}
 
 
+class WeeklyQuotaEvidenceTests(unittest.TestCase):
+    def test_bounded_native_warning_is_projected_without_raw_report_fields(self):
+        message = (
+            "Weekly account allowance exhausted for runtime codex, role worker. "
+            "Reset: unknown. Withheld the launch on that allowance."
+        )
+        source = dict(evidence(), weekly_quota_warnings=[message, message], logs=["PRIVATE"])
+        self.assertEqual(S.operator_evidence(source), dict(evidence(), weekly_quota_warnings=[message]))
+        with self.assertRaises(S.Refusal):
+            S.operator_evidence(dict(source, weekly_quota_warnings=[message + "\nPRIVATE"]))
+
+
 @unittest.skipUnless(sys.platform == "linux" and os.getuid() != 0, "non-root Linux operator tests")
 class OperatorTests(unittest.TestCase):
     setUp = sessions.ServiceTests.setUp

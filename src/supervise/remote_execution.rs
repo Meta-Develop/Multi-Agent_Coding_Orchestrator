@@ -489,14 +489,16 @@ impl SupervisedSshHost {
                 }
                 bail!("peer placement runtime or assignment binding mismatch; no fallback");
             }
-            let budget_cancellation = command.live_cost_cancellation_scope(cancellation);
-            let cancellation = budget_cancellation.as_ref().unwrap_or(cancellation);
+            // Staged launch refusal cancels the attempt to discard its staging.
+            let attempt_cancellation = command
+                .live_cost_cancellation_scope(cancellation)
+                .unwrap_or_else(|| cancellation.child_scope());
             self.dispatch.dispatch(
                 repo,
                 identity,
                 scopes,
                 command,
-                cancellation,
+                &attempt_cancellation,
                 &|| {
                     self.peer_assignment
                         .as_ref()

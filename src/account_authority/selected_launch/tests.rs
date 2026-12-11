@@ -13,7 +13,7 @@ use crate::process_runner::{
 use coding_agent_manager_lib::error::Error as CamError;
 use coding_agent_manager_lib::providers::launch_lifecycle::{LaunchFinalization, LaunchPhase};
 
-pub(crate) const SCENARIOS: [&str; 11] = [
+pub(crate) const SCENARIOS: [&str; 12] = [
     "normal",
     "nonzero",
     "cancel",
@@ -23,6 +23,7 @@ pub(crate) const SCENARIOS: [&str; 11] = [
     "drop",
     "spawn",
     "setup-timeout",
+    "unverified-setup-timeout",
     "tee-conflict",
     "unknown",
 ];
@@ -107,6 +108,7 @@ pub(crate) fn exercise<A: Send + 'static>(
             | "unknown"
             | "spawn"
             | "setup-timeout"
+            | "unverified-setup-timeout"
             | "tee-conflict"
     ) {
         match scenario {
@@ -128,24 +130,28 @@ pub(crate) fn exercise<A: Send + 'static>(
                 );
                 assert!(result.is_err());
             }
-            "setup-timeout" | "tee-conflict" => {
+            "setup-timeout" | "unverified-setup-timeout" | "tee-conflict" => {
                 let result: std::result::Result<ProcessOutput, _> = execute(
                     Some(&mut launch(&authority).custody()),
                     &ProcessCancellation::new(),
                     || {
-                        Err(if scenario == "setup-timeout" {
-                            ProcessRunError::SetupTimeout {
-                                label: "synthetic selected provider".into(),
-                                command: "synthetic target".into(),
-                                phase: "pre-release setup",
-                                source: std::io::Error::from(std::io::ErrorKind::TimedOut),
-                            }
-                        } else {
-                            ProcessRunError::TeeConflict {
+                        if scenario == "tee-conflict" {
+                            return Err(ProcessRunError::TeeConflict {
                                 label: "synthetic selected provider".into(),
                                 stdout: "synthetic-tee".into(),
                                 stderr: "synthetic-tee".into(),
-                            }
+                            });
+                        }
+                        let timeout = ProcessRunError::SetupTimeout {
+                            label: "synthetic selected provider".into(),
+                            command: "synthetic target".into(),
+                            phase: "pre-release setup",
+                            source: std::io::Error::from(std::io::ErrorKind::TimedOut),
+                        };
+                        Err(if scenario == "setup-timeout" {
+                            timeout.mark_setup_timeout_before_spawn()
+                        } else {
+                            timeout
                         })
                     },
                     |output| output,
@@ -153,7 +159,11 @@ pub(crate) fn exercise<A: Send + 'static>(
                 assert!(result.is_err());
                 assert_eq!(
                     handle.snapshot().phase,
-                    LaunchPhase::Finalized(LaunchFinalization::Refused)
+                    if scenario == "unverified-setup-timeout" {
+                        LaunchPhase::ExitUnknown
+                    } else {
+                        LaunchPhase::Finalized(LaunchFinalization::Refused)
+                    }
                 );
             }
             "unknown" => {
@@ -179,7 +189,7 @@ pub(crate) fn exercise<A: Send + 'static>(
             _ => {}
         }
         drop(authority);
-        if scenario == "unknown" {
+        if matches!(scenario, "unknown" | "unverified-setup-timeout") {
             assert_eq!(handle.snapshot().phase, LaunchPhase::ExitUnknown);
             busy();
             return;

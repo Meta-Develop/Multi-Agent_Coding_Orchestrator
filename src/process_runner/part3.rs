@@ -1250,7 +1250,7 @@ impl SystemdUnit {
             if self.environment_published && !self.environment_released {
                 self.check_attach_launcher_budget(child, deadline, cancellation)?;
                 timings.enter("environment_release", Instant::now());
-                match signal_systemd_fifo(&self.environment_fifo_path, b"environment\n") {
+                match signal_systemd_fifo(&self.environment_fifo_path, b"environment\n", deadline) {
                     Ok(()) => {
                         self.environment_released = true;
                         timings.enter("ready_wait", Instant::now());
@@ -1425,7 +1425,10 @@ impl SystemdUnit {
             }
             enforce_total_operation_deadline(operation_deadline)?;
             match open_systemd_fifo_writer(&self.start_fifo_path) {
-                Ok(gate) => return Ok(gate),
+                Ok(gate) => {
+                    enforce_total_operation_deadline(Some(deadline))?;
+                    return Ok(gate);
+                }
                 Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
                 Err(error) => return Err(error),
             }
@@ -2596,8 +2599,10 @@ fn open_systemd_owner_fifo(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-fn signal_systemd_fifo(path: &Path, token: &[u8]) -> std::io::Result<()> {
-    open_systemd_fifo_writer(path)?.write_all(token)
+fn signal_systemd_fifo(path: &Path, token: &[u8], deadline: Instant) -> std::io::Result<()> {
+    let mut gate = open_systemd_fifo_writer(path)?;
+    enforce_total_operation_deadline(Some(deadline))?;
+    gate.write_all(token)
 }
 
 #[cfg(target_os = "linux")]
@@ -3547,6 +3552,10 @@ fn private_peer_start_refusal(
 impl ContainedProcessSession<'_> {
     pub(crate) fn lifecycle_process(&self) -> Option<&crate::agent_lifecycle::AgentProcessRecord> {
         self.lifecycle_process.as_ref()
+    }
+
+    pub(crate) fn operation_deadline(&self) -> Option<Instant> {
+        earliest_deadline(self.operation_deadline, self.fixed_deadline.monotonic)
     }
 
     /// Verify the kernel peer against the guardian's exact target PID, its

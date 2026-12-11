@@ -916,6 +916,56 @@ fn private_channel_exit_watch_is_bound_to_the_held_incarnation() {
     assert!(PrivateTargetExitWatch::capture(std::process::id(), &start, temp.path()).is_none());
 }
 
+#[test]
+fn interactive_session_operation_deadline_respects_fixed_cutoff() {
+    let cancellation = ProcessCancellation::new();
+    let empty_reader = |stream| PipeReader {
+        stream,
+        receiver: None,
+        thread: None,
+        tee_helper: None,
+        capture: BoundedBuffer::new(64),
+        complete: true,
+        error: None,
+    };
+    let mut session = ContainedProcessSession {
+        lifecycle_process: None,
+        active_session_clock: None,
+        fixed_deadline: FixedProcessDeadline::default(),
+        #[cfg(target_os = "linux")]
+        peer_binding: None,
+        #[cfg(target_os = "linux")]
+        private_target: None,
+        label: "interactive deadline fixture".into(),
+        cancellation: &cancellation,
+        operation_deadline: None,
+        stdin: None,
+        stdin_bytes_written: 0,
+        max_stdin_bytes: 64,
+        pending_stdout: Vec::new(),
+        stdout_eof: true,
+        io_error: None,
+        output_drainers: OutputDrainers {
+            stdout: empty_reader("stdout"),
+            stderr: empty_reader("stderr"),
+            label: "interactive deadline fixture".into(),
+        },
+    };
+    let early = Instant::now();
+    let late = early + Duration::from_secs(1);
+
+    assert_eq!(session.operation_deadline(), None);
+    session.fixed_deadline.monotonic = Some(early);
+    assert_eq!(session.operation_deadline(), Some(early));
+    session.operation_deadline = Some(late);
+    assert_eq!(session.operation_deadline(), Some(early));
+    session.operation_deadline = Some(early);
+    session.fixed_deadline.monotonic = Some(late);
+    assert_eq!(session.operation_deadline(), Some(early));
+    session.fixed_deadline.monotonic = None;
+    assert_eq!(session.operation_deadline(), Some(early));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn private_channel_unknown_target_never_claims_exit() {
@@ -7138,6 +7188,50 @@ fn default_process_cancels_at_active_session_admission_hold() {
         "{result:?}"
     );
     assert!(!coordinator.permits_dispatch().unwrap());
+    assert!(!directory.path().join("started").exists());
+    coordinator.verify_finished().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn active_session_admission_timeout_after_attachment_retains_rollback() {
+    use crate::active_session_gate::coordinator::bind_worker_coordinator;
+
+    if !strict_backend_available_for_tests() {
+        return;
+    }
+    let protected = Arc::new(AtomicBool::new(false));
+    let coordinator = active_session_fixture_coordinator(protected.clone());
+    let cancellation = ProcessCancellation::new();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &cancellation);
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::shell(
+        "active-session post-attachment timeout fixture",
+        Shell::UnixSh,
+        "touch started",
+        directory.path(),
+        128,
+    )
+    .with_active_session_wall_deadline(Instant::now() + Duration::from_secs(10));
+
+    let error = run_process_cancellable_with_start_gate(spec, &cancellation, |_| {
+        protected.store(true, Ordering::Release);
+        Ok(())
+    })
+    .expect_err("the protected session must time out before target release");
+    assert!(protected.load(Ordering::Acquire), "the child must attach");
+    assert!(matches!(
+        error,
+        ProcessRunError::SetupTimeout {
+            phase: "active-session admission",
+            ..
+        }
+    ));
+    assert!(error.pre_release_rollback_evidence().is_some(), "{error}");
+    assert!(
+        error.setup_timeout_definitely_before_process_start(),
+        "{error}"
+    );
     assert!(!directory.path().join("started").exists());
     coordinator.verify_finished().unwrap();
 }

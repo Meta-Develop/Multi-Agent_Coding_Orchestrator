@@ -3167,7 +3167,15 @@ fn per_coordinator_bound_refuses_a_single_worker_coordinator() {
 
     let unbounded =
         supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan without the bound");
-    assert_unbounded_coordinated_baseline(&unbounded, 3);
+    assert_unbounded_coordinated_baseline(&unbounded, 2);
+    assert_eq!(
+        unbounded["fanout_decision"]["workload_prior"],
+        "bounded_workstream_prior"
+    );
+    assert_eq!(
+        unbounded["fanout_decision"]["record"]["input"]["work_units"],
+        3
+    );
     write_per_coordinator_bound_policy(&repo);
 
     let error = supervisor_plan_document_from_task_file(&repo, &task_file)
@@ -3811,6 +3819,8 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
     let metadata = SupervisorPlanMetadata {
         bounded_code_change: None,
         operator_pricing: None,
+        applied_depth_decision: None,
+        applied_fanout_decision: None,
         objective_profile: None,
         resolved_objective_profile: None,
         execution_target: None,
@@ -3880,6 +3890,8 @@ fn supervisor_traceability_binds_ordinary_success_to_observed_paths_and_diff() {
     let metadata = SupervisorPlanMetadata {
         bounded_code_change: None,
         operator_pricing: None,
+        applied_depth_decision: None,
+        applied_fanout_decision: None,
         objective_profile: None,
         resolved_objective_profile: None,
         execution_target: None,
@@ -4074,6 +4086,8 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
             execution.id.clone(),
             vec!["SPEC-execution".to_string()],
         )]),
+        applied_depth_decision: None,
+        applied_fanout_decision: None,
         assignment_schedule: schedule,
         coverage_gaps: Vec::new(),
         run_budget: SupervisorBudgetConfig::default(),

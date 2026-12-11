@@ -129,12 +129,11 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
                 }
             }
             // SSH admits shared allowance only at a new launch, after recovery.
-            if let Some(shared) = ledger
-                .shared_account
-                .as_ref()
-                .filter(|_| executor.ssh_target().is_none())
-            {
-                if let Err(error) = shared.reserve(reservation.id.get(), runtime_name(runtime)) {
+            if executor.ssh_target().is_none() {
+                if let Err(error) = ledger
+                    .shared_account
+                    .reserve(reservation.id.get(), runtime_name(runtime))
+                {
                     ledger.release(reservation.id)?;
                     return Err(error).context("shared account admission refused before dispatch");
                 }

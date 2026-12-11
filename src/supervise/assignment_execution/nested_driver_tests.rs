@@ -249,6 +249,17 @@ pub(super) fn fixture_selection_profile(
 }
 
 fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -> Result<()> {
+    let case = case.to_owned();
+    // The unoptimized nested driver can exceed the default test thread stack.
+    std::thread::Builder::new()
+        .name("driver-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || run_driver_fixture(&case, scheduler))?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run_driver_fixture(case: &str, scheduler: Option<(usize, bool)>) -> Result<()> {
     let attached_capture = matches!(
         case,
         "attached-capture-success"
@@ -273,6 +284,10 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
     let capacity_worker = case.starts_with("managed-cycle-isolated-capacity-");
     let capacity_serial = case == "continuation-capacity-retry";
     let grok_continuation = case == "continuation-grok-happy";
+    let weekly_selector = matches!(
+        case,
+        "managed-cycle-isolated-weekly-chained" | "managed-cycle-isolated-weekly-launch-binding"
+    );
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("repo");
     WorktreeManager::init_repository(&repo, "main")?;
@@ -477,6 +492,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         fs::set_permissions(&grok_program, fs::Permissions::from_mode(0o755))?;
         let (lock, guard) = GrokBinaryEnvironmentGuard::install(&grok_program);
         (Some(lock), Some(guard))
+    } else if weekly_selector {
+        let (lock, guard) = GrokBinaryEnvironmentGuard::install(&grok_program);
+        (Some(lock), Some(guard))
     } else {
         (None, None)
     };
@@ -529,7 +547,45 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             ..Default::default()
         },
     )?;
-    let ledger = RunBudgetLedger::new(RunBudgetLimits {
+    let weekly_claim = case == super::managed_parent_controller_tests::WEEKLY_RELEASE_CASE;
+    let stale_coordinator =
+        case == super::managed_parent_controller_tests::STALE_COORDINATOR_RESERVE_CASE;
+    let _account_routes = if weekly_selector || weekly_claim || stale_coordinator {
+        use crate::account_admission::CoordinatorAccountAdmission;
+        use crate::peer_quota::authority::PeerQuotaClient;
+        use crate::supervise::account_quota::{
+            bind_shared_account_routes, tests::fixture_with_staleness, SharedAccountRoute,
+        };
+
+        let (directory, store, source) = fixture_with_staleness(100, 3_600);
+        let current = SharedAccountRoute {
+            runtime: "codex".into(),
+            admission: source.admission.clone(),
+        };
+        let route = |runtime: &str, account_id| -> Result<_> {
+            Ok(SharedAccountRoute {
+                runtime: runtime.into(),
+                admission: CoordinatorAccountAdmission::new(
+                    PeerQuotaClient::CoordinatorLocal(store.clone()),
+                    account_id,
+                    11,
+                    10,
+                )?,
+            })
+        };
+        let routes = if stale_coordinator {
+            vec![current]
+        } else if weekly_claim {
+            vec![current, source]
+        } else {
+            vec![current, route("cursor", 2)?, route("grok", 3)?]
+        };
+        let guard = bind_shared_account_routes(routes)?;
+        Some((directory, guard))
+    } else {
+        None
+    };
+    let mut ledger = RunBudgetLedger::new(RunBudgetLimits {
         hard_tokens: (interrupted_worker || clean_budget_stop || managed_process).then_some(65_000),
         ..Default::default()
     })?;
@@ -623,6 +679,7 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(["gpt-6.1-sol"])?);
     // This fixture exercises the actual loaded selector and controller path.
     // Its policy preferences are test inputs, not product effort defaults.
+    let mut weekly_selector_state = None;
     let _routing_policy = if isolated {
         use crate::selection::routing_policy::{bind_routing_policy, load_routing_policy};
         let mut frozen = load_routing_policy(&repo)?;
@@ -710,6 +767,17 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             "fixture selector refused: {:?}",
             selected.selection_preflight_failure
         );
+        if weekly_selector {
+            weekly_selector_state = Some(
+                super::super::selection_bridge::tests::weekly_continuation_selector_fixture(
+                    &selected.decisions,
+                    &mut ledger,
+                    &repo,
+                    run_id.as_str(),
+                    case == "managed-cycle-isolated-weekly-launch-binding",
+                )?,
+            );
+        }
         Some(guard)
     } else {
         None
@@ -1166,6 +1234,27 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                     if case == "managed-cycle-isolated-final-malformed" {
                         run.output_last_message = Some(b"{invalid final".to_vec());
                     }
+                    if matches!(
+                        case,
+                        "managed-cycle-isolated-weekly-returned"
+                            | "managed-cycle-isolated-weekly-returned-with-drift"
+                    ) {
+                        run.exit_code = Some(1);
+                        run.publishable = false;
+                        run.output_last_message = None;
+                        assert!(!external_process_completed(&run, SupervisorRuntime::Codex));
+                        assert!(external_containment_verified(
+                            &run,
+                            SupervisorRuntime::Codex
+                        ));
+                        if case.ends_with("with-drift") {
+                            fs::write(
+                                command.cwd.join("src/lib.rs"),
+                                "// unexpected final turn edit\n",
+                            )
+                            .unwrap();
+                        }
+                    }
                     if case == "managed-cycle-isolated-final-unknown-containment"
                         || case == "managed-cycle-final-unknown-containment"
                     {
@@ -1398,6 +1487,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             };
             if capacity_worker {
                 policy.set_selected_runtime_for_test(AgentRole::Worker, SupervisorRuntime::Vibe);
+            }
+            if let Some(state) = weekly_selector_state {
+                policy.set_selector_state_for_test(state);
             }
             policy
         },

@@ -4,12 +4,15 @@
 //! module compares task topologies below that ceiling using the #157 quality
 //! floor and minimum-cost evaluation function. The recorded prior is explicitly
 //! uncalibrated; this module neither launches workers nor changes role authority.
+//! Goal/spec lowering uses the topology-only comparison below before launch
+//! binding. It keeps work units intact and defers provider and host admission.
 
 use serde::{Deserialize, Serialize};
 
-use super::action::CanonicalEffort;
+use super::action::{CanonicalEffort, HedgeTopology, TopologySpec, WorkerTopology};
 use super::evaluation_fn::{EvaluatedPolicy, EvaluationFunction, EvaluationOutcome};
 use super::ids::PolicyId;
+use super::policy::{planning_fanout_template, PolicyEdge, PolicyNode};
 
 /// Schema tag for serialized fan-out decision records.
 pub const FANOUT_DECISION_SCHEMA: &str = "mars.fanout_decision.v1";
@@ -146,6 +149,149 @@ pub struct FanOutDecisionRecord {
     pub decision: FanOutDecision,
     /// One human-readable reason per candidate, in candidate order.
     pub reasons: Vec<String>,
+}
+
+/// Facts available before goal/spec lowering fixes the number of Worker claims.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PlanFanOutInput {
+    pub work_units: u32,
+    pub tokens_per_work_unit: u64,
+    pub minimum_workers: u32,
+    pub plan_worker_ceiling: u32,
+    pub planning_gate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PlanFanOutCandidate {
+    pub policy_id: PolicyId,
+    pub graph_version: u32,
+    pub topology: TopologySpec,
+    pub transitions: Vec<PolicyEdge>,
+    pub peak_work_tokens: u64,
+    pub estimated_cost_tokens: u64,
+    pub prior_quality_bp: u16,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PlanFanOutEvaluation {
+    pub input: PlanFanOutInput,
+    pub model: FanOutCostModel,
+    pub quality_threshold_bp: u16,
+    pub selection_rule: &'static str,
+    pub candidates: Vec<PlanFanOutCandidate>,
+    pub evaluation: EvaluationOutcome,
+}
+
+impl PlanFanOutEvaluation {
+    pub fn selected_worker_count(&self) -> Option<u32> {
+        let selected = self.evaluation.selected_policy()?;
+        let candidate = self
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.policy_id == selected)?;
+        match (&candidate.topology.workers, &candidate.topology.hedge) {
+            (WorkerTopology::One, HedgeTopology::None) => Some(1),
+            (WorkerTopology::Parallel { count }, HedgeTopology::None) => Some(*count),
+            (_, HedgeTopology::Delayed { .. }) => None,
+        }
+    }
+}
+
+/// Evaluate policy graph templates using a cold-start cost and quality prior.
+/// The result defines total planned Worker claims before schedule lowering.
+pub(crate) fn evaluate_plan_fanout(input: PlanFanOutInput) -> anyhow::Result<PlanFanOutEvaluation> {
+    let maximum_workers = input.work_units.min(input.plan_worker_ceiling);
+    anyhow::ensure!(
+        input.minimum_workers > 0 && input.minimum_workers <= maximum_workers,
+        "no Worker count preserves the validated workstreams under the plan's frozen Worker limit"
+    );
+    let model = FanOutCostModel::uncalibrated_prior();
+    let evaluation = EvaluationFunction::shipped_default();
+    let estimated_work_tokens = u64::from(input.work_units)
+        .checked_mul(input.tokens_per_work_unit)
+        .ok_or(FanOutDecisionError::CostOverflow)?;
+    let mut candidates = Vec::new();
+    let mut scored = Vec::new();
+    // Always show the hedge capability boundary. The live scheduler has no
+    // delayed activation/cancellation contract and no opportunity to admit it.
+    let topologies = (input.minimum_workers..=maximum_workers)
+        .map(|worker_count| match worker_count {
+            1 => FanOutTopology::SingleWorker,
+            worker_count => FanOutTopology::ParallelWorkers { worker_count },
+        })
+        .chain([FanOutTopology::DelayedHedge {
+            primary_workers: 1,
+            hedge_trigger_risk_bp: 0,
+        }]);
+    for topology in topologies {
+        let graph = planning_fanout_template(&topology, input.planning_gate)?;
+        let worker_count = match &graph.topology.workers {
+            WorkerTopology::One => 1,
+            WorkerTopology::Parallel { count } => *count,
+        };
+        let hedged = matches!(&graph.topology.hedge, HedgeTopology::Delayed { .. });
+        // Balanced groups of whole workstreams can be uneven. Use the largest
+        // group, since average load would underprice packing three units in two.
+        let peak_work_tokens =
+            u64::from(input.work_units.div_ceil(worker_count)) * input.tokens_per_work_unit;
+        let (estimated_cost_tokens, prior_quality_bp) = score_topology(
+            &model,
+            estimated_work_tokens,
+            peak_work_tokens,
+            worker_count,
+            0, // no timeout-risk observation at lowering
+            hedged,
+        )?;
+        let explanation = if hedged {
+            "excluded: scheduler does not support delayed activation and cancellation".to_string()
+        } else {
+            let effort = graph
+                .nodes
+                .values()
+                .find_map(|node| match node {
+                    PolicyNode::Execute(action) => Some(action.effort.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("fan-out graph has no execution node"))?;
+            scored.push(EvaluatedPolicy {
+                policy_id: graph.policy_id.clone(),
+                // Prior feasibility only; the real certification gates run at execution.
+                certified_quality: true,
+                quality_lower_confidence_bp: prior_quality_bp,
+                cost_to_certification_micros: i64::try_from(estimated_cost_tokens)
+                    .map_err(|_| FanOutDecisionError::CostOverflow)?,
+                resource_constraints_satisfied: true, // eligible under the frozen plan ceiling
+                effort, // template value; no effort is selected or bound by this comparison
+            });
+            String::new()
+        };
+        candidates.push(PlanFanOutCandidate {
+            policy_id: graph.policy_id,
+            graph_version: graph.version,
+            topology: graph.topology,
+            transitions: graph.edges,
+            peak_work_tokens,
+            estimated_cost_tokens,
+            prior_quality_bp,
+            explanation,
+        });
+    }
+    let outcome = evaluation.evaluate(&scored);
+    for candidate in &mut candidates {
+        if candidate.explanation.is_empty() {
+            candidate.explanation = evaluation_reason(&candidate.policy_id, &outcome);
+        }
+    }
+    Ok(PlanFanOutEvaluation {
+        input,
+        model,
+        quality_threshold_bp: evaluation.quality_threshold_bp(),
+        selection_rule:
+            "minimum projected token cost among supported graphs meeting the prior quality floor",
+        candidates,
+        evaluation: outcome,
+    })
 }
 
 /// Invalid inputs and hard safety gates, checked before candidate competition.
@@ -311,60 +457,29 @@ fn build_candidate(
     input: &FanOutDecisionInput,
     model: &FanOutCostModel,
 ) -> Result<FanOutCandidate, FanOutDecisionError> {
-    let (worker_count, split_workers, extra_cost_tokens, id) = match &topology {
-        FanOutTopology::SingleWorker => (1, 1, 0, "fanout-single".to_string()),
-        FanOutTopology::ParallelWorkers { worker_count } => {
-            let coordination = u64::from(*worker_count - 1)
-                .checked_mul(model.coordination_overhead_per_parallel_worker_tokens)
-                .ok_or(FanOutDecisionError::CostOverflow)?;
-            (
-                *worker_count,
-                *worker_count,
-                coordination,
-                format!("fanout-parallel-{worker_count}"),
-            )
-        }
-        FanOutTopology::DelayedHedge { .. } => {
-            let duplicate = input
-                .estimated_work_tokens
-                .checked_add(model.delayed_hedge_trigger_cost_tokens)
-                .ok_or(FanOutDecisionError::CostOverflow)?;
-            (2, 1, duplicate, "fanout-delayed-hedge".to_string())
-        }
+    let (worker_count, split_workers, hedged, id) = match &topology {
+        FanOutTopology::SingleWorker => (1, 1, false, "fanout-single".to_string()),
+        FanOutTopology::ParallelWorkers { worker_count } => (
+            *worker_count,
+            *worker_count,
+            false,
+            format!("fanout-parallel-{worker_count}"),
+        ),
+        FanOutTopology::DelayedHedge { .. } => (2, 1, true, "fanout-delayed-hedge".to_string()),
     };
-    let estimated_cost_tokens = input
-        .estimated_work_tokens
-        .checked_add(extra_cost_tokens)
-        .ok_or(FanOutDecisionError::CostOverflow)?;
-    let cost_to_certification_micros =
-        i64::try_from(estimated_cost_tokens).map_err(|_| FanOutDecisionError::CostOverflow)?;
     let per_worker_load_tokens = input
         .estimated_work_tokens
         .div_ceil(u64::from(split_workers));
-
-    let extra_workers = u64::from(split_workers - 1);
-    let split_quality = (u64::from(model.base_quality_bp)
-        + extra_workers * u64::from(model.parallel_split_gain_bp))
-    .min(10_000)
-    .saturating_sub(extra_workers * u64::from(model.parallel_split_penalty_bp));
-    let capacity_quality = if per_worker_load_tokens > model.worker_capacity_tokens {
-        // u128 avoids overflow even for u64::MAX work/capacity inputs.
-        ((u128::from(split_quality) * u128::from(model.worker_capacity_tokens))
-            / u128::from(per_worker_load_tokens)) as u64
-    } else {
-        split_quality
-    };
-    // Uncalibrated assumption: timeout risk loses half its bp from quality.
-    // A delayed hedge recovers risk-scaled quality but never fixes overload.
-    let hedge_recovery = if matches!(topology, FanOutTopology::DelayedHedge { .. }) {
-        u64::from(model.hedge_quality_gain_bp) * u64::from(input.timeout_risk_bp) / 10_000
-    } else {
-        0
-    };
-    let quality_lower_confidence_bp = capacity_quality
-        .saturating_sub(u64::from(input.timeout_risk_bp) / 2)
-        .saturating_add(hedge_recovery)
-        .min(capacity_quality) as u16;
+    let (estimated_cost_tokens, quality_lower_confidence_bp) = score_topology(
+        model,
+        input.estimated_work_tokens,
+        per_worker_load_tokens,
+        split_workers,
+        input.timeout_risk_bp,
+        hedged,
+    )?;
+    let cost_to_certification_micros =
+        i64::try_from(estimated_cost_tokens).map_err(|_| FanOutDecisionError::CostOverflow)?;
 
     Ok(FanOutCandidate {
         topology,
@@ -378,23 +493,52 @@ fn build_candidate(
     })
 }
 
-fn reason_for(candidate: &FanOutCandidate, outcome: &EvaluationOutcome) -> String {
-    let rejected = match outcome {
-        EvaluationOutcome::Selected { rejected, .. }
-        | EvaluationOutcome::Infeasible { rejected, .. } => rejected,
-    };
-    let status = if let Some(rejection) = rejected
-        .iter()
-        .find(|rejection| rejection.policy_id == candidate.policy_id)
-    {
-        format!("rejected ({:?})", rejection.reason)
-    } else if outcome.selected_policy() == Some(&candidate.policy_id) {
-        "selected".to_string()
-    } else if let EvaluationOutcome::Infeasible { reason, .. } = outcome {
-        format!("refused ({reason})")
+fn score_topology(
+    model: &FanOutCostModel,
+    estimated_work_tokens: u64,
+    peak_work_tokens: u64,
+    split_workers: u32,
+    timeout_risk_bp: u16,
+    hedged: bool,
+) -> Result<(u64, u16), FanOutDecisionError> {
+    let extra_workers = u64::from(split_workers - 1);
+    let extra_cost = if hedged {
+        estimated_work_tokens.checked_add(model.delayed_hedge_trigger_cost_tokens)
     } else {
-        "feasible, not selected".to_string()
+        extra_workers.checked_mul(model.coordination_overhead_per_parallel_worker_tokens)
+    }
+    .ok_or(FanOutDecisionError::CostOverflow)?;
+    let estimated_cost_tokens = estimated_work_tokens
+        .checked_add(extra_cost)
+        .ok_or(FanOutDecisionError::CostOverflow)?;
+    let split_quality = (u64::from(model.base_quality_bp)
+        + extra_workers * u64::from(model.parallel_split_gain_bp))
+    .min(10_000)
+    .saturating_sub(extra_workers * u64::from(model.parallel_split_penalty_bp));
+    let capacity_quality = if peak_work_tokens > model.worker_capacity_tokens {
+        // u128 avoids overflow even for u64::MAX work/capacity inputs.
+        ((u128::from(split_quality) * u128::from(model.worker_capacity_tokens))
+            / u128::from(peak_work_tokens)) as u64
+    } else {
+        split_quality
     };
+    // Uncalibrated assumption: timeout risk loses half its bp from quality.
+    // A delayed hedge recovers risk-scaled quality but never fixes overload.
+    let hedge_recovery = if hedged {
+        u64::from(model.hedge_quality_gain_bp) * u64::from(timeout_risk_bp) / 10_000
+    } else {
+        0
+    };
+    let quality_lower_confidence_bp = capacity_quality
+        .saturating_sub(u64::from(timeout_risk_bp) / 2)
+        .saturating_add(hedge_recovery)
+        .min(capacity_quality) as u16;
+
+    Ok((estimated_cost_tokens, quality_lower_confidence_bp))
+}
+
+fn reason_for(candidate: &FanOutCandidate, outcome: &EvaluationOutcome) -> String {
+    let status = evaluation_reason(&candidate.policy_id, outcome);
     format!(
         "{}: {status}; {} workers, quality {} bp, cost {} tokens, budget satisfied: {}",
         candidate.policy_id,
@@ -403,6 +547,25 @@ fn reason_for(candidate: &FanOutCandidate, outcome: &EvaluationOutcome) -> Strin
         candidate.estimated_cost_tokens,
         candidate.resource_constraints_satisfied
     )
+}
+
+fn evaluation_reason(policy_id: &PolicyId, outcome: &EvaluationOutcome) -> String {
+    let rejected = match outcome {
+        EvaluationOutcome::Selected { rejected, .. }
+        | EvaluationOutcome::Infeasible { rejected, .. } => rejected,
+    };
+    if let Some(rejection) = rejected
+        .iter()
+        .find(|rejection| &rejection.policy_id == policy_id)
+    {
+        format!("rejected ({:?})", rejection.reason)
+    } else if outcome.selected_policy() == Some(policy_id) {
+        "selected".to_string()
+    } else if let EvaluationOutcome::Infeasible { reason, .. } = outcome {
+        format!("refused ({reason})")
+    } else {
+        "feasible, not selected".to_string()
+    }
 }
 
 #[cfg(test)]

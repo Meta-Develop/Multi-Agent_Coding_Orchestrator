@@ -1118,6 +1118,13 @@ fn read_only_researcher_app_server_selection_is_narrow_and_uses_read_permissions
     let argv = codex_app_server_argv(&spec, &controls);
     assert_eq!(argv[0], "app-server");
     assert!(argv.iter().any(|arg| arg == "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\"}"));
+    let protected = ProtectedWorktreeControls {
+        codex_private_credential_path: Some("/run/private-output/codex-home".into()),
+        ..controls.clone()
+    };
+    assert!(codex_app_server_argv(&spec, &protected).iter().any(|arg| {
+        arg == "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\",\"/run/private-output/codex-home\"=\"deny\"}"
+    }));
     assert!(argv
         .iter()
         .any(|arg| arg == "permissions.mars_external_codex.network={enabled=false}"));
@@ -1203,6 +1210,7 @@ fn read_only_researcher_app_server_completed_turn_cannot_erase_approval_refusal(
     let mut outcome = AppServerOutcome {
         protocol_error: None,
         budget_interruption: None,
+        weekly_allowance_exhaustion: None,
         thread_id: "research-thread".to_string(),
         turn_id: "research-turn".to_string(),
         status: TurnTerminalStatus::Completed,
@@ -1768,6 +1776,7 @@ fn local_executor_forwards_the_concrete_reviewed_runner_once_without_changing_it
         &codex_app_server::AppServerOutcome {
             protocol_error: None,
             budget_interruption: None,
+            weekly_allowance_exhaustion: None,
             thread_id: "thread-forwarded".to_string(),
             turn_id: "turn-forwarded".to_string(),
             status: codex_app_server::TurnTerminalStatus::Completed,
@@ -7360,7 +7369,6 @@ fn codex_shell_directories_are_materialized_projected_and_live_until_target_exit
             profile,
             ExternalAgentInvocation::CodexSupervisor,
             None,
-            None,
             Some(&codex_home),
         );
         staging.prepare_codex_shell_environment(&mut process)?;
@@ -8559,7 +8567,6 @@ fn environment_preflight_uses_the_target_runtime_context() {
         environment.clone(),
         profile.clone(),
         ExternalAgentInvocation::CodexSupervisor,
-        None,
         Some(&lifecycle),
         None,
     );
@@ -8589,7 +8596,6 @@ fn environment_preflight_uses_the_target_runtime_context() {
         environment.clone(),
         profile.clone(),
         ExternalAgentInvocation::CodexSupervisor,
-        None,
         Some(&lifecycle),
         Some(staged_home),
     );
@@ -8613,7 +8619,6 @@ fn environment_preflight_uses_the_target_runtime_context() {
         ExternalAgentInvocation::CodexConsultant,
         None,
         None,
-        None,
     );
     assert!(consultant.private_runtime_codex_home);
     assert!(consultant.staged_codex_home().is_none());
@@ -8629,7 +8634,6 @@ fn environment_preflight_uses_the_target_runtime_context() {
         environment,
         SideEffectConfinementProfile::ExternalGrok(ExternalGrokProfile::read_only("/workspace")),
         ExternalAgentInvocation::Grok,
-        None,
         None,
         Some(staged_home),
     );
@@ -13167,7 +13171,6 @@ fn grok_live_launch_profile_binds_exact_credentials_and_normalized_home() -> Res
         ExternalAgentInvocation::Grok,
         None,
         None,
-        None,
     );
     assert_eq!(
         prepared.environment,
@@ -13915,6 +13918,12 @@ fn environment_preflight_process_errors_retain_fail_closed_containment_evidence(
             command: "codex --version".to_string(),
             source: std::io::Error::other("injected post-spawn I/O failure"),
         },
+        ProcessRunError::SetupTimeout {
+            label: "codex version preflight".to_string(),
+            command: "codex --version".to_string(),
+            phase: "agent lifecycle PID capture",
+            source: std::io::ErrorKind::TimedOut.into(),
+        },
     ];
 
     for error in errors {
@@ -13961,12 +13970,18 @@ fn environment_preflight_process_errors_retain_fail_closed_containment_evidence(
             stdout: PathBuf::from("injected-stdout"),
             stderr: PathBuf::from("injected-stderr"),
         },
-        ProcessRunError::SetupTimeout {
-            label: "codex version preflight".to_string(),
-            command: "codex --version".to_string(),
-            phase: "injected pre-release setup",
-            source: std::io::Error::other("injected setup timeout"),
-        },
+        crate::process_runner::run_process(
+            ProcessSpec::direct(
+                "expired preflight budget",
+                std::env::current_exe().expect("test executable"),
+                [] as [&str; 0],
+                ".",
+                128,
+            )
+            .with_active_session_low_load()
+            .with_timeout(Some(Duration::ZERO)),
+        )
+        .expect_err("the test budget must expire before spawn"),
     ];
     for error in pre_release_errors {
         assert!(process_run_error_definitely_before_process_start(&error));
@@ -15374,6 +15389,7 @@ fn codex_command_execution_evidence_is_private_retained_and_not_forgeable_from_r
     let outcome = AppServerOutcome {
         protocol_error: None,
         budget_interruption: None,
+        weekly_allowance_exhaustion: None,
         thread_id: evidence.thread_id.clone(),
         turn_id: evidence.turn_id.clone(),
         status: evidence.turn_status,
@@ -18246,10 +18262,15 @@ mod managed_worker_live_budget {
             actual.visible_read_write_files(),
             std::slice::from_ref(&journal.path)
         );
-        assert_eq!(
-            actual,
-            original.with_visible_read_only_file(&binding.helper_path)
-        );
+        let mut expected = original.with_visible_read_only_file(&binding.helper_path);
+        if let Some(nix_store) = verified_codex_journal_nix_store().filter(|store| {
+            !controls.worker_read_only_roots.contains(store)
+                && validate_worker_read_only_roots(&spec, &controls, Some(store.as_os_str()))
+                    .is_ok_and(|roots| !roots.is_empty())
+        }) {
+            expected = expected.with_visible_read_only_root(nix_store);
+        }
+        assert_eq!(actual, expected);
         Ok(())
     }
 
@@ -19167,11 +19188,9 @@ fn provider_setup_refusals_retain_requested_containment_without_granting_custody
                 report.side_effects,
                 Some(SideEffectConfinementEvidence::Unverified(profile))
             );
-            assert!(!report.stdout.target_launch_attempted);
+            assert_eq!(report.stdout.target_launch_attempted, timeout);
             assert!(!report.publishable);
-            // Never-started target proof permits cleanup, but a previous uncertain
-            // preflight child still prevents it after this target refusal.
-            assert!(report.scratch_quiescence_verified());
+            assert_eq!(report.scratch_quiescence_verified(), !timeout);
             report
                 .stdout
                 .run_metadata
@@ -19181,6 +19200,11 @@ fn provider_setup_refusals_retain_requested_containment_without_granting_custody
                 .run_metadata
                 .environment_preflight_quiescence_verified = false;
             assert!(!report.scratch_quiescence_verified());
+            report
+                .stdout
+                .run_metadata
+                .environment_preflight_quiescence_verified = true;
+            assert_eq!(report.scratch_quiescence_verified(), !timeout);
             let restored: ExternalAgentRun = serde_json::from_slice(&serde_json::to_vec(&report)?)?;
             assert_eq!(restored.process_tree, report.process_tree);
             assert_eq!(restored.side_effects, report.side_effects);

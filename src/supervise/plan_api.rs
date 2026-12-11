@@ -6,6 +6,9 @@ use crate::decision_ref::{
 use crate::decision_store::DecisionStore;
 use crate::follow_up_queue::GeneratedFollowUpQueueEntrypoint;
 use crate::hierarchy_ledger::{observe_hierarchy, ObservedHierarchyNode};
+use crate::optimizer::depth_decision::{
+    decide_depth, DepthCostModel, DepthDecision, DepthDecisionInput, DepthDecisionRecord,
+};
 
 pub const SUPERVISOR_COLLECT_ARTIFACT_KIND: &str = "supervisor_collect_report";
 pub const SUPERVISOR_COLLECT_SCHEMA_VERSION: u32 = 1;
@@ -418,22 +421,21 @@ pub fn supervisor_plan_document_from_goal_spec(
     goal: &str,
     spec: &str,
 ) -> Result<Value> {
-    Ok(supervisor_plan_and_document_from_goal_spec(repo, goal, spec)?.1)
+    Ok(
+        supervisor_plan_and_document_from_goal_spec(repo, goal, spec)?
+            .1
+            .into_value(),
+    )
 }
 
 pub(crate) fn supervisor_plan_and_document_from_goal_spec(
     repo: impl AsRef<Path>,
     goal: &str,
     spec: &str,
-) -> Result<(SupervisorPlan, Value)> {
+) -> Result<(SupervisorPlan, SupervisorPlanDocument)> {
     let repo = discover_repo_root(repo.as_ref())?;
     let loaded = supervisor_plan_and_consultant_from_goal_spec(&repo, goal, spec, None)?;
-    let document = supervisor_plan_value(
-        &loaded.plan,
-        &loaded.consultant,
-        &loaded.assignment_metadata,
-        &loaded.plan_metadata,
-    )?;
+    let document = SupervisorPlanDocument::from_loaded(&loaded)?;
     Ok((loaded.plan, document))
 }
 
@@ -441,21 +443,149 @@ pub fn supervisor_plan_document_from_task_file(
     repo: impl AsRef<Path>,
     task_file: impl AsRef<Path>,
 ) -> Result<Value> {
-    Ok(supervisor_plan_and_document_from_task_file(repo, task_file)?.1)
+    Ok(
+        supervisor_plan_and_document_from_task_file(repo, task_file)?
+            .1
+            .into_value(),
+    )
 }
 
 pub(crate) fn supervisor_plan_and_document_from_task_file(
     repo: impl AsRef<Path>,
     task_file: impl AsRef<Path>,
-) -> Result<(SupervisorPlan, Value)> {
+) -> Result<(SupervisorPlan, SupervisorPlanDocument)> {
     let loaded = supervisor_plan_and_consultant_from_task_file(repo, task_file)?;
-    let document = supervisor_plan_value(
-        &loaded.plan,
-        &loaded.consultant,
-        &loaded.assignment_metadata,
-        &loaded.plan_metadata,
-    )?;
+    let document = SupervisorPlanDocument::from_loaded(&loaded)?;
     Ok((loaded.plan, document))
+}
+
+/// Carries lowering decisions through normal intake's in-process JSON edits.
+/// Only the report is serialized. A plan loaded from JSON has no such receipt.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub(crate) struct SupervisorPlanDocument {
+    value: Value,
+    #[serde(skip)]
+    lowering_evidence: Option<BoundLoweringEvidence>,
+}
+
+struct BoundLoweringEvidence {
+    plan_sha256: String,
+    depth: Option<DepthDecisionRecord>,
+    fanout: Option<super::depth_record::PlanFanOutDecision>,
+}
+
+impl SupervisorPlanDocument {
+    /// Normalize the authenticated snapshot of Autopilot's validated authored shape.
+    pub(crate) fn from_authored_autopilot_bytes(repo: &Path, bytes: &[u8]) -> Result<Self> {
+        let contents = std::str::from_utf8(bytes).context("authored plan is not valid UTF-8")?;
+        let loaded = parse_supervisor_plan_with_consultant_in_repo(contents, Some(repo))?;
+        Self::from_loaded(&loaded)
+    }
+
+    fn from_loaded(loaded: &LoadedSupervisorPlan) -> Result<Self> {
+        let value = supervisor_plan_report_value(
+            &loaded.plan,
+            &loaded.consultant,
+            &loaded.assignment_metadata,
+            &loaded.plan_metadata,
+        )?;
+        let depth = loaded.plan_metadata.applied_depth_decision.clone();
+        let fanout = loaded.plan_metadata.applied_fanout_decision.clone();
+        let lowering_evidence = if depth.is_some() || fanout.is_some() {
+            Some(BoundLoweringEvidence {
+                plan_sha256: lowering_document_sha256(&value)?,
+                depth,
+                fanout,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            value,
+            lowering_evidence,
+        })
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        self.value
+    }
+
+    fn load_normal_intake(self, repo: &Path) -> Result<LoadedSupervisorPlan> {
+        let evidence = self
+            .bound_lowering_evidence()?
+            .map(|receipt| (receipt.depth.clone(), receipt.fanout.clone()));
+        let mut loaded = load_normal_intake_document(self.value, repo)?;
+        if let Some((depth, fanout)) = evidence {
+            loaded.plan_metadata.applied_depth_decision = depth;
+            loaded.plan_metadata.applied_fanout_decision = fanout;
+        }
+        Ok(loaded)
+    }
+
+    fn load_autopilot_dispatch(&self, path: &Path, repo: &Path) -> Result<LoadedSupervisorPlan> {
+        let contents = read_supervisor_input(path, "supervisor plan")?;
+        let mut loaded =
+            parse_supervisor_plan_with_effective_transform(&contents, Some(repo), |value| {
+                if *value != self.value {
+                    bail!("bound Autopilot supervisor plan changed before dispatch");
+                }
+                Ok(())
+            })?;
+        if let Some(receipt) = self.bound_lowering_evidence()? {
+            loaded.plan_metadata.applied_depth_decision = receipt.depth.clone();
+            loaded.plan_metadata.applied_fanout_decision = receipt.fanout.clone();
+        }
+        Ok(loaded)
+    }
+
+    fn bound_lowering_evidence(&self) -> Result<Option<&BoundLoweringEvidence>> {
+        let Some(receipt) = &self.lowering_evidence else {
+            return Ok(None);
+        };
+        Ok((lowering_document_sha256(&self.value)? == receipt.plan_sha256).then_some(receipt))
+    }
+}
+
+impl std::fmt::Debug for SupervisorPlanDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.value, formatter)
+    }
+}
+
+impl std::ops::Deref for SupervisorPlanDocument {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl std::ops::DerefMut for SupervisorPlanDocument {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+fn lowering_document_sha256(document: &Value) -> Result<String> {
+    // Normal intake appends its runtime selection after lowering. Bind all
+    // other fields, including the receipt and the frozen routing policy.
+    let bound_fields: BTreeMap<_, _> = document
+        .as_object()
+        .context("normalized supervisor plan must be a JSON object")?
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "normal_intake_selection"
+                    | "normal_intake_decision"
+                    | "normal_intake_decision_sha256"
+            )
+        })
+        .collect();
+    Ok(crate::artifacts::state_auth::sha256_hex(
+        &serde_json::to_vec(&bound_fields)?,
+    ))
 }
 
 /// Static repository conditions for the offline `supervise plan` command.
@@ -615,7 +745,7 @@ pub fn supervisor_plan_document_from_task_planning_session(
 ) -> Result<Value> {
     let loaded =
         supervisor_plan_and_consultant_from_task_planning_session(goal, spec, None, session, None)?;
-    supervisor_plan_value(
+    supervisor_plan_report_value(
         &loaded.plan,
         &loaded.consultant,
         &loaded.assignment_metadata,
@@ -677,7 +807,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
     goal: &str,
     spec: &str,
     task_file: Option<PathBuf>,
-    proposal: planning::TaskDecompositionProposal,
+    mut proposal: planning::TaskDecompositionProposal,
     repo: Option<&Path>,
 ) -> Result<LoadedSupervisorPlan> {
     if proposal.assignments.is_empty() {
@@ -702,9 +832,10 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         .assignments
         .iter()
         .any(|assignment| !assignment.decision_dependencies.is_empty());
-    let (direct_worker, coordinated_workers) = if let Some(frozen) = resolved_routing_policy
-        .as_ref()
-        .filter(|_| goal_spec_proposal_admits_task_routing_assessment(&proposal))
+    let (direct_worker, coordinated_workers, applied_fanout_decision) = if let Some(frozen) =
+        resolved_routing_policy
+            .as_ref()
+            .filter(|_| goal_spec_proposal_admits_task_routing_assessment(&proposal))
     {
         let assessment = crate::selection::routing_policy::TaskRoutingFeatures {
             scope_paths: 0,
@@ -723,34 +854,52 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
             .as_ref()
             .map(|assessment| &assessment.features)
             .unwrap_or(&assessment);
-        let (features, grain) = super::task_routing::classify_proposal(
-            &proposal,
-            assessment_features,
-            &frozen.policy.tree,
-        )?;
-        (
-            grain == crate::selection::routing_policy::TaskGrain::DirectWorker
-                && !(proposal.assignments.len() > 1 && has_declared_dependencies),
-            grain == crate::selection::routing_policy::TaskGrain::CoordinatedWorkers
-                && features.independent_groups == proposal.assignments.len()
-                && proposal.assignments.len() >= 2
-                && !has_declared_dependencies
-                && proposal
-                    .assignments
-                    .iter()
-                    .all(|assignment| !assignment.assigned_paths.is_empty()),
-        )
+        let tree = &frozen.policy.tree;
+        let (features, grain) =
+            super::task_routing::classify_proposal(&proposal, assessment_features, tree)?;
+        // Grain alone can be DirectWorker when too few independent groups are
+        // available for coordination. Keep the planning gates in that case.
+        let direct_worker = grain == crate::selection::routing_policy::TaskGrain::DirectWorker
+            && proposal.assignments.len() == 1
+            && !has_declared_dependencies
+            && features.complexity < tree.coordinated_complexity_min
+            && features.risk < tree.coordinated_risk_min
+            && features.horizon < tree.coordinated_horizon_min
+            && features.context_tokens < tree.coordinated_context_tokens_min;
+        let coordinated_workers = grain
+            == crate::selection::routing_policy::TaskGrain::CoordinatedWorkers
+            && features.independent_groups == proposal.assignments.len()
+            && proposal.assignments.len() >= 2
+            && !has_declared_dependencies
+            && proposal
+                .assignments
+                .iter()
+                .all(|assignment| !assignment.assigned_paths.is_empty());
+        let fanout = (coordinated_workers || proposal.assignments.len() == 1)
+            .then(|| {
+                super::depth_record::apply_goal_spec_fanout(
+                    &mut proposal,
+                    frozen,
+                    features,
+                    task_routing_assessment.is_some(),
+                    !direct_worker,
+                )
+            })
+            .transpose()?;
+        (direct_worker, coordinated_workers, fanout)
     } else {
         // Document-only callers without a resolved repository, and incomplete
         // or degraded proposals, keep the existing conservative graph. Never
         // read an ambient repository's policy here.
-        (false, false)
+        (false, false, None)
     };
     if coordinated_workers {
         let frozen =
             resolved_routing_policy.context("coordinated lowering lost its frozen policy")?;
-        if let Some(max_workers_per_coordinator) = frozen.policy.tree.max_workers_per_coordinator {
-            return lower_depth_applied_coordinated_proposal(
+        let mut lowered = if let Some(max_workers_per_coordinator) =
+            frozen.policy.tree.max_workers_per_coordinator
+        {
+            lower_depth_applied_coordinated_proposal(
                 goal,
                 spec,
                 task_file,
@@ -759,24 +908,21 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
                 task_routing_assessment,
                 repo,
                 max_workers_per_coordinator,
-            );
-        }
-        return lower_coordinated_execution_proposal(
-            goal,
-            spec,
-            task_file,
-            proposal,
-            frozen,
-            task_routing_assessment,
-            repo,
-        );
+            )
+        } else {
+            lower_coordinated_execution_proposal(
+                goal,
+                spec,
+                task_file,
+                proposal,
+                frozen,
+                task_routing_assessment,
+                repo,
+            )
+        }?;
+        lowered.plan_metadata.applied_fanout_decision = applied_fanout_decision;
+        return Ok(lowered);
     }
-    let proposal = if direct_worker {
-        collapse_direct_worker_proposal(proposal)?
-    } else {
-        proposal
-    };
-
     let explicit_new_file_workstream = authoritative_new_file_workstream_id(&proposal);
     let explicit_existing_file_edit_workstream =
         authoritative_existing_file_edit_workstream_id(&proposal);
@@ -967,6 +1113,8 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         path_proposal: proposal.diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
         resolved_routing_policy,
+        applied_depth_decision: None,
+        applied_fanout_decision,
         task_routing_assessment,
         normal_intake_selection: None,
         normal_intake_decision: None,
@@ -1099,6 +1247,29 @@ fn lower_coordinated_execution_proposal(
     })
 }
 
+fn coordinated_goal_spec_depth_decision(
+    workstream_count: usize,
+    tree: &crate::selection::routing_policy::TreeRoutingPolicy,
+    max_workers_per_coordinator: usize,
+) -> Result<DepthDecisionRecord> {
+    let model = DepthCostModel::uncalibrated_prior();
+    let work_units = u32::try_from(workstream_count)
+        .context("coordinated workstream count overflowed the depth decision")?;
+    let input = DepthDecisionInput {
+        work_units,
+        estimated_work_tokens: u64::from(work_units).saturating_mul(model.worker_capacity_tokens),
+        max_child_assignments: u32::try_from(max_workers_per_coordinator).unwrap_or(u32::MAX),
+        depth_ceiling: u8::try_from(tree.max_depth.saturating_sub(1))
+            .unwrap_or(3)
+            .clamp(1, 3),
+    };
+    Ok(decide_depth(
+        &input,
+        &model,
+        &crate::optimizer::EvaluationFunction::shipped_default(),
+    )?)
+}
+
 /// Goal/spec coordinated lowering under the operator's per-coordinator Worker
 /// bound (#830): the coordination-depth decision selects the plan shape.
 ///
@@ -1117,41 +1288,25 @@ fn lower_depth_applied_coordinated_proposal(
     max_workers_per_coordinator: usize,
 ) -> Result<LoadedSupervisorPlan> {
     let workstream_count = proposal.assignments.len();
-    let worker_capacity_tokens =
-        crate::optimizer::depth_decision::DepthCostModel::uncalibrated_prior()
-            .worker_capacity_tokens;
-    let depth_ceiling = u8::try_from(frozen.policy.tree.max_depth.saturating_sub(1))
-        .unwrap_or(3)
-        .clamp(1, 3);
-    let input = crate::optimizer::depth_decision::DepthDecisionInput {
-        work_units: u32::try_from(workstream_count)
-            .context("coordinated workstream count overflowed the depth decision")?,
-        estimated_work_tokens: u64::try_from(workstream_count)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(worker_capacity_tokens),
-        max_child_assignments: u32::try_from(max_workers_per_coordinator).unwrap_or(u32::MAX),
-        depth_ceiling,
-    };
-    let record = crate::optimizer::depth_decision::decide_depth(
-        &input,
-        &crate::optimizer::depth_decision::DepthCostModel::uncalibrated_prior(),
-        &crate::optimizer::EvaluationFunction::shipped_default(),
+    let record = coordinated_goal_spec_depth_decision(
+        workstream_count,
+        &frozen.policy.tree,
+        max_workers_per_coordinator,
     )?;
-    match &record.decision {
-        crate::optimizer::depth_decision::DepthDecision::Refused { reason } => bail!(
+    let mut lowered = match &record.decision {
+        DepthDecision::Refused { reason } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: {reason}"
         ),
-        crate::optimizer::depth_decision::DepthDecision::Selected { depth: 1, .. } => bail!(
+        DepthDecision::Selected { depth: 1, .. } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: depth 1 cannot hold coordinated workstreams"
         ),
-        crate::optimizer::depth_decision::DepthDecision::Selected { workers, .. }
-            if *workers != u64::try_from(workstream_count).unwrap_or(u64::MAX) =>
+        DepthDecision::Selected { workers, .. } if *workers != u64::from(record.input.work_units) =>
         {
             bail!(
                 "coordinated proposal refused by the applied coordination-depth decision: merging workstreams is not supported (decision holds {workers} Workers for {workstream_count} workstreams)"
             )
         }
-        crate::optimizer::depth_decision::DepthDecision::Selected { depth: 2, .. } => {
+        DepthDecision::Selected { depth: 2, .. } => {
             lower_coordinated_execution_proposal(
                 goal,
                 spec,
@@ -1162,7 +1317,7 @@ fn lower_depth_applied_coordinated_proposal(
                 repo,
             )
         }
-        crate::optimizer::depth_decision::DepthDecision::Selected { depth: 3, .. } => {
+        DepthDecision::Selected { depth: 3, .. } => {
             lower_nested_coordinated_execution_proposal(
                 goal,
                 spec,
@@ -1174,10 +1329,12 @@ fn lower_depth_applied_coordinated_proposal(
                 max_workers_per_coordinator,
             )
         }
-        crate::optimizer::depth_decision::DepthDecision::Selected { depth, .. } => bail!(
+        DepthDecision::Selected { depth, .. } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: depth {depth} exceeds the one nested coordinator level"
         ),
-    }
+    }?;
+    lowered.plan_metadata.applied_depth_decision = Some(record);
+    Ok(lowered)
 }
 
 /// Depth-3 applied lowering: one read-only Planning root scheduling contiguous
@@ -1395,54 +1552,6 @@ fn lower_nested_coordinated_execution_proposal(
     })
 }
 
-/// One terminal Worker may own multiple inseparable workstreams. Collapse only
-/// an already validated, complete proposal; preserve every task, fragment and
-/// declared decision dependency instead of silently dropping work to fit a lane.
-fn collapse_direct_worker_proposal(
-    mut proposal: planning::TaskDecompositionProposal,
-) -> Result<planning::TaskDecompositionProposal> {
-    if proposal.assignments.len() <= 1 {
-        return Ok(proposal);
-    }
-    let mut assignments = proposal.assignments.into_iter();
-    let mut combined = assignments
-        .next()
-        .context("direct Worker lost its workstream")?;
-    for assignment in assignments {
-        combined
-            .task
-            .push_str("\n\nAdditional required workstream:\n");
-        combined.task.push_str(&assignment.task);
-        combined.fragment_ids.extend(assignment.fragment_ids);
-        combined.assigned_paths.extend(assignment.assigned_paths);
-        combined
-            .semantic_symbols
-            .extend(assignment.semantic_symbols);
-        combined
-            .semantic_modules
-            .extend(assignment.semantic_modules);
-        combined
-            .decision_dependencies
-            .extend(assignment.decision_dependencies);
-    }
-    combined.assigned_paths = combined
-        .assigned_paths
-        .into_iter()
-        .map(crate::sync::normalize_repo_relative_path)
-        .collect::<crate::sync::Result<BTreeSet<_>>>()?
-        .into_iter()
-        .collect();
-    combined.semantic_symbols.sort();
-    combined.semantic_symbols.dedup();
-    combined.semantic_modules.sort();
-    combined.semantic_modules.dedup();
-    combined.decision_dependencies.sort();
-    combined.decision_dependencies.dedup();
-    proposal.assignments = vec![combined];
-    planning::validate_task_assignment_disjointness(&proposal.assignments)?;
-    Ok(proposal)
-}
-
 fn direct_file_preclaim_directive(
     assignment: &planning::TaskAssignmentProposal,
     kind: &str,
@@ -1602,6 +1711,7 @@ mod task_routing_lowering_tests {
                     false,
                     None,
                     None,
+                    None,
                     &mut gate,
                     &external_runner,
                 )
@@ -1634,7 +1744,7 @@ mod task_routing_lowering_tests {
         let role = parsed.plan.assignments[0].role;
         let error = run_supervisor_normal_document_cascade(
             options.clone(),
-            document,
+            SupervisorPlanDocument::from_loaded(&normalized).unwrap(),
             SupervisorConcurrencyPolicy::default(),
             false,
             None,
@@ -2044,13 +2154,513 @@ mod task_routing_lowering_tests {
     }
 
     fn intake_document(loaded: &LoadedSupervisorPlan) -> Value {
-        supervisor_plan_value(
+        supervisor_plan_report_value(
             &loaded.plan,
             &loaded.consultant,
             &loaded.assignment_metadata,
             &loaded.plan_metadata,
         )
         .unwrap()
+    }
+
+    fn independent_workstream_proposal(count: usize) -> planning::TaskDecompositionProposal {
+        let mut proposal = proposal();
+        proposal.diagnostics.notes.clear();
+        for index in 1..count {
+            let id = format!("workstream-{index}");
+            let task = format!("Edit file-{index}.rs");
+            proposal.fragments.push(planning::TaskSpecFragment {
+                id: id.clone(),
+                text: task.clone(),
+            });
+            proposal.assignments.push(planning::TaskAssignmentProposal {
+                id: id.clone(),
+                task,
+                fragment_ids: vec![id],
+                assigned_paths: vec![PathBuf::from(format!("file-{index}.rs"))],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                decision_dependencies: Vec::new(),
+            });
+        }
+        proposal
+    }
+
+    fn write_tree_policy(repo: &Path, min_independent_groups: usize, max_depth: usize) {
+        use crate::selection::routing_policy::{load_routing_policy, ROUTING_POLICY_FILE};
+
+        let mut policy = load_routing_policy(repo).unwrap().policy;
+        policy.tree.max_workers_per_coordinator = Some(2);
+        policy.tree.min_independent_groups = min_independent_groups;
+        policy.tree.max_depth = max_depth;
+        std::fs::write(
+            repo.join(ROUTING_POLICY_FILE),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn goal_spec_fanout_packs_only_when_task_features_allow_it() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        let proposal = independent_workstream_proposal(3);
+        for (goal, worker_count, prior) in [
+            ("Complete the assigned work", 2, "bounded_workstream_prior"),
+            (
+                "Delete obsolete behavior",
+                3,
+                "demanding_workstream_capacity",
+            ),
+        ] {
+            let generated = supervisor_plan_and_consultant_from_goal_spec_proposal(
+                goal,
+                "Complete and verify all fragments",
+                None,
+                proposal.clone(),
+                Some(repo.path()),
+            )
+            .unwrap();
+            let [parent] = generated.plan.assignments.as_slice() else {
+                panic!("coordinated execution must retain its parent");
+            };
+            assert_eq!(
+                parent.effective_role_category(),
+                RoleCategory::DelegatingCoordinator
+            );
+            let workers = &parent.worker_assignments;
+            assert_eq!(workers.len(), worker_count);
+            assert_eq!(
+                generated.plan.review_aggregation_policy,
+                ReviewAggregationPolicy::AllMustAccept
+            );
+            assert!(!generated.plan.review_lenses.is_empty());
+            assert!(workers.iter().all(|worker| {
+                worker.effective_role_category() == RoleCategory::NonDelegatingTerminalWorker
+            }));
+            let paths: Vec<_> = workers
+                .iter()
+                .flat_map(|worker| &worker.assigned_paths)
+                .collect();
+            assert_eq!(
+                paths.iter().copied().collect::<BTreeSet<_>>(),
+                proposal
+                    .assignments
+                    .iter()
+                    .flat_map(|unit| &unit.assigned_paths)
+                    .collect()
+            );
+            assert_eq!(paths.len(), proposal.assignments.len());
+            for unit in &proposal.assignments {
+                let worker = workers
+                    .iter()
+                    .find(|worker| worker.assigned_paths.contains(&unit.assigned_paths[0]))
+                    .unwrap();
+                assert!(worker.task.as_deref().unwrap().contains(unit.task.as_str()));
+                assert!(
+                    generated.plan_metadata.spec_fragment_ids_by_assignment[&worker.id]
+                        .contains(&unit.fragment_ids[0])
+                );
+            }
+            let output = SupervisorPlanDocument::from_loaded(&generated).unwrap();
+            let receipt = output["fanout_decision"].clone();
+            assert_eq!(receipt["task_features"]["independent_groups"], 3);
+            assert_eq!(receipt["record"]["input"]["work_units"], 3);
+            assert_eq!(receipt["workload_prior"], prior);
+            let candidates = receipt["record"]["candidates"].as_array().unwrap();
+            let selected = candidates
+                .iter()
+                .find(|candidate| candidate["explanation"] == "selected")
+                .unwrap();
+            assert_eq!(
+                selected["policy_id"],
+                format!("fanout-parallel-{worker_count}")
+            );
+            assert_eq!(
+                selected["topology"]["workers"]["Parallel"]["count"],
+                worker_count
+            );
+            assert_eq!(selected["topology"]["planner"], "Single");
+            assert!(selected["transitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["from"] == "plan" && edge["to"] == "execute"));
+            assert!(selected["transitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| { edge["from"] == "execute" && edge["to"] == "audit" }));
+            let [emitted] = receipt["emitted_topology"].as_array().unwrap().as_slice() else {
+                panic!("only the Execution parent is scheduled");
+            };
+            let mut scheduled = output["assignment_schedule"][0].clone();
+            scheduled["phase"] = output["assignments"][0]["phase"].clone();
+            scheduled["role_category"] = output["assignments"][0]["role_category"].clone();
+            scheduled["nested_worker_proposals"] =
+                json!(workers.iter().map(|worker| &worker.id).collect::<Vec<_>>());
+            assert_eq!(emitted, &scheduled);
+            assert_eq!(emitted["phase"], "execution");
+            assert!(emitted.get("parent_assignment_id").is_none());
+            let smaller = &candidates[0];
+            assert_eq!(
+                smaller["peak_work_tokens"],
+                if worker_count == 2 { 400_000 } else { 800_000 }
+            );
+            if worker_count == 3 {
+                assert!(smaller["explanation"]
+                    .as_str()
+                    .unwrap()
+                    .contains("QualityConfidenceBelowThreshold"));
+            } else {
+                assert_eq!(
+                    receipt["groups_by_worker"]["a"],
+                    json!(["a", "workstream-1"])
+                );
+            }
+            let reloaded = output.load_normal_intake(repo.path()).unwrap();
+            assert_eq!(
+                reloaded.plan.assignments[0].worker_assignments.len(),
+                worker_count
+            );
+            assert_eq!(intake_document(&reloaded)["fanout_decision"], receipt);
+        }
+    }
+
+    #[test]
+    fn single_goal_spec_retains_its_planning_gate_and_excludes_the_hedge_graph() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        for (goal, planning_gate) in [
+            ("Complete the assigned work", false),
+            ("Delete obsolete behavior", true),
+        ] {
+            let generated = supervisor_plan_and_consultant_from_goal_spec_proposal(
+                goal,
+                "Complete and verify the fragment",
+                None,
+                proposal(),
+                Some(repo.path()),
+            )
+            .unwrap();
+            assert_eq!(
+                generated.plan.assignments.len(),
+                1 + usize::from(planning_gate)
+            );
+            assert_eq!(
+                generated
+                    .plan
+                    .assignments
+                    .iter()
+                    .any(|assignment| assignment.phase == AssignmentPhase::Planning),
+                planning_gate
+            );
+            let document = intake_document(&generated);
+            let receipt = &document["fanout_decision"];
+            let candidates = receipt["record"]["candidates"].as_array().unwrap();
+            let [single, hedge] = candidates.as_slice() else {
+                panic!("single workstream should expose only the direct and unavailable hedge templates");
+            };
+            assert_eq!(single["policy_id"], "fanout-single");
+            assert_eq!(single["explanation"], "selected");
+            assert_eq!(
+                single["topology"]["planner"],
+                if planning_gate { "Single" } else { "None" }
+            );
+            let emitted = receipt["emitted_topology"].as_array().unwrap();
+            let schedule = document["assignment_schedule"].as_array().unwrap();
+            assert_eq!(emitted.len(), schedule.len());
+            let execution = emitted.last().unwrap();
+            assert_eq!(execution["phase"], "execution");
+            assert_eq!(execution["nested_worker_proposals"], json!([]));
+            assert_eq!(
+                execution["parent_assignment_id"],
+                schedule.last().unwrap()["parent_assignment_id"]
+            );
+            if planning_gate {
+                assert_eq!(emitted[0]["phase"], "planning");
+                assert_eq!(
+                    execution["parent_assignment_id"],
+                    emitted[0]["assignment_id"]
+                );
+            } else {
+                assert!(execution.get("parent_assignment_id").is_none());
+            }
+            assert_eq!(hedge["policy_id"], "fanout-delayed-hedge");
+            assert!(hedge["explanation"]
+                .as_str()
+                .unwrap()
+                .contains("delayed activation and cancellation"));
+            assert!(hedge["transitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| { edge["condition"] == "TimeoutRisk" && edge["to"] == "hedge" }));
+            assert!(
+                intake_document(&load_normal_intake_document(document, repo.path()).unwrap())
+                    .get("fanout_decision")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn fanout_keeps_original_scope_refusals() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        let mut policy = crate::selection::routing_policy::load_routing_policy(repo.path())
+            .unwrap()
+            .policy;
+        policy.tree.max_workers = 2;
+        std::fs::write(
+            repo.path()
+                .join(crate::selection::routing_policy::ROUTING_POLICY_FILE),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .unwrap();
+        let lower = |proposal| {
+            supervisor_plan_and_consultant_from_goal_spec_proposal(
+                "Complete the assigned work",
+                "Complete and verify all fragments",
+                None,
+                proposal,
+                Some(repo.path()),
+            )
+        };
+        let mut proposal = independent_workstream_proposal(3);
+        assert!(lower(proposal.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("frozen routing tree limits"));
+        proposal.assignments[1].assigned_paths = proposal.assignments[0].assigned_paths.clone();
+        assert!(lower(proposal)
+            .unwrap_err()
+            .to_string()
+            .contains("not independently assignable"));
+    }
+
+    #[test]
+    fn applied_goal_spec_depth_survives_in_process_normal_intake() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        for (work_units, depth, coordinators) in [(2, 2, 1), (4, 3, 3)] {
+            write_tree_policy(repo.path(), 2, usize::from(depth) + 1);
+            let proposal = independent_workstream_proposal(work_units as usize);
+            let expected_workers = proposal.assignments.clone();
+            let generated = loaded(repo.path(), proposal);
+            let workers = generated
+                .plan
+                .assignments
+                .iter()
+                .flat_map(|assignment| &assignment.worker_assignments)
+                .collect::<Vec<_>>();
+            assert_eq!(workers.len(), expected_workers.len());
+            for (worker, expected) in workers.into_iter().zip(&expected_workers) {
+                assert_eq!(worker.id, expected.id);
+                assert_eq!(worker.assigned_paths, expected.assigned_paths);
+                assert_eq!(
+                    worker.role_category,
+                    Some(RoleCategory::NonDelegatingTerminalWorker)
+                );
+            }
+
+            let model = DepthCostModel::uncalibrated_prior();
+            let input = DepthDecisionInput {
+                work_units,
+                estimated_work_tokens: u64::from(work_units) * model.worker_capacity_tokens,
+                max_child_assignments: 2,
+                depth_ceiling: depth,
+            };
+            let expected = decide_depth(
+                &input,
+                &model,
+                &crate::optimizer::EvaluationFunction::shipped_default(),
+            )
+            .unwrap();
+            let document = SupervisorPlanDocument::from_loaded(&generated).unwrap();
+            assert_eq!(document["max_depth"], depth + 1);
+            let emitted = document["fanout_decision"]["emitted_topology"]
+                .as_array()
+                .unwrap();
+            let schedule = document["assignment_schedule"].as_array().unwrap();
+            assert_eq!(emitted.len(), schedule.len());
+            assert_eq!(emitted.len(), coordinators as usize);
+            for (emitted, entry) in emitted.iter().zip(schedule) {
+                assert_eq!(emitted["assignment_id"], entry["assignment_id"]);
+                assert_eq!(
+                    emitted["parent_assignment_id"],
+                    entry["parent_assignment_id"]
+                );
+                assert_eq!(emitted["depth"], entry["depth"]);
+            }
+            assert_eq!(
+                emitted[0]["phase"],
+                if depth == 3 { "planning" } else { "execution" }
+            );
+            let emitted_workers = emitted
+                .iter()
+                .flat_map(|entry| entry["nested_worker_proposals"].as_array().unwrap());
+            assert_eq!(
+                emitted_workers.cloned().collect::<Vec<_>>(),
+                expected_workers
+                    .iter()
+                    .map(|worker| json!(worker.id))
+                    .collect::<Vec<_>>()
+            );
+            let decision = document["depth_decision"].clone();
+            assert_eq!(decision["mode"], "applied");
+            assert_eq!(
+                decision["input_source"],
+                "goal_spec_workstream_capacity_prior"
+            );
+            assert_eq!(decision["record"], serde_json::to_value(expected).unwrap());
+            assert_eq!(decision["record"]["decision"]["depth"], depth);
+            assert_eq!(decision["record"]["decision"]["coordinators"], coordinators);
+            write_tree_policy(repo.path(), 3, 3);
+            let reloaded = document.load_normal_intake(repo.path()).unwrap();
+            assert_eq!(intake_document(&reloaded)["depth_decision"], decision);
+        }
+    }
+
+    #[test]
+    fn authored_shape_and_supplied_depth_decision_are_shadow_evidence() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        write_tree_policy(repo.path(), 2, 4);
+        let generated = loaded(repo.path(), independent_workstream_proposal(4));
+        let carried = SupervisorPlanDocument::from_loaded(&generated).unwrap();
+        let mut authored = serde_json::to_value(&carried).unwrap();
+
+        // Even the exact lowered shape and verbatim receipt can be supplied
+        // by an author. Reopening JSON must never promote them to provenance.
+        let file = repo.path().join("plan.json");
+        assert_eq!(authored["depth_decision"]["mode"], "applied");
+        std::fs::write(&file, serde_json::to_vec(&authored).unwrap()).unwrap();
+        let autopilot = carried.load_autopilot_dispatch(&file, repo.path()).unwrap();
+        assert_eq!(
+            intake_document(&autopilot)["depth_decision"],
+            authored["depth_decision"]
+        );
+        assert_eq!(
+            intake_document(&autopilot)["fanout_decision"],
+            authored["fanout_decision"]
+        );
+        let report = supervisor_plan_document_from_task_file(repo.path(), &file).unwrap();
+        assert_eq!(report["assignments"], authored["assignments"]);
+        assert_eq!(
+            report["resolved_routing_policy"],
+            authored["resolved_routing_policy"]
+        );
+        assert_eq!(report["depth_decision"]["mode"], "shadow");
+        assert!(report.get("fanout_decision").is_none());
+
+        authored.as_object_mut().unwrap().remove("depth_decision");
+        std::fs::write(&file, serde_json::to_vec(&authored).unwrap()).unwrap();
+        assert!(carried.load_autopilot_dispatch(&file, repo.path()).is_err());
+        let reloaded = load_normal_intake_document(authored, repo.path()).unwrap();
+        assert_eq!(
+            intake_document(&reloaded)["depth_decision"]["mode"],
+            "shadow"
+        );
+
+        let mut mutated = carried;
+        mutated["max_gate_corrections"] = json!(0);
+        let reloaded = mutated.load_normal_intake(repo.path()).unwrap();
+        assert_eq!(
+            intake_document(&reloaded)["depth_decision"]["mode"],
+            "shadow"
+        );
+    }
+
+    #[test]
+    fn pre_upgrade_bounded_depth_three_snapshot_keeps_its_plan_binding() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        write_tree_policy(repo.path(), 2, 4);
+        let generated = loaded(repo.path(), independent_workstream_proposal(4));
+        let mut snapshot = intake_document(&generated);
+        snapshot.as_object_mut().unwrap().remove("fanout_decision");
+        assert_eq!(snapshot["max_depth"], 4);
+        snapshot["depth_decision"] = serde_json::to_value(
+            super::super::depth_record::plan_depth_decision(
+                &generated.plan,
+                &generated.plan_metadata.assignment_schedule,
+                Some(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot["depth_decision"]["record"]["input"]["depth_ceiling"],
+            4
+        );
+        let persisted_sha256 =
+            crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&snapshot).unwrap());
+        let binding = |loaded: &LoadedSupervisorPlan| {
+            normalized_supervisor_plan_sha256(
+                &loaded.plan,
+                &loaded.consultant,
+                &loaded.assignment_metadata,
+                &loaded.plan_metadata,
+            )
+            .unwrap()
+        };
+
+        let reloaded = load_normal_intake_document(snapshot.clone(), repo.path()).unwrap();
+        assert_eq!(binding(&reloaded), persisted_sha256);
+        assert_eq!(binding(&generated), persisted_sha256);
+        assert_eq!(
+            intake_document(&reloaded)["depth_decision"]["mode"],
+            "shadow"
+        );
+
+        snapshot["max_gate_corrections"] = json!(0);
+        let changed = load_normal_intake_document(snapshot, repo.path()).unwrap();
+        assert_ne!(binding(&changed), persisted_sha256);
+    }
+
+    #[test]
+    fn direct_lowering_preserves_disjoint_workstreams_and_high_risk_planning() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        write_tree_policy(repo.path(), 3, 4);
+        let proposal = independent_workstream_proposal(2);
+        let expected_workers = proposal.assignments.clone();
+        let generated = loaded(repo.path(), proposal);
+        assert_eq!(generated.plan.assignments.len(), 4);
+        for (pair, expected) in generated
+            .plan
+            .assignments
+            .chunks_exact(2)
+            .zip(expected_workers)
+        {
+            assert_eq!(pair[0].phase, AssignmentPhase::Planning);
+            assert_eq!(pair[1].role, AgentRole::Worker);
+            assert_eq!(pair[1].id, expected.id);
+            assert_eq!(pair[1].assigned_paths, expected.assigned_paths);
+        }
+        assert_eq!(
+            intake_document(&generated)["depth_decision"]["mode"],
+            "shadow"
+        );
+
+        let generated = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "",
+            "Delete obsolete behavior in marker.txt.",
+            None,
+            independent_workstream_proposal(1),
+            Some(repo.path()),
+        )
+        .unwrap();
+        let [planning, worker] = generated.plan.assignments.as_slice() else {
+            panic!("high-risk goal must retain planning and execution assignments");
+        };
+        assert_eq!(planning.phase, AssignmentPhase::Planning);
+        assert_eq!(
+            planning.effective_role_category(),
+            RoleCategory::DelegatingCoordinator
+        );
+        assert_eq!(worker.role, AgentRole::Worker);
     }
 
     fn reseal_intake_decision(document: &mut Value) {
@@ -3764,6 +4374,8 @@ fn supervisor_plan_and_consultant_from_provider_session(
         path_proposal: session.proposal().diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
         resolved_routing_policy,
+        applied_depth_decision: None,
+        applied_fanout_decision: None,
         task_routing_assessment,
         normal_intake_selection: None,
         normal_intake_decision: None,
@@ -5526,11 +6138,45 @@ fn collect_assignment_metadata(
     Ok(())
 }
 
+/// Historical canonical plan document used for checkpoint and cascade bindings.
 pub(super) fn supervisor_plan_value(
     plan: &SupervisorPlan,
     consultant: &SupervisorConsultantPlan,
     assignment_metadata: &AssignmentMetadata,
     plan_metadata: &SupervisorPlanMetadata,
+) -> Result<Value> {
+    supervisor_plan_value_with_depth_evidence(
+        plan,
+        consultant,
+        assignment_metadata,
+        plan_metadata,
+        false,
+    )
+}
+
+/// Project decision evidence for reports while keeping canonical plan bytes
+/// compatible with the historical checkpoint and cascade bindings.
+pub(super) fn supervisor_plan_report_value(
+    plan: &SupervisorPlan,
+    consultant: &SupervisorConsultantPlan,
+    assignment_metadata: &AssignmentMetadata,
+    plan_metadata: &SupervisorPlanMetadata,
+) -> Result<Value> {
+    supervisor_plan_value_with_depth_evidence(
+        plan,
+        consultant,
+        assignment_metadata,
+        plan_metadata,
+        true,
+    )
+}
+
+fn supervisor_plan_value_with_depth_evidence(
+    plan: &SupervisorPlan,
+    consultant: &SupervisorConsultantPlan,
+    assignment_metadata: &AssignmentMetadata,
+    plan_metadata: &SupervisorPlanMetadata,
+    render_applied_depth_evidence: bool,
 ) -> Result<Value> {
     validate_task_routing_assessment_binding(plan, plan_metadata)?;
     validate_authored_check_metadata(plan, assignment_metadata)?;
@@ -5704,26 +6350,50 @@ pub(super) fn supervisor_plan_value(
         serde_json::to_value(&plan_metadata.assignment_schedule)
             .context("failed to serialize assignment schedule")?,
     );
-    object.insert(
-        "coordination_topology".to_string(),
-        serde_json::to_value(coordination_topology_from_plan(
-            plan,
-            &plan_metadata.assignment_schedule,
-        ))
-        .context("failed to serialize coordination topology")?,
-    );
-    object.insert(
-        "depth_decision".to_string(),
-        serde_json::to_value(super::depth_record::plan_depth_decision(
-            plan,
-            &plan_metadata.assignment_schedule,
+    let topology = coordination_topology_from_plan(plan, &plan_metadata.assignment_schedule);
+    let (applied_record, legacy_worker_bound) = if render_applied_depth_evidence {
+        (plan_metadata.applied_depth_decision.clone(), None)
+    } else {
+        // Preserve the historical record verbatim in the canonical document,
+        // including its mode label when the frozen policy supplies a bound.
+        (
+            None,
             plan_metadata
                 .resolved_routing_policy
                 .as_ref()
                 .and_then(|frozen| frozen.policy.tree.max_workers_per_coordinator),
-        )?)
-        .context("failed to serialize depth decision")?,
+        )
+    };
+    let depth_decision = match applied_record {
+        Some(record) => super::depth_record::PlanDepthDecision {
+            mode: "applied".to_string(),
+            input_source: "goal_spec_workstream_capacity_prior".to_string(),
+            tokens_per_work_unit: record.model.worker_capacity_tokens,
+            plan_coordination_depth: topology.derived_coordination_depth,
+            record,
+        },
+        None => super::depth_record::plan_depth_decision(
+            plan,
+            &plan_metadata.assignment_schedule,
+            legacy_worker_bound,
+        )?,
+    };
+    object.insert(
+        "coordination_topology".to_string(),
+        serde_json::to_value(topology).context("failed to serialize coordination topology")?,
     );
+    object.insert(
+        "depth_decision".to_string(),
+        serde_json::to_value(depth_decision).context("failed to serialize depth decision")?,
+    );
+    if render_applied_depth_evidence {
+        if let Some(fanout) = &plan_metadata.applied_fanout_decision {
+            object.insert(
+                "fanout_decision".to_string(),
+                fanout.report_value(plan, &plan_metadata.assignment_schedule)?,
+            );
+        }
+    }
     if !plan_metadata.coverage_gaps.is_empty() {
         object.insert(
             "coverage_gaps".to_string(),
@@ -6492,6 +7162,7 @@ pub fn run_supervisor_plan_file_cascade_with_concurrency_policy_and_primary_work
         allow_primary_worktree,
         objective_profile_override.as_deref(),
         None,
+        None,
         &mut permit,
         &run_external_agent_cancellable_reviewed,
     )
@@ -6557,7 +7228,7 @@ pub fn run_supervisor_goal_spec_cascade_with_concurrency_policy_and_primary_work
 /// task again nor falls back to reading a later repository routing policy.
 pub(crate) fn run_supervisor_normal_document_cascade(
     options: SupervisorRunOptions,
-    document: Value,
+    document: SupervisorPlanDocument,
     concurrency_policy: SupervisorConcurrencyPolicy,
     allow_primary_worktree: bool,
     objective_profile_override: Option<String>,
@@ -6565,7 +7236,7 @@ pub(crate) fn run_supervisor_normal_document_cascade(
     let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
     validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
-    let loaded = load_normal_intake_document(document, &repo)?;
+    let loaded = document.load_normal_intake(&repo)?;
     run_loaded_supervisor_normal_cascade(
         options,
         loaded,
@@ -6867,6 +7538,7 @@ pub(crate) fn run_supervisor_plan_file_cascade_for_autopilot(
                 false,
                 None,
                 source_dispatch.expected_head,
+                source_dispatch.generated_document,
                 before_dispatch,
                 &external_runner,
             )
@@ -6882,6 +7554,7 @@ pub(crate) fn run_supervisor_plan_file_cascade_for_autopilot(
             false,
             None,
             source_dispatch.expected_head,
+            source_dispatch.generated_document,
             before_dispatch,
             &run_external_agent_cancellable_reviewed,
         ),
@@ -6900,13 +7573,17 @@ fn run_supervisor_plan_file_cascade_with_gate(
     allow_primary_worktree: bool,
     objective_profile_override: Option<&str>,
     expected_source_head: Option<Oid>,
+    generated_document: Option<&SupervisorPlanDocument>,
     before_dispatch: &mut dyn FnMut(&SupervisorPlan) -> Result<Option<GateDenial>>,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorCascadeOutcome> {
     let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
     validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
-    let loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
+    let loaded = match generated_document {
+        Some(document) => document.load_autopilot_dispatch(&options.plan_file, &repo)?,
+        None => load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?,
+    };
     run_loaded_supervisor_plan_cascade_with_gate(
         options,
         loaded,
@@ -7298,6 +7975,8 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         path_proposal: source_loaded.plan_metadata.path_proposal.clone(),
         router: source_loaded.plan_metadata.router.clone(),
         resolved_routing_policy: source_loaded.plan_metadata.resolved_routing_policy.clone(),
+        applied_depth_decision: None,
+        applied_fanout_decision: None,
         task_routing_assessment: source_loaded.plan_metadata.task_routing_assessment.clone(),
         normal_intake_selection: source_loaded.plan_metadata.normal_intake_selection.clone(),
         normal_intake_decision: source_loaded.plan_metadata.normal_intake_decision.clone(),
@@ -8454,6 +9133,68 @@ pub(super) mod generated_terminal_worker_tests {
             serde_json::from_value(document).expect("decode hand-authored plan without budget");
         assert_eq!(decoded.max_gate_corrections, 0);
         assert_eq!(decoded.max_child_retries, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn goal_generated_budget_authorizes_mocked_auditor_repair() -> Result<()> {
+        let (_owner, repo) = super::super::tests::injected_repository();
+        let generated = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "",
+            "Update alpha behavior.",
+            None,
+            ordinary_proposal(),
+            Some(&repo),
+        )?;
+        let [worker] = generated.plan.assignments.as_slice() else {
+            bail!("fixture must lower to a direct Worker");
+        };
+        let run_id = RunId::new("goal-generated-mocked-repair")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "goal-generated-correction-test",
+        )?;
+        let mut journal = Some(OrchestrationEventJournal::new(
+            "goal-generated-correction-fixture",
+            run_id.as_str(),
+        ));
+        let mut autonomy_kpis = AutonomyKpiCollector::default();
+        let artifacts = Mutex::new(SharedSupervisorArtifacts {
+            writer: &mut writer,
+            journal: &mut journal,
+            autonomy_kpis: &mut autonomy_kpis,
+            checkpoint: None,
+        });
+
+        // The lens rejection and successful repair are injected at the gate boundary.
+        let denial = GateDenial::new(
+            gate_correlation_id(&worker.id, 1),
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::ImplementationDefect,
+            },
+            VerifiedGateContext::new(&worker.id, GateCheckSource::Auditor, &worker.assigned_paths)?,
+        )?;
+        let mut tracker = GateCorrectionTracker::new(generated.plan.max_gate_corrections);
+        let authorized = tracker.authorize(
+            denial.clone(),
+            &artifacts,
+            &worker.id,
+            run_id.as_str(),
+            &mut Vec::new(),
+        )?;
+        assert_eq!(authorized, Some(denial));
+        tracker.self_corrected(&artifacts, &worker.id, run_id.as_str())?;
+        let [outcome] = tracker.outcomes.as_slice() else {
+            bail!("expected one terminal correction outcome");
+        };
+        assert_eq!(outcome.correction_attempts, 1);
+        assert_eq!(
+            outcome.terminal_class,
+            GateCorrectionTerminalClass::SelfCorrected
+        );
+        Ok(())
     }
 
     #[test]

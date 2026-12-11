@@ -2661,13 +2661,15 @@ fn final_launch_admission_refusal_recovers_discard_without_replaying_admission()
     let fixture = Fixture::new();
     fixture.transport.0.lock().unwrap().lost_discard = true;
     let admission_calls = std::cell::Cell::new(0);
+    let cancellation = ProcessCancellation::new();
+    let sibling_cancellation = cancellation.child_scope();
     let dispatch = |before_launch: &dyn Fn(QuotaAttempt) -> Result<()>| {
         fixture.host.dispatch_with_launch_admission(
             &fixture.repo,
             fixture.identity(),
             &[PathBuf::from("src")],
             &fixture.command,
-            &ProcessCancellation::new(),
+            &cancellation,
             before_launch,
         )
     };
@@ -2688,6 +2690,8 @@ fn final_launch_admission_refusal_recovers_discard_without_replaying_admission()
     assert!(format!("{error:#}").contains("cleanup requires identical-attempt reconciliation"));
     assert!(!launch_may_have_started(&error));
     assert_eq!(admission_calls.get(), 1);
+    assert!(!cancellation.is_cancelled());
+    assert!(!sibling_cancellation.is_cancelled());
     {
         let journal = fixture.journal();
         let rollback_index = journal

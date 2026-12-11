@@ -228,6 +228,7 @@ fn assert_bound_vibe_reselection(resolution: SupervisorSelectionResolution) -> R
                 BudgetSignal::Continue,
                 &[],
                 None,
+                None,
             )?;
             let decision = &replay.decisions[0].1;
             let input = &decision.normalized_input;
@@ -276,6 +277,7 @@ fn assert_bound_vibe_reselection(resolution: SupervisorSelectionResolution) -> R
         BudgetSignal::Continue,
         &[],
         None,
+        None,
     )?;
     for (_, decision) in replay.decisions {
         assert!(decision
@@ -312,6 +314,7 @@ fn vibe_reselection_without_bound_executable_adds_no_lane() -> Result<()> {
             retry_count,
             BudgetSignal::Continue,
             &[],
+            None,
             None,
         )?;
         let decision = &replay.decisions[0].1;

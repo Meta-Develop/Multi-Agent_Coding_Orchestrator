@@ -99,6 +99,17 @@ impl AssignmentMessagingLaunch {
         request: &Value,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Value> {
+        self.forward_worker_request_until(run_id, task_id, request, None, cancelled)
+    }
+
+    pub(crate) fn forward_worker_request_until(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        request: &Value,
+        deadline: Option<Instant>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value> {
         if cancelled() {
             bail!("assignment messaging forward cancelled");
         }
@@ -123,13 +134,17 @@ impl AssignmentMessagingLaunch {
         encoded.push(b'\n');
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let budget = ConnectionBudget::new(CONNECTION_BUDGET, shutdown, cancelled);
+        let mut budget = ConnectionBudget::new(CONNECTION_BUDGET, shutdown, cancelled);
+        if let Some(deadline) = deadline {
+            budget.deadline = budget.deadline.min(deadline);
+        }
         let mut stream = connect_bounded(address, &budget).map_err(map_forward_io)?;
         let _ = stream.set_nodelay(true);
         write_all_bounded(&mut stream, &encoded, &budget).map_err(map_forward_io)?;
         let line = read_exact_ndjson_line(&mut stream, MAX_RESPONSE_BYTES, &budget)
             .map_err(map_forward_io)?
             .ok_or_else(|| anyhow::anyhow!("assignment messaging forward response was rejected"))?;
+        budget.check_continue().map_err(map_forward_io)?;
         accepted_forward_result(&line)
     }
 

@@ -973,12 +973,29 @@ impl PreparedProcessTree {
                         ))
                     } else if _operation_deadline.is_some_and(|deadline| Instant::now() >= deadline)
                     {
+                        let cleanup = TreeCleanup {
+                            error: None,
+                            // A missing cgroup is ambiguous while an unobserved launcher
+                            // could still be starting its unit.
+                            process_tree: if unit.observed_owned || unit.launcher_completed {
+                                ProcessTreeEvidence::VerifiedEmpty(
+                                    ContainmentBackend::SystemdUserService,
+                                )
+                            } else {
+                                ProcessTreeEvidence::Unverified(
+                                    ContainmentBackend::SystemdUserService,
+                                )
+                            },
+                            side_effects: unit.side_effect_evidence(),
+                            read_only: None,
+                        };
                         Err(setup_timeout_error(
                             label,
                             command,
                             "strict containment start gate",
                             source.to_string(),
-                        ))
+                        )
+                        .with_setup_timeout_rollback(child, cleanup))
                     } else {
                         Err(process_ownership_error(
                             label.to_string(),
@@ -1216,17 +1233,24 @@ impl AttachedProcessTree {
                         &mut cleanup,
                     );
                     if let Some(error) = validation_failure {
-                        return Err(start_gate_rollback_failure(
-                            child,
-                            label,
-                            command.to_string(),
-                            error,
-                            cleanup,
-                        ));
+                        return Err(ProcessRunError::IoSetup {
+                            label: label.to_string(),
+                            command: command.to_string(),
+                            source: pre_release_rollback_source(
+                                child,
+                                label,
+                                "pre-start owner callback rollback",
+                                error,
+                                cleanup,
+                            ),
+                        });
                     }
                     let cancelled = cancellation.is_cancelled()
                         || matches!(&released, Err(error) if error.is_cancelled());
                     let source = match released {
+                        Err(error @ ProcessRunError::SetupTimeout { .. }) if !cancelled => {
+                            return Err(error.with_setup_timeout_rollback(child, cleanup));
+                        }
                         Err(error) if !cancelled => {
                             return Err(append_process_run_error_cleanup(error, cleanup.error));
                         }
@@ -1257,15 +1281,13 @@ impl AttachedProcessTree {
                             cleanup.error,
                         ))
                     } else if deadline_expired || deadlines.setup_expired() {
-                        Err(append_process_run_error_cleanup(
-                            setup_timeout_error(
-                                label,
-                                command,
-                                "strict containment start gate",
-                                source.to_string(),
-                            ),
-                            cleanup.error,
-                        ))
+                        Err(setup_timeout_error(
+                            label,
+                            command,
+                            "strict containment start gate",
+                            source.to_string(),
+                        )
+                        .with_setup_timeout_rollback(child, cleanup))
                     } else {
                         Err(append_process_run_error_cleanup(
                             process_ownership_error(label.to_string(), command.to_string(), source),
@@ -1291,7 +1313,8 @@ impl AttachedProcessTree {
                         command,
                         "Windows Job Object attachment",
                         "the total operation deadline expired before the suspended child was resumed",
-                    ));
+                    )
+                    .with_setup_timeout_rollback(child, cleanup));
                 }
                 if let Err(source) = resume_suspended_child(child) {
                     let cleanup = job.cleanup(label, "startup rollback", self.side_effects);

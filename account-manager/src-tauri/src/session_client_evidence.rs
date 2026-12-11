@@ -113,11 +113,19 @@ pub struct OperatorEvidence {
     version: u32,
     progress: Option<Progress>,
     independent_review: Vec<IndependentReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    weekly_quota_warnings: Vec<String>,
     truncated: bool,
 }
 impl OperatorEvidence {
     fn valid(&self, simulated: bool) -> bool {
         self.version == 1
+            && self.weekly_quota_warnings.len() <= 16
+            && self.weekly_quota_warnings.iter().all(|message| {
+                message.len() <= 640
+                    && message.starts_with("Weekly account allowance exhausted for runtime ")
+                    && message.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+            })
             && self.progress.as_ref().is_none_or(|p| {
                 p.assignments.len() <= 64
                     && unique(p.assignments.iter().map(|r| r.assignment_id.as_str()))

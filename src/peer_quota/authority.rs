@@ -361,6 +361,8 @@ impl PeerQuotaStore {
         units: u64,
         now: u64,
     ) -> Result<PeerAdmissionRequest, PeerQuotaError> {
+        #[cfg(all(test, target_os = "linux"))]
+        let now = NEXT_RESERVE_TIME_FOR_TEST.take().unwrap_or(now);
         self.access_mutation(|snapshot| {
             // A restarted coordinator may no longer have its local reservation ID.
             // Retry final, trusted observations before testing the shared ceiling.
@@ -412,6 +414,10 @@ impl PeerQuotaStore {
             // The admission replay checks freshness and clock without minting a
             // reservation. Never let a replay recreate a missing reservation.
             snapshot.ledger.admit(request, now)?;
+            #[cfg(all(test, unix))]
+            if let Some(hook) = CLAIM_HOOK_FOR_TEST.with(std::cell::RefCell::take) {
+                hook();
+            }
             snapshot.claimed.insert(request.reservation_id);
             if let Some(attempt) = attempt {
                 snapshot
@@ -605,6 +611,29 @@ impl PeerQuotaStore {
                 .reconcile_account(account, ceiling, used, observed_at)
         })
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static NEXT_RESERVE_TIME_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_next_reserve_time_for_test(now: u64) {
+    assert!(NEXT_RESERVE_TIME_FOR_TEST.replace(Some(now)).is_none());
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static CLAIM_HOOK_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_claim_hook_for_test(hook: impl FnOnce() + 'static) {
+    CLAIM_HOOK_FOR_TEST.with(|slot| {
+        assert!(slot.replace(Some(Box::new(hook))).is_none());
+    });
 }
 
 #[cfg(target_os = "linux")]

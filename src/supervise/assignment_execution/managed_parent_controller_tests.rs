@@ -5,6 +5,145 @@ use crate::messaging::transport::{
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 
+pub(super) const WEEKLY_RELEASE_CASE: &str = "managed-cycle-isolated-weekly-claim";
+pub(super) const STALE_COORDINATOR_RESERVE_CASE: &str = "managed-cycle-isolated-stale-coordinator";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WeeklyContinuationFixture {
+    Chained,
+    StalePreparation,
+    StaleCoordinator,
+    LaunchBinding,
+    TransportRefused,
+    AdmissionRefused,
+    ClaimInFlight,
+    Returned,
+    ReturnedWithDrift,
+    ReturnedCompleted,
+}
+
+impl WeeklyContinuationFixture {
+    fn for_case(case: &str) -> Option<Self> {
+        match case {
+            "managed-cycle-isolated-weekly-chained" => Some(Self::Chained),
+            "managed-cycle-isolated-weekly-stale-preparation" => Some(Self::StalePreparation),
+            STALE_COORDINATOR_RESERVE_CASE => Some(Self::StaleCoordinator),
+            "managed-cycle-isolated-weekly-launch-binding" => Some(Self::LaunchBinding),
+            "managed-cycle-isolated-weekly-transport" => Some(Self::TransportRefused),
+            "managed-cycle-isolated-weekly-admission" => Some(Self::AdmissionRefused),
+            WEEKLY_RELEASE_CASE => Some(Self::ClaimInFlight),
+            "managed-cycle-isolated-weekly-returned" => Some(Self::Returned),
+            "managed-cycle-isolated-weekly-returned-with-drift" => Some(Self::ReturnedWithDrift),
+            "managed-cycle-isolated-weekly-completed" => Some(Self::ReturnedCompleted),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn observe_weekly_preparation_fixture(ledger: &RunBudgetLedger) -> Result<()> {
+    use crate::account_admission::WeeklyAllowanceExhausted;
+
+    let fixture = WEEKLY_CONTINUATION_FIXTURE.get();
+    if fixture == Some(WeeklyContinuationFixture::StaleCoordinator) {
+        let now = crate::budget_ledger::unix_now()?;
+        assert_eq!(
+            ledger.shared_account.weekly_admission_error("codex", now),
+            None
+        );
+        // Age the coordinator snapshot for the next reserve only, after both Workers return.
+        crate::peer_quota::authority::set_next_reserve_time_for_test(now + 7_200);
+        return Ok(());
+    }
+    if !matches!(
+        fixture,
+        Some(
+            WeeklyContinuationFixture::Chained
+                | WeeklyContinuationFixture::StalePreparation
+                | WeeklyContinuationFixture::LaunchBinding
+        )
+    ) {
+        return Ok(());
+    }
+    let now = crate::budget_ledger::unix_now()?;
+    let observed = WeeklyAllowanceExhausted {
+        observed_at_secs: if fixture == Some(WeeklyContinuationFixture::StalePreparation) {
+            now - account_quota::WEEKLY_NOTICE_MAX_AGE_SECS - 1
+        } else {
+            now
+        },
+        reset_at_secs: Some(now + 3_600),
+    };
+    if fixture != Some(WeeklyContinuationFixture::StalePreparation) {
+        ledger
+            .shared_account
+            .record_weekly_exhaustion("cursor", observed, now);
+    }
+    let _finding = account_quota::observe_weekly_exhaustion(
+        ledger,
+        AgentRole::ChildOrchestrator,
+        SupervisorRuntime::Codex,
+        Some(observed),
+    );
+    Ok(())
+}
+
+thread_local! {
+    static WEEKLY_CONTINUATION_FIXTURE: std::cell::Cell<Option<WeeklyContinuationFixture>> =
+        const { std::cell::Cell::new(None) };
+}
+
+// Set up the refusal after preparation so the controller runs the real entry gates.
+pub(super) fn configure_weekly_pre_entry_fixture(
+    ledger: &RunBudgetLedger,
+    prepared: &mut PreparedChildAttempt<'_>,
+) {
+    match WEEKLY_CONTINUATION_FIXTURE.get() {
+        Some(WeeklyContinuationFixture::TransportRefused) => {
+            prepared.weekly_continuation_fallback = true;
+            prepared.command.model = None;
+        }
+        Some(WeeklyContinuationFixture::AdmissionRefused) => {
+            prepared.weekly_continuation_fallback = true;
+            prepared.command.assignment_process_launch_attempt = None;
+        }
+        Some(WeeklyContinuationFixture::ClaimInFlight) => {
+            assert!(!prepared.weekly_continuation_fallback);
+            assert_eq!(prepared.launch_runtime, SupervisorRuntime::Codex);
+            let shared_account = ledger.shared_account.clone();
+            crate::peer_quota::authority::set_claim_hook_for_test(move || {
+                // Keep the coordinator claim open until a sibling records exhaustion.
+                std::thread::spawn(move || {
+                    let now = crate::budget_ledger::unix_now().unwrap();
+                    shared_account.record_weekly_exhaustion(
+                        "fake",
+                        crate::account_admission::WeeklyAllowanceExhausted {
+                            observed_at_secs: now,
+                            reset_at_secs: None,
+                        },
+                        now,
+                    );
+                })
+                .join()
+                .unwrap();
+            });
+        }
+        _ => {}
+    }
+}
+
+// Inject at the trusted observation boundary. The ordinary injected runner
+// still supplies the returned process and settlement evidence.
+pub(super) fn weekly_return_fixture() -> bool {
+    matches!(
+        WEEKLY_CONTINUATION_FIXTURE.get(),
+        Some(
+            WeeklyContinuationFixture::Returned
+                | WeeklyContinuationFixture::ReturnedWithDrift
+                | WeeklyContinuationFixture::ReturnedCompleted
+        )
+    )
+}
+
 pub(super) fn submit_worker_request(
     launch: &AssignmentMessagingLaunch,
     run: &str,
@@ -84,6 +223,8 @@ pub(super) fn exercise(
         fs::create_dir(&report)
             .context("plant a directory where the initial evidence file must be imported")?;
     }
+    let original_weekly_fixture =
+        WEEKLY_CONTINUATION_FIXTURE.replace(WeeklyContinuationFixture::for_case(case));
     let result = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
         context,
         outcome,
@@ -97,6 +238,7 @@ pub(super) fn exercise(
         &schemas.join("worker-report.schema.json"),
         &schemas.join("auditor-report.schema.json"),
     );
+    WEEKLY_CONTINUATION_FIXTURE.set(original_weekly_fixture);
     overlapping_workers.check()?;
     let observed = calls.lock().unwrap().clone();
     if case.starts_with("managed-cycle-isolated-") {
@@ -411,7 +553,23 @@ fn exercise_isolated_result(
         preflight.issue_nested_turn(1).is_err(),
         "spent frozen turn was replayed"
     );
-    if case == "managed-cycle-isolated-happy" || case == "managed-cycle-isolated-raw-false" {
+    if let Some(fixture) = WeeklyContinuationFixture::for_case(case).filter(|fixture| {
+        !matches!(
+            fixture,
+            WeeklyContinuationFixture::ReturnedCompleted
+                | WeeklyContinuationFixture::StaleCoordinator
+        )
+    }) {
+        return assert_weekly_continuation_checkpoint(
+            fixture, context, preflight, outcome, result, observed,
+        );
+    }
+    if matches!(
+        case,
+        "managed-cycle-isolated-happy"
+            | "managed-cycle-isolated-raw-false"
+            | "managed-cycle-isolated-weekly-completed"
+    ) {
         let collected = result?;
         assert!(!report_failed(&collected.attempt_report));
         assert!(collected.report_shape_problems.is_empty());
@@ -450,6 +608,20 @@ fn exercise_isolated_result(
         held_resources(context, preflight)?;
     } else {
         assert!(result.is_err(), "isolated refusal case accepted: {case}");
+        if case == STALE_COORDINATOR_RESERVE_CASE {
+            let error = result
+                .as_ref()
+                .err()
+                .context("coordinator reserve succeeded")?;
+            assert_eq!(
+                error.downcast_ref::<crate::peer_quota::PeerQuotaError>(),
+                Some(&crate::peer_quota::PeerQuotaError::LedgerStale)
+            );
+            assert!(outcome.assignment_failed);
+            assert!(outcome.candidate_inspection.is_none());
+            assert!(outcome.release_errors.is_empty());
+            assert_eq!(outcome.released_claims.len(), 2);
+        }
         if case == "managed-cycle-isolated-final-ineligible-parent" {
             assert!(format!("{:#}", result.err().unwrap())
                 .contains("isolated parent failed ordinary materialization eligibility"));
@@ -516,6 +688,209 @@ fn exercise_isolated_result(
         }
     }
     Ok(())
+}
+
+fn assert_weekly_continuation_checkpoint(
+    fixture: WeeklyContinuationFixture,
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    outcome: &AssignmentExecutionOutcome,
+    result: Result<CollectedChildAttempt<'_>>,
+    observed: &[String],
+) -> Result<()> {
+    let error = result
+        .err()
+        .context("exhausted continuation was accepted")?;
+    assert!(
+        error.downcast_ref::<WeeklyContinuationBlocked>().is_some(),
+        "{error:#}"
+    );
+    let (parent_calls, error_fragment) = match fixture {
+        WeeklyContinuationFixture::Chained => {
+            assert!(
+                outcome.selection_decisions.is_empty(),
+                "C was authorized using A's policy"
+            );
+            let replay = |source| {
+                context.budget_policy.clone().reselect_with_weekly_source(
+                    context.options.runtime,
+                    context.runtime_model_catalog,
+                    SelectorReselectionRequest {
+                        roles: &[AgentRole::ChildOrchestrator],
+                        assignment_id: Some(&preflight.assignment.id),
+                        attempt: 2,
+                        primary_cause: SupervisorSelectionEventCause::Retry,
+                        retry_count: 0,
+                        budget_signal: crate::selection::BudgetSignal::Continue,
+                        environment_rejections: &[],
+                    },
+                    Some(source),
+                )
+            };
+            assert!(
+                replay(SupervisorRuntime::Codex).is_err(),
+                "B forbids fallback"
+            );
+            let events = replay(SupervisorRuntime::Cursor)?;
+            let decision = &events[0].provenance;
+            assert_eq!(
+                decision
+                    .choice
+                    .as_ref()
+                    .context("A authorizes C")?
+                    .candidate
+                    .runtime,
+                "grok"
+            );
+            let mut input = decision.normalized_input.clone();
+            context
+                .budget_ledger
+                .shared_account
+                .constrain_weekly_selection(&mut input, "codex", crate::budget_ledger::unix_now()?);
+            assert!(input.pools.iter().all(|pool| !pool.admission_open));
+            (1, "weekly allowance exhaustion stopped")
+        }
+        WeeklyContinuationFixture::StalePreparation => {
+            assert_eq!(
+                error.downcast_ref::<crate::peer_quota::PeerQuotaError>(),
+                Some(&crate::peer_quota::PeerQuotaError::LedgerStale)
+            );
+            (1, "account usage snapshot stale")
+        }
+        WeeklyContinuationFixture::LaunchBinding => {
+            let decision = &outcome.selection_decisions[0].provenance;
+            assert_eq!(
+                decision
+                    .choice
+                    .as_ref()
+                    .context("B authorizes C")?
+                    .candidate
+                    .runtime,
+                "grok"
+            );
+            assert_eq!(
+                decision
+                    .normalized_input
+                    .quota_source
+                    .as_ref()
+                    .context("fallback allowance")?
+                    .runtime
+                    .as_str(),
+                "codex"
+            );
+            (1, "Grok executable")
+        }
+        WeeklyContinuationFixture::TransportRefused => (1, "no verified managed control transport"),
+        WeeklyContinuationFixture::AdmissionRefused => (
+            1,
+            "does not bind the current run, parent, subject and attempt",
+        ),
+        WeeklyContinuationFixture::ClaimInFlight => {
+            assert_eq!(
+                error.downcast_ref::<crate::peer_quota::PeerQuotaError>(),
+                Some(&crate::peer_quota::PeerQuotaError::QuotaExhausted)
+            );
+            (
+                1,
+                "weekly allowance fence closed before provider invocation",
+            )
+        }
+        WeeklyContinuationFixture::Returned | WeeklyContinuationFixture::ReturnedWithDrift => {
+            (2, "weekly allowance exhaustion stopped")
+        }
+        WeeklyContinuationFixture::ReturnedCompleted
+        | WeeklyContinuationFixture::StaleCoordinator => {
+            bail!("expected a stopped continuation fixture")
+        }
+    };
+    assert!(format!("{error:#}").contains(error_fragment), "{error:#}");
+    assert_eq!(
+        observed.iter().filter(|id| id.as_str() == "parent").count(),
+        parent_calls
+    );
+    assert!(outcome.assignment_failed);
+    let (incoming, capture) = invocation_scratch_names(context.index, 2, false, true);
+    assert!(!context.run_dir.join(incoming).exists());
+    assert!(!context.run_dir.join(capture).exists());
+    assert_eq!(
+        current_head_oid(&preflight.worktree.path)?,
+        preflight.child_base_head
+    );
+    assert_eq!(
+        fs::read(preflight.worktree.path.join("src/other.rs"))?.as_slice(),
+        b"// written by worker-two\n"
+    );
+    if fixture == WeeklyContinuationFixture::ReturnedWithDrift {
+        assert!(outcome.authority_requires_quarantine());
+        assert!(outcome.candidate_inspection.is_none());
+        assert!(outcome.released_claims.is_empty());
+        assert_eq!(context.sync_store.snapshot()?.len(), 3);
+        assert!(outcome
+            .release_errors
+            .iter()
+            .any(|error| error.contains("bound parent candidate snapshot changed")));
+    } else {
+        assert!(!outcome.authority_requires_quarantine());
+        assert!(outcome.release_errors.is_empty());
+        held_resources(context, preflight)?;
+        assert_eq!(outcome.released_claims.len(), 2);
+        let receipt = outcome
+            .candidate_inspection
+            .as_ref()
+            .context("missing Worker checkpoint receipt")?;
+        assert_eq!(
+            receipt.changed_paths,
+            [PathBuf::from("src/lib.rs"), PathBuf::from("src/other.rs")]
+        );
+        assert_eq!(
+            receipt.binding,
+            inspect_assignment_candidate(context, preflight)?.binding
+        );
+        assert_eq!(
+            fs::read(preflight.worktree.path.join("src/lib.rs"))?.as_slice(),
+            b"// written by worker\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_cycle_chained_weekly_fallback_uses_the_interrupted_allowance() -> Result<()> {
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-chained")
+}
+
+#[test]
+fn managed_cycle_weekly_preparation_refusals_keep_verified_worker_candidate() -> Result<()> {
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-stale-preparation")?;
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-launch-binding")
+}
+
+#[test]
+fn managed_cycle_stale_coordinator_reserve_discards_worker_candidate() -> Result<()> {
+    super::nested_driver_tests::driver_fixture(STALE_COORDINATOR_RESERVE_CASE)
+}
+
+#[test]
+fn managed_cycle_weekly_fallback_keeps_workers_when_pre_entry_gates_refuse() -> Result<()> {
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-transport")?;
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-admission")
+}
+
+#[test]
+fn managed_cycle_weekly_claim_refusal_keeps_original_route_checkpoint() -> Result<()> {
+    super::nested_driver_tests::driver_fixture(WEEKLY_RELEASE_CASE)
+}
+
+#[test]
+fn managed_cycle_weekly_return_keeps_workers_only_when_the_candidate_stays_verified() -> Result<()>
+{
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-returned")?;
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-returned-with-drift")
+}
+
+#[test]
+fn managed_cycle_completed_parent_still_finishes_when_it_reports_weekly_exhaustion() -> Result<()> {
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-completed")
 }
 
 fn exercise_isolated_capacity_result(

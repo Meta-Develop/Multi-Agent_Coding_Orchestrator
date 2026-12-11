@@ -4,6 +4,13 @@
 
 use super::*;
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    // The injected runner supplies the typed notice without a provider session.
+    static TEST_WEEKLY_EXHAUSTION: std::cell::Cell<Option<crate::account_admission::WeeklyAllowanceExhausted>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Evidence for the enclosing parent's gate, never an accepted/materialized change.
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct NestedWorkerAttemptEvidence {
@@ -622,25 +629,27 @@ fn execute_nested_worker_dispatch(
             parent: Some(&preflight.assignment.id),
         };
         let run = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assignment_executor::dispatch_assignment_external(
-                context.assignment_metadata,
-                context.repo,
-                &context.options.run_id,
-                &preflight.assignment.id,
-                Some(worker_id),
-                parent_attempt,
-                &subject.assigned_paths,
-                &command,
-                cancellation,
-                requires_hosted_pre_action_review(&command).then_some(
-                    ExternalPreActionReviewRuntime {
-                        context: &review,
-                        journal: &mut review_journal,
-                    },
-                ),
-                context.external_runner,
-                &|quota_attempt| reservation.claim_before_ssh_launch(quota_attempt, placed_runtime),
-            )
+            reservation.with_ssh_launch_admission(placed_runtime, |admit_launch| {
+                assignment_executor::dispatch_assignment_external(
+                    context.assignment_metadata,
+                    context.repo,
+                    &context.options.run_id,
+                    &preflight.assignment.id,
+                    Some(worker_id),
+                    parent_attempt,
+                    &subject.assigned_paths,
+                    &command,
+                    cancellation,
+                    requires_hosted_pre_action_review(&command).then_some(
+                        ExternalPreActionReviewRuntime {
+                            context: &review,
+                            journal: &mut review_journal,
+                        },
+                    ),
+                    context.external_runner,
+                    admit_launch,
+                )
+            })
         })) {
             Ok(Err(error)) if remote_execution::terminal_cleanup_confirmed(&error) => {
                 quiescence_verified = true;
@@ -695,6 +704,17 @@ fn execute_nested_worker_dispatch(
         };
         // No early return after invocation until accounting and evidence cleanup have
         // both been attempted. Unknown quiescence retains both private scratch roots.
+        let observation = run.observed_weekly_allowance_exhaustion();
+        #[cfg(all(test, target_os = "linux"))]
+        let observation = observation.or(TEST_WEEKLY_EXHAUSTION.with(std::cell::Cell::take));
+        outcome
+            .findings
+            .extend(account_quota::observe_weekly_exhaustion(
+                context.budget_ledger,
+                subject.role,
+                runtime,
+                observation,
+            ));
         quiescence_verified = run.scratch_quiescence_verified();
         let settlement = reservation.settle_bound_runtime(&run, &command);
         let budget_binding_persistence =
@@ -805,6 +825,13 @@ fn execute_nested_worker_dispatch(
             capacity_retry: *capacity_retry_used,
         }))
     })();
+    if !invoked && result.as_ref().is_err_and(refused_by_weekly_allowance) {
+        outcome.findings.extend(weekly_launch_refusal(
+            context.budget_ledger,
+            subject.role,
+            runtime,
+        ));
+    }
     if result.is_err() {
         if invoked {
             // The parent must not continue accepting changes after uncertain execution.
@@ -1272,7 +1299,48 @@ mod tests {
         } else {
             RunBudgetLimits::default()
         };
+        #[cfg(target_os = "linux")]
+        let _weekly_routes = if case == "weekly-local-only" {
+            // Mirror supervise run with --shared-account-trust omitted.
+            Some((
+                tempfile::tempdir()?,
+                account_quota::bind_shared_account_routes(Vec::new())?,
+            ))
+        } else if case.starts_with("weekly-") {
+            let (directory, store, alias) = account_quota::tests::fixture(100);
+            let codex = account_quota::SharedAccountRoute {
+                runtime: "codex".into(),
+                admission: alias.admission.clone(),
+            };
+            let other = account_quota::SharedAccountRoute {
+                runtime: "grok".into(),
+                admission: crate::account_admission::CoordinatorAccountAdmission::new(
+                    crate::peer_quota::authority::PeerQuotaClient::CoordinatorLocal(store),
+                    2,
+                    11,
+                    10,
+                )?,
+            };
+            let guard = account_quota::bind_shared_account_routes(vec![codex, alias, other])?;
+            Some((directory, guard))
+        } else {
+            None
+        };
         let ledger = RunBudgetLedger::new(limits)?;
+        #[cfg(target_os = "linux")]
+        let weekly_observation = if case.starts_with("weekly-") {
+            let now = crate::budget_ledger::unix_now()?;
+            Some(crate::account_admission::WeeklyAllowanceExhausted {
+                observed_at_secs: if case == "weekly-stale" {
+                    now - account_quota::WEEKLY_NOTICE_MAX_AGE_SECS - 1
+                } else {
+                    now
+                },
+                reset_at_secs: Some(now + 3_600),
+            })
+        } else {
+            None
+        };
         let mut metadata = AssignmentMetadata::new();
         if case == "ssh-untrusted" || ssh_cleaned {
             let selection: ExecutorSelection =
@@ -1455,7 +1523,7 @@ mod tests {
                 changed.bind_live_token_grant(command.live_token_grant_for_test().cloned());
                 run.retain_live_budget_invocation_for_test(&changed);
             }
-            if matches!(case, "report" | "live-report") {
+            if matches!(case, "report" | "live-report" | "weekly-report") {
                 run.output_last_message = Some(b"{}".to_vec());
             }
             if case == "scope" {
@@ -1468,6 +1536,8 @@ mod tests {
             if case == "revoked-after" {
                 sync_store.release(claim.token).unwrap();
             }
+            #[cfg(target_os = "linux")]
+            TEST_WEEKLY_EXHAUSTION.with(|observation| observation.set(weekly_observation));
             run
         };
         let context = AssignmentExecutionContext {
@@ -1631,6 +1701,75 @@ mod tests {
                 "worker"
             },
         );
+        #[cfg(target_os = "linux")]
+        if let Some(observation) = weekly_observation {
+            use crate::peer_quota::PeerQuotaError;
+
+            let stale = case == "weekly-stale";
+            let expected_error = if stale {
+                PeerQuotaError::LedgerStale
+            } else {
+                PeerQuotaError::QuotaExhausted
+            };
+            let now = crate::budget_ledger::unix_now()?;
+            let shared = &ledger.shared_account;
+            assert_eq!(
+                shared.weekly_admission_error("codex", now),
+                Some(expected_error)
+            );
+            assert_eq!(
+                shared.weekly_admission_error("fake", now),
+                (case != "weekly-local-only").then_some(expected_error)
+            );
+            assert_eq!(shared.weekly_admission_error("grok", now), None);
+            assert_eq!(outcome.findings.len(), usize::from(!stale));
+            if !stale {
+                let warning = &outcome.findings[0];
+                assert_eq!(warning.severity, FindingSeverity::Warning);
+                assert!(warning.message.contains("runtime codex, role worker"));
+                assert!(warning
+                    .message
+                    .contains("Recorded exhaustion during execution"));
+                assert!(warning
+                    .message
+                    .contains(&format!("Reset: {}", observation.reset_at_secs.unwrap())));
+            }
+            if case == "weekly-report" {
+                let error = result.err().context("malformed Worker report must fail")?;
+                assert!(error
+                    .to_string()
+                    .contains("failed to parse direct worker report"));
+                assert!(outcome.assignment_failed);
+            } else {
+                assert_eq!(result?.report().id, "worker");
+                let error = execute_nested_worker_attempt(
+                    &context,
+                    &preflight,
+                    &mut permit,
+                    &mut outcome,
+                    1,
+                    "sibling",
+                )
+                .err()
+                .context("sibling must fail shared account admission")?;
+                assert_eq!(
+                    error.downcast_ref::<PeerQuotaError>(),
+                    Some(&expected_error)
+                );
+                assert!(!cancellation.is_cancelled());
+                assert_eq!(outcome.findings.len(), if stale { 0 } else { 2 });
+                if !stale {
+                    let warning = &outcome.findings[1].message;
+                    assert!(warning.contains("runtime codex, role worker"));
+                    assert!(warning.contains("Withheld the launch"));
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outcome.command_records.len(), 1);
+            assert_eq!(ledger.report()?.active_reservations, 0);
+            assert_eq!(ledger.report()?.charges.len(), 1);
+            return Ok(());
+        }
         if case.starts_with("capacity-") {
             let expected_calls = if case == "capacity-changed" { 1 } else { 2 };
             assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
@@ -1675,6 +1814,9 @@ mod tests {
                 .join("nested/parent/attempt-1/worker/journals/worker.jsonl")
                 .is_file());
             assert_eq!(outcome.command_records.len(), 1);
+            assert!(outcome.findings.iter().all(|finding| !finding
+                .message
+                .starts_with(account_quota::WEEKLY_WARNING_PREFIX)));
             assert!(execute_nested_worker_attempt(
                 &context,
                 &preflight,
@@ -2018,6 +2160,22 @@ mod tests {
     )]
     fn nested_executor_happy_path_reuses_parent_and_rejects_replay() -> Result<()> {
         execution_fixture("happy")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_worker_weekly_observation_closes_sibling_admission_before_collection() -> Result<()> {
+        for case in ["weekly-fresh", "weekly-stale", "weekly-report"] {
+            execution_fixture(case)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_worker_weekly_observation_blocks_same_route_without_shared_account_trust(
+    ) -> Result<()> {
+        execution_fixture("weekly-local-only")
     }
 
     #[test]

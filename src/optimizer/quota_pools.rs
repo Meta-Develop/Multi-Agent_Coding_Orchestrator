@@ -412,6 +412,19 @@ impl LedgerEntry {
         }
     }
 
+    pub(crate) fn from_workspace_usage(tokens: u64, requests: u64, revision: String) -> Self {
+        // Durable completion IDs can be longer than selector identifiers.
+        let revision = if parse_identifier(&revision).is_ok() {
+            revision
+        } else {
+            format!(
+                "sha256:{}",
+                crate::artifacts::state_auth::sha256_hex(revision.as_bytes())
+            )
+        };
+        Self::local(tokens, requests, revision)
+    }
+
     fn validate(&self) -> Result<(), OptimizerError> {
         parse_identifier(&self.observation_revision).map_err(|_| {
             OptimizerError::invalid("ledger observation_revision must be non-empty and trimmed")

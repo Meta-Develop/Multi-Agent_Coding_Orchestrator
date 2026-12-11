@@ -2278,6 +2278,9 @@ struct SupervisorPlanMetadata {
     bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,
     resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
+    /// In-process evidence from goal/spec lowering. Ordinary plan loading leaves it empty.
+    applied_depth_decision: Option<crate::optimizer::depth_decision::DepthDecisionRecord>,
+    applied_fanout_decision: Option<depth_record::PlanFanOutDecision>,
     task_routing_assessment: Option<TaskRoutingAssessment>,
     normal_intake_selection: Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     normal_intake_decision: Option<crate::selection::SelectionProvenance>,
@@ -3899,6 +3902,7 @@ pub(crate) fn run_supervisor_plan_file_cascade_with_runner(
 pub(crate) struct AutopilotSourceDispatchBinding<'a> {
     pub(crate) started: &'a AtomicBool,
     pub(crate) expected_head: Option<Oid>,
+    pub(crate) generated_document: Option<&'a SupervisorPlanDocument>,
 }
 
 #[cfg(test)]

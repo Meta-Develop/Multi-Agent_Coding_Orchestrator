@@ -228,7 +228,12 @@ fn set_dispatch_pre_runner_fault(role: AgentRole) {
 impl DispatchBudgetReservation<'_> {
     fn mark_invoked_for_runtime(&mut self, launch_runtime: SupervisorRuntime) -> Result<()> {
         self.validate_before_invocation(launch_runtime)?;
-        self.claim_shared_account(launch_runtime, None)?;
+        // A completed claim stays charged, but a refused local launch never enters Invoked.
+        self.ledger.shared_account.claim_for_provider_release(
+            self.reservation.id.get(),
+            runtime_name(launch_runtime),
+            None,
+        )?;
         self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
         Ok(())
     }
@@ -266,31 +271,46 @@ impl DispatchBudgetReservation<'_> {
         if placed_runtime.is_some_and(|placed| placed != runtime) {
             bail!("peer placement runtime does not match the dispatch budget runtime");
         }
-        let required = placed_runtime.is_some();
-        let admission = match &self.ledger.shared_account {
-            Some(shared) => shared.reserve_and_claim_for_ssh(
+        self.ledger
+            .shared_account
+            .reserve_and_claim_for_ssh(
                 self.reservation.id.get(),
                 runtime,
                 attempt,
-                required,
-            ),
-            None if required => Err(crate::peer_quota::PeerQuotaError::LedgerUnavailable),
-            None => Ok(()),
-        };
-        admission.context("shared account admission refused before SSH provider invocation")
+                placed_runtime.is_some(),
+            )
+            .context("shared account admission refused before SSH provider invocation")
     }
 
-    fn claim_shared_account(
+    fn with_ssh_launch_admission(
         &self,
-        runtime: SupervisorRuntime,
-        attempt: Option<crate::peer_quota::authority::QuotaAttempt>,
-    ) -> Result<()> {
-        if let Some(shared) = &self.ledger.shared_account {
-            shared
-                .claim(self.reservation.id.get(), runtime_name(runtime), attempt)
-                .context("shared account dispatch claim refused before provider invocation")?;
-        }
-        Ok(())
+        placed_runtime: Option<&str>,
+        dispatch: impl FnOnce(
+            &dyn Fn(crate::peer_quota::authority::QuotaAttempt) -> Result<()>,
+        ) -> Result<ExternalAgentRun>,
+    ) -> Result<ExternalAgentRun> {
+        // The SSH transport records a textual no-start receipt. Retain the typed
+        // fence refusal for checkpoint handling once custody confirms no launch.
+        let weekly_refusal = std::cell::Cell::new(None);
+        dispatch(
+            &|attempt| match self.claim_before_ssh_launch(attempt, placed_runtime) {
+                Err(error) if error.is::<account_quota::WeeklyReleaseRefused>() => {
+                    let message = format!("{error:#}");
+                    weekly_refusal.set(Some(error));
+                    Err(anyhow::Error::msg(message))
+                }
+                admission => admission,
+            },
+        )
+        .map_err(|error| {
+            if let Some(refusal) = weekly_refusal
+                .take()
+                .filter(|_| !remote_execution::launch_may_have_started(&error))
+            {
+                return refusal.context(format!("{error:#}"));
+            }
+            error
+        })
     }
 
     fn validate_before_invocation(&self, launch_runtime: SupervisorRuntime) -> Result<()> {
@@ -650,10 +670,8 @@ impl DispatchBudgetReservation<'_> {
 
 impl Drop for DispatchBudgetReservation<'_> {
     fn drop(&mut self) {
-        if let Some(shared) = &self.ledger.shared_account {
-            if let Err(error) = shared.finish(self.reservation.id.get()) {
-                eprintln!("shared account settlement could not be confirmed: {error}");
-            }
+        if let Err(error) = self.ledger.shared_account.finish(self.reservation.id.get()) {
+            eprintln!("shared account settlement could not be confirmed: {error}");
         }
         let result = match self.state {
             DispatchBudgetReservationState::Reserved(_) => {

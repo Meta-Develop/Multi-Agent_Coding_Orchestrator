@@ -128,6 +128,7 @@ export interface OperatorEvidence {
     rejection_kind: 'implementation_defect' | 'evidence_quality' | null
     outcome: 'accept' | 'reject' | 'procedural_failure' | null
   }[]
+  weekly_quota_warnings?: string[]
   truncated: boolean
 }
 export interface CheckpointDenial {
